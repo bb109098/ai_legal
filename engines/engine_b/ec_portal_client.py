@@ -28,6 +28,10 @@ from engine_a_core import EngineACore
 from ec_date_splitter import ECDateSplitter
 
 
+class PortalDailyLimitError(RuntimeError):
+    """TNREGINET returned its daily request-cap page. Never a zero-record result; stop all portal calls."""
+
+
 class ECPortalClient:
     """Client for querying TNREGINET Encumbrance Certificate Portal & downloading full EC PDFs."""
 
@@ -64,7 +68,9 @@ class ECPortalClient:
             try:
                 log(f"[*] Initializing live TNREGINET EC Search session (attempt {attempt}/{max_attempts})...")
                 resp = session.get(cls.EC_SEARCH_URL, verify=False, timeout=30)
-                
+                if cls.is_daily_limit_page(getattr(resp, "text", "")):
+                    raise PortalDailyLimitError("PORTAL_DAILY_LIMIT: 'Maximum Limit of 100 request' on EC search page")
+
                 soup = BeautifulSoup(resp.text, 'html.parser')
                 auth_token_el = soup.find('input', {'name': 'authToken'}) or soup.find('input', {'id': 'authToken'})
                 auth_token = auth_token_el.get('value', '') if auth_token_el else ''
@@ -99,6 +105,8 @@ class ECPortalClient:
                     "captcha_code": captcha_code,
                     "base_form_fields": base_form_fields
                 }
+            except PortalDailyLimitError:
+                raise
             except (ConnectionResetError, requests.exceptions.RequestException, Exception) as e:
                 last_err = e
                 log(f"      [!] Session init error (attempt {attempt}/{max_attempts}): {e}")
@@ -554,6 +562,27 @@ class ECPortalClient:
     EC_ERROR_PAGE_RE = re.compile(r'(?:Please\s*try\s*after\s*some\s*time|HTML_CONTENT|try\s*again\s*later)', re.I)
     EC_ERROR_COUNT_RE = re.compile(r'No\.?\s*Of\s*Records\s*:+\s*([0-9]+)', re.I)
     EC_CERT_MARKER_RE = re.compile(r'(?:Encumbrance|வில்லங்க|Number\s*of\s*Entries|Document\s*No)', re.I)
+    # TNREGINET daily cap page ("Maximum Limit of 100 request for 1 day has been exceeded").
+    # It is NOT a zero-record answer: every portal call must stop and the run is PORTAL_DAILY_LIMIT.
+    DAILY_LIMIT_RE = re.compile(r'Maximum\s*Limit\s*of\s*\d+\s*request', re.I)
+    CAPTCHA_FAIL_RE = re.compile(r'(?:please\s*enter\s*valid\s*captcha|invalid\s*captcha|captcha\s*expired|captcha\s*mismatch|wrong\s*captcha)', re.I)
+    COUNT_VALUE_RE = re.compile(
+        r'name=["\']countNoRecords["\'][^>]*value=["\'](\d+)["\']'
+        r'|value=["\'](\d+)["\'][^>]*name=["\']countNoRecords["\']', re.I)
+    DEFAULT_MAX_RECORDS = 200
+
+    @classmethod
+    def is_daily_limit_page(cls, text: Any) -> bool:
+        if isinstance(text, (bytes, bytearray)):
+            text = bytes(text[:200000]).decode("utf-8", errors="ignore")
+        return bool(text) and bool(cls.DAILY_LIMIT_RE.search(str(text)))
+
+    @classmethod
+    def daily_limit_result(cls, where: str) -> Dict[str, Any]:
+        return {"success": False, "overflow": False, "split_needed": False, "nil": False,
+                "daily_limit": True, "transient": False, "pdf_saved": None, "records": [],
+                "pdf_status": "PORTAL_DAILY_LIMIT", "portal_record_count": None, "count_field_present": False,
+                "error": f"PORTAL_DAILY_LIMIT: 'Maximum Limit of 100 request' page at {where}"}
 
     @classmethod
     def inspect_ec_pdf(cls, content: bytes) -> Dict[str, Any]:
@@ -614,9 +643,15 @@ class ECPortalClient:
         block_no: str = "",
         output_pdf_path: str = "",
         base_form_fields: Optional[List[Tuple[str, str]]] = None,
-        log_callback=None
+        log_callback=None,
+        max_records: Optional[int] = None,
+        count_only: bool = False,
+        print_attempts: Optional[int] = None
     ) -> Dict[str, Any]:
         """
+        max_records: overflow threshold (count > max_records => split_needed, no PDF). Default 200
+          (legacy rule: count >= 200 overflows). count_only=True returns right after the count is read.
+        print_attempts: certificate print/download attempts (default PRINT_MAX_ATTEMPTS).
         Submits searchDocYearWise to TNREGINET for the given SRO, villages, and survey numbers.
         Detects if email submission prompt appears (triggering binary date halving),
         downloads real official PDF if Acknowledgement / dwnLoadPdf link is returned,
@@ -762,9 +797,13 @@ class ECPortalClient:
             with open(output_pdf_path + ".search_resp.html", "w", encoding="utf-8") as f:
                 f.write(resp.text)
 
+        if cls.is_daily_limit_page(resp.text):
+            log("      [!] PORTAL DAILY LIMIT page ('Maximum Limit of 100 request') on search step. Stopping portal calls.")
+            return cls.daily_limit_result("searchDocYearWise")
+
         # 1. Parse authoritative record count from TNREGINET form field
-        count_match = re.search(r'name=["\']countNoRecords["\'][^>]*value=["\'](\d+)["\']', resp.text, re.I)
-        rec_count = int(count_match.group(1)) if count_match else 0
+        count_match = cls.COUNT_VALUE_RE.search(resp.text or "")
+        rec_count = int(count_match.group(1) or count_match.group(2)) if count_match else 0
         count_field_present = bool(count_match)
         # 2. Check if table rows are actually rendered
         soup_resp = BeautifulSoup(resp.text, 'html.parser')
@@ -788,14 +827,25 @@ class ECPortalClient:
                 "portal_record_count": None,
                 "count_field_present": False
             }
+        # 2c. Captcha / session rejected (no count, no rows, explicit captcha text or nothing at all).
+        if not count_field_present and not has_results and cls.CAPTCHA_FAIL_RE.search(resp.text or ""):
+            log("      [!] Portal rejected the captcha / session on the search step (SESSION_REJECTED).")
+            return {"success": False, "overflow": False, "split_needed": False, "nil": False, "transient": False,
+                    "session_rejected": True, "error": "SESSION_REJECTED: captcha/session not accepted",
+                    "pdf_saved": None, "records": [], "pdf_status": "SESSION_REJECTED",
+                    "portal_record_count": None, "count_field_present": False}
         # 3. Universal Overflow Evaluation (HTML countNoRecords / explicit overflow prompt only)
         is_overflow = False
-        if rec_count >= 200:
+        if max_records is None:
+            if rec_count >= cls.DEFAULT_MAX_RECORDS:
+                is_overflow = True
+        elif rec_count > int(max_records):
             is_overflow = True
-        elif ECDateSplitter.is_overflow_message(resp.text):
+        if not is_overflow and ECDateSplitter.is_overflow_message(resp.text):
             is_overflow = True
         if is_overflow:
-            log(f"      [!] Alert: Query returned {rec_count or '>200'} records, exceeding portal 200-record threshold.")
+            _thr = cls.DEFAULT_MAX_RECORDS if max_records is None else int(max_records)
+            log(f"      [!] Alert: Query returned {rec_count or '>' + str(_thr)} records, exceeding the {_thr}-record threshold.")
             log(f"      [⇄] Triggering Adaptive Binary Date Halving...")
             return {
                 "success": False,
@@ -806,6 +856,13 @@ class ECPortalClient:
                 "portal_record_count": rec_count,
                 "count_field_present": count_field_present
             }
+        if count_only:
+            return {"success": count_field_present, "count_only": True, "overflow": False, "split_needed": False,
+                    "nil": count_field_present and rec_count == 0 and not has_results, "pdf_saved": None, "records": [],
+                    "pdf_status": "COUNT_ONLY" if count_field_present else "COUNT_NOT_RENDERED",
+                    "session_suspect": not count_field_present and not has_results,
+                    "portal_record_count": rec_count if count_field_present else None,
+                    "count_field_present": count_field_present}
         if not has_results and rec_count == 0:
             log(f"      [i] Nil encumbrance: No documents registered during search period ({start_date} to {end_date}).")
             return {
@@ -817,6 +874,7 @@ class ECPortalClient:
                 "pdf_saved": None,
                 "records": [],
                 "pdf_status": "NIL",
+                "session_suspect": not count_field_present,
                 "portal_record_count": rec_count,
                 "count_field_present": count_field_present
             }
@@ -825,7 +883,8 @@ class ECPortalClient:
         pdf_downloaded_path = None
         pdf_status = "NOT_GENERATED"
         pdf_inspection: Dict[str, Any] = {}
-        for p_attempt in range(1, cls.PRINT_MAX_ATTEMPTS + 1):
+        n_print = int(print_attempts) if print_attempts else cls.PRINT_MAX_ATTEMPTS
+        for p_attempt in range(1, n_print + 1):
             try:
                 print_payload = list(payload)
                 update_or_add(print_payload, 'requestType', 'ApplicationRH')
@@ -841,6 +900,12 @@ class ECPortalClient:
 
                 print_url = f"{cls.BASE_URL}?requestType=ApplicationRH&actionVal=directPrintDwnLoad&screenId=700786&_csrf={csrf_token}"
                 p_resp = session.post(print_url, data=print_payload, verify=False, timeout=45)
+                if cls.is_daily_limit_page(getattr(p_resp, "text", "")):
+                    log("      [!] PORTAL DAILY LIMIT page on certificate print step. Stopping portal calls.")
+                    out = cls.daily_limit_result("directPrintDwnLoad")
+                    out["portal_record_count"] = rec_count
+                    out["count_field_present"] = count_field_present
+                    return out
 
                 m_pdf = re.search(r'href=[\'"]([^\'"]*actionVal=dwnLoadPdf[^\'"]*)[\'"]', p_resp.text)
                 if not m_pdf:
@@ -857,6 +922,12 @@ class ECPortalClient:
                     pdf_url = f"https://tnreginet.gov.in/portal/{pdf_rel}" if not pdf_rel.startswith('http') else pdf_rel
                     log(f"      [✓] Acknowledgement received from TNREGINET: Official Government EC PDF ready at {pdf_url}")
                     dl_resp = session.get(pdf_url, verify=False, timeout=60)
+                    if not bytes(getattr(dl_resp, "content", b"") or b"").startswith(b"%PDF") and cls.is_daily_limit_page(getattr(dl_resp, "content", b"")):
+                        log("      [!] PORTAL DAILY LIMIT page on PDF download step. Stopping portal calls.")
+                        out = cls.daily_limit_result("dwnLoadPdf")
+                        out["portal_record_count"] = rec_count
+                        out["count_field_present"] = count_field_present
+                        return out
                     pdf_inspection = cls.inspect_ec_pdf(dl_resp.content)
                     if pdf_inspection.get("authentic") and output_pdf_path:
                         with open(output_pdf_path, 'wb') as pf:
@@ -873,14 +944,14 @@ class ECPortalClient:
                     pdf_status = "PORTAL_TRANSIENT_ERROR" if pdf_inspection.get("reason") == "PORTAL_ERROR_PAGE" else "ERROR_PAGE"
                     log(f"      [!] Portal returned a non-certificate PDF ({pdf_inspection.get('reason')}, {len(dl_resp.content)} bytes"
                         f"{', error-page text says ' + str(err_cnt) + ' records (ignored; HTML count=' + str(rec_count) + ')' if err_cnt is not None else ''}). "
-                        f"Not saved as an EC. Retrying same window (attempt {p_attempt}/{cls.PRINT_MAX_ATTEMPTS}).")
-                    if p_attempt < cls.PRINT_MAX_ATTEMPTS:
+                        f"Not saved as an EC. Retrying same window (attempt {p_attempt}/{n_print}).")
+                    if p_attempt < n_print:
                         time.sleep(cls.TRANSIENT_BACKOFF_S[min(p_attempt - 1, len(cls.TRANSIENT_BACKOFF_S) - 1)])
                         continue
                 break
             except (ConnectionResetError, requests.exceptions.RequestException, Exception) as e_print:
-                log(f"      [!] directPrintDwnLoad network notice (attempt {p_attempt}/{cls.PRINT_MAX_ATTEMPTS}): {e_print}")
-                if p_attempt < cls.PRINT_MAX_ATTEMPTS:
+                log(f"      [!] directPrintDwnLoad network notice (attempt {p_attempt}/{n_print}): {e_print}")
+                if p_attempt < n_print:
                     time.sleep(2 * p_attempt)
                 else:
                     log(f"      [!] directPrintDwnLoad ended: {e_print}")
@@ -953,7 +1024,7 @@ class ECPortalClient:
                 "split_needed": False,
                 "nil": False,
                 "transient": True,
-                "error": f"Portal transient error ('Please try after sometime') persisted after {cls.PRINT_MAX_ATTEMPTS} certificate attempts",
+                "error": f"Portal transient error ('Please try after sometime') persisted after {n_print} certificate attempts",
                 "entries_found": len(all_records),
                 "records": all_records,
                 "records_json": records_json_path,

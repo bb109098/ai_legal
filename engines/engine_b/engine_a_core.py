@@ -38,6 +38,20 @@ class EngineACore:
         "&screenId=8400001&scenarioId=1&menuCode=8400008&auditUSFlag=true&UserLocaleID=en"
     )
     CAPTCHA_URL = "https://tnreginet.gov.in/portal/SimpleCaptcha"
+    # TNREGINET daily cap page. Process-wide: once seen, every later portal call is skipped
+    # (Engine A, PR lineage and Engine B), and the run is marked PORTAL_DAILY_LIMIT.
+    DAILY_LIMIT_RE = re.compile(r'Maximum\s*Limit\s*of\s*\d+\s*request', re.I)
+    DAILY_LIMIT_HIT = False
+
+    @classmethod
+    def is_daily_limit_page(cls, text) -> bool:
+        if isinstance(text, (bytes, bytearray)):
+            text = bytes(text[:200000]).decode("utf-8", errors="ignore")
+        return bool(text) and bool(cls.DAILY_LIMIT_RE.search(str(text)))
+
+    @classmethod
+    def mark_daily_limit(cls) -> None:
+        cls.DAILY_LIMIT_HIT = True
 
     @classmethod
     def create_session(cls) -> Tuple[requests.Session, str]:
@@ -141,6 +155,12 @@ class EngineACore:
             if log_callback: log_callback(msg)
             print(msg)
 
+        if cls.DAILY_LIMIT_HIT:
+            _log(f"[!] PORTAL_DAILY_LIMIT already reached in this run; not querying Doc {doc_no}/{year}.")
+            result["error"] = "PORTAL_DAILY_LIMIT"
+            result["daily_limit"] = True
+            return result
+
         _log(f"[*] Initializing TNREGINET session for Doc {doc_no}/{year} at SRO '{sro_name}' ({sro_id})...")
 
         try:
@@ -200,6 +220,19 @@ class EngineACore:
             _log(f"[*] Submitting searchDocPropertyDtls (Book {book_no})...")
             post_resp = session.post(cls.BASE_URL, data=payload, verify=False, timeout=30)
             raw_html = post_resp.text
+            if cls.is_daily_limit_page(raw_html):
+                cls.mark_daily_limit()
+                if run_folder:
+                    os.makedirs(run_folder, exist_ok=True)
+                    raw_path = os.path.join(run_folder, "00_TNREGINET_Direct_Doc_Search_Result.html")
+                    with open(raw_path, "w", encoding="utf-8") as f:
+                        f.write(raw_html)
+                    result["raw_html_saved"] = raw_path
+                _log("[!] PORTAL_DAILY_LIMIT: TNREGINET returned 'Maximum Limit of 100 request'. "
+                     "This is NOT a zero-record result; stopping portal calls for this run.")
+                result["error"] = "PORTAL_DAILY_LIMIT"
+                result["daily_limit"] = True
+                return result
 
             # Check if records were found
             soup = BeautifulSoup(raw_html, 'html.parser')
@@ -212,6 +245,12 @@ class EngineACore:
                 payload['sub_book_no'] = '4'
                 payload['cmb_doc_type'] = '4'
                 post_resp_b4 = session.post(cls.BASE_URL, data=payload, verify=False, timeout=25)
+                if cls.is_daily_limit_page(post_resp_b4.text):
+                    cls.mark_daily_limit()
+                    _log("[!] PORTAL_DAILY_LIMIT on Book 4 fallback; not a zero-record result.")
+                    result["error"] = "PORTAL_DAILY_LIMIT"
+                    result["daily_limit"] = True
+                    return result
                 soup_b4 = BeautifulSoup(post_resp_b4.text, 'html.parser')
                 tables_b4 = soup_b4.find_all('table')
                 if tables_b4 and len(tables_b4[0].find_all('tr')) > 1:

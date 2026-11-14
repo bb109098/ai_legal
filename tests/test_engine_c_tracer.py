@@ -69,11 +69,13 @@ def blob(rep):
 # ---------------------------------------------------------------------------------------------
 def test_1579_like_two_mortgages_incomplete_coverage_is_not_clear(tmp_path):
     parent, root, m1, m2 = chain_1579()
-    blockers = [{"type": "EC_WINDOW_NOT_CERTIFIED", "job_id": "JOB_03", "date_start": "01-Jan-1975",
-                 "date_end": "31-Dec-1976", "reason": "PORTAL_ERROR"}]
+    # Failed window inside the last 35 years (the 30-35 year EC rule makes older, parent-free
+    # windows non-blocking; see tests/test_ec_count_first.py for that case).
+    blockers = [{"type": "EC_WINDOW_NOT_CERTIFIED", "job_id": "JOB_03", "date_start": "30-Jul-2019",
+                 "date_end": "20-May-2020", "reason": "PORTAL_ERROR"}]
     run = write_run(tmp_path, [root, parent], [parent, root, m1, m2], "1579/2021",
                     audit_status="INCOMPLETE_UNRESOLVED_PARCEL", blockers=blockers,
-                    windows=[{"job_id": "JOB_03", "date_start": "01-Jan-1975", "date_end": "31-Dec-1976", "outcome": "FAILED"}])
+                    windows=[{"job_id": "JOB_03", "date_start": "30-Jul-2019", "date_end": "20-May-2020", "outcome": "FAILED"}])
     a = scrut(run)["title_scrutiny_audit"]
     assert a["overall_title_risk"] == TitleRiskStatus.INCOMPLETE_EC_COVERAGE
     assert a["coverage_assessment"]["coverage_verdict"] == "INCOMPLETE"

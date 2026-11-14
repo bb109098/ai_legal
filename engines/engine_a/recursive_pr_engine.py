@@ -238,6 +238,9 @@ class RecursivePREngine:
                     run_folder=curr_deed_folder,
                     log_callback=_log
                 )
+                if portal_res.get("daily_limit") or portal_res.get("error") == "PORTAL_DAILY_LIMIT":
+                    _log(f"  [!] PORTAL_DAILY_LIMIT reached while querying {curr_doc}/{curr_year}; deed NOT resolved (not 'no records').")
+                    break
                 if portal_res.get("official_pdf_saved"):
                     canonical_pdf_owner = cand_idx
 
@@ -479,6 +482,7 @@ class RecursivePREngine:
             "lineage_depth": max([d.get("depth", 0) for d in master_deeds.values()]) if master_deeds else 0,
             "master_deeds": master_deeds,
             "lineage_edges": lineage_edges,
+            "portal_daily_limit": bool(getattr(EngineACore, "DAILY_LIMIT_HIT", False)),
             "logs": logs,
             "timestamp": datetime.datetime.now().isoformat()
         }

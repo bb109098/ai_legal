@@ -752,8 +752,15 @@ class TitleScrutinyEngine:
             conditions.append(f"Chain continuity: {chain_status}.")
         if len(full_title_chain) == 1:
             conditions.append("No parent document is cited by the target deed; the chain beyond the target deed is not traced.")
-        coverage_ok = coverage["coverage_verdict"] == "COMPLETE"
+        coverage_ok = coverage["coverage_verdict"] in ("COMPLETE", "COMPLETE_WITHIN_POLICY")
         qualifications: List[str] = []
+        if coverage["coverage_verdict"] == "COMPLETE_WITHIN_POLICY":
+            pol = coverage.get("policy", {})
+            ex = pol.get("policy_exempt_windows", [])
+            qualifications.append(
+                f"EC verified for the last {pol.get('years', 35)} years. {len(ex)} older window(s) "
+                f"({', '.join(str(w.get('date_start')) + ' to ' + str(w.get('date_end')) for w in ex[:4])}) could not be certified "
+                f"but are non-blocking under the 30-35 year EC rule: no cited parent deed falls in them.")
         if not coverage_ok:
             jobs = ", ".join(f"{j['job_id']} ({j['windows']} window(s){', ' + j['earliest'] + ' to ' + j['latest'] if j.get('earliest') else ''})"
                              for j in coverage["failed_jobs"][:6])
@@ -775,10 +782,14 @@ class TitleScrutinyEngine:
         elif conditions:
             overall_title_risk = TitleRiskStatus.CONDITIONAL_CLEAR
             head = f"CONDITIONAL CLEAR TITLE. {chain_txt}. Subject to: " + " ".join(conditions)
+            if coverage["coverage_verdict"] == "COMPLETE_WITHIN_POLICY":
+                head += " " + qualifications[0]
         else:
             overall_title_risk = TitleRiskStatus.CLEAR
             head = (f"NO ADVERSE RECORD FOUND. {chain_txt}; every predecessor owner accounted for; "
-                    f"no undischarged encumbrance on the target parcel; EC coverage verified exhaustive by Engine B.")
+                    f"no undischarged encumbrance on the target parcel; "
+                    + ("EC coverage verified exhaustive by Engine B." if coverage["coverage_verdict"] == "COMPLETE"
+                       else qualifications[0]))
         opinion_summary = "AUTOMATED PRELIMINARY SCRUTINY (not a certified legal opinion). " + head
         if not coverage_ok and overall_title_risk == TitleRiskStatus.HIGH_RISK_DEFECT:
             opinion_summary += " " + qualifications[0]

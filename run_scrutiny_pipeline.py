@@ -38,6 +38,18 @@ import pypdf
 
 urllib3.disable_warnings()
 
+
+def _setup_utf8_console() -> None:
+    """Windows consoles (cp1252) crash on Tamil / box-drawing output: force UTF-8, never raise."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+_setup_utf8_console()
+
 # ---------------------------------------------------------------------------------
 # ROOT DIRECTORY & SAFEGUARDED ENGINE PATHS
 # ---------------------------------------------------------------------------------
@@ -80,6 +92,17 @@ Example:
     parser.add_argument("--book_no", default="1", help="Book number (default: 1)")
     parser.add_argument("--output_dir", default=os.path.join(ROOT_DIR, "output"), help="Base output directory")
     parser.add_argument("--no_browser", action="store_true", help="Do not auto-open HTML dossier in browser")
+    # Engine B count-first EC fetch
+    parser.add_argument("--ec-max-records", "--ec_max_records", dest="ec_max_records", type=int, default=None,
+                        help="Max records per EC window before the period is halved (default 200; env AI_LEGAL_EC_MAX_RECORDS)")
+    parser.add_argument("--ec-max-searches", "--ec_max_searches", dest="ec_max_searches", type=int, default=None,
+                        help="Hard budget of EC searches for the count-first queries (default 60; env AI_LEGAL_EC_MAX_SEARCHES)")
+    parser.add_argument("--ec-no-session-reuse", "--ec_no_session_reuse", dest="ec_no_session_reuse", action="store_true",
+                        help="Solve a new captcha for every EC search instead of reusing one session")
+    parser.add_argument("--ec-legacy", "--ec_legacy", dest="ec_legacy", action="store_true",
+                        help="Use the legacy per-job EC plan instead of the count-first combined query")
+    parser.add_argument("--resume_run", "--resume-run", dest="resume_run", default="",
+                        help="Existing run folder to resume: reuses Engine A output and EC windows already verified in ec_query_plan.json")
 
     args = parser.parse_args()
 
@@ -107,6 +130,20 @@ Example:
     sro_clean = "".join(c for c in sro_name if c.isalnum() or c in (' ', '_')).replace(' ', '_')
     run_folder_name = f"run_{ts}_Doc_{doc_no}_{year}_{sro_clean}"
     run_folder = os.path.join(output_base, run_folder_name)
+    resume_engine_a = False
+    if args.resume_run:
+        run_folder = os.path.abspath(args.resume_run)
+        if not os.path.isdir(run_folder):
+            print(f"[!] --resume_run folder not found: {run_folder}")
+            sys.exit(1)
+        try:
+            with open(os.path.join(run_folder, "01_portal_summary.json"), "r", encoding="utf-8") as f:
+                _ps = json.load(f)
+            with open(os.path.join(run_folder, "master_lineage_graph.json"), "r", encoding="utf-8") as f:
+                _lg = json.load(f)
+            resume_engine_a = bool(_ps.get("success")) and not _lg.get("portal_daily_limit")
+        except Exception:
+            resume_engine_a = False
     os.makedirs(run_folder, exist_ok=True)
     deeds_folder = os.path.join(run_folder, "deeds")
     os.makedirs(deeds_folder, exist_ok=True)
@@ -128,7 +165,13 @@ Example:
     print("=" * 80)
 
     portal_result = None
+    if resume_engine_a:
+        print(f"[↺] Resuming: Engine A output already in {run_folder} (root deed + PR lineage). Skipping Engine A portal calls.")
     for attempt in range(1, 4):
+        if resume_engine_a:
+            with open(os.path.join(run_folder, "01_portal_summary.json"), "r", encoding="utf-8") as f:
+                portal_result = json.load(f)
+            break
         portal_result = EngineACore.fetch_portal_document(
             sro_id=sro_id,
             sro_name=sro_name,
@@ -140,6 +183,10 @@ Example:
         )
         if portal_result.get("success"):
             break
+        if portal_result.get("daily_limit") or portal_result.get("error") == "PORTAL_DAILY_LIMIT":
+            print("\n[!] PORTAL_DAILY_LIMIT: TNREGINET 'Maximum Limit of 100 request' reached. Not retrying; "
+                  "this is NOT 'no records'. Rerun later (use --resume_run on this folder).")
+            sys.exit(2)
         print(f"[!] Root deed fetch attempt {attempt}/3 notice: {portal_result.get('error')}")
         if attempt < 3:
             backoff = 2 * attempt
@@ -153,7 +200,7 @@ Example:
         sys.exit(1)
 
     effective_pdf = portal_result.get("official_pdf_saved")
-    if effective_pdf and os.path.exists(effective_pdf):
+    if effective_pdf and os.path.exists(effective_pdf) and not resume_engine_a:
         print(f"[*] Extracting structured particulars from root deed: {os.path.basename(effective_pdf)}")
         pdf_result = PDFDeterministicExtractor.extract_from_pdf(effective_pdf, doc_no, year, sro_name)
         
@@ -170,20 +217,28 @@ Example:
             shutil.copy2(effective_pdf, root_pub)
 
     json1_file = os.path.join(run_folder, "01_portal_summary.json")
-    with open(json1_file, "w", encoding="utf-8") as f:
-        json.dump(portal_result, f, indent=2, ensure_ascii=False)
+    if not resume_engine_a:
+        with open(json1_file, "w", encoding="utf-8") as f:
+            json.dump(portal_result, f, indent=2, ensure_ascii=False)
 
     # Recursive Prior Deed (PR) traversal
     print("\n[*] Triggering 50-Year Recursive PR Lineage Traversal...")
-    lineage_result = RecursivePREngine.execute_lineage_discovery(
-        root_doc_no=doc_no,
-        root_year=year,
-        root_sro_id=sro_id,
-        root_sro_name=sro_name,
-        district_id=district_id,
-        run_folder=run_folder,
-        log_callback=print
-    )
+    if resume_engine_a:
+        with open(os.path.join(run_folder, "master_lineage_graph.json"), "r", encoding="utf-8") as f:
+            lineage_result = json.load(f)
+    else:
+        lineage_result = RecursivePREngine.execute_lineage_discovery(
+            root_doc_no=doc_no,
+            root_year=year,
+            root_sro_id=sro_id,
+            root_sro_name=sro_name,
+            district_id=district_id,
+            run_folder=run_folder,
+            log_callback=print
+        )
+    if lineage_result.get("portal_daily_limit"):
+        print("[!] PORTAL_DAILY_LIMIT reached during PR lineage: some parent deeds were NOT fetched (not 'no records'). "
+              "Engine B will make no portal calls; rerun later with --resume_run.")
     print(f"[+] Engine A PR Lineage complete! Total verified deeds in lineage: {lineage_result.get('total_deeds_discovered', 1)}")
 
     # Ensure standardized deed naming (01_Root_Doc_*.pdf, 02_PR_Doc_*.pdf, DOC_*.pdf, PR_*.pdf)
@@ -207,7 +262,11 @@ Example:
     print(f"[*] Ingesting Engine A run directory into Engine B: {run_folder}")
     ec_result = ECEngineOrchestrator.run_for_engine_a_output(
         engine_a_run_dir=run_folder,
-        log_callback=print
+        log_callback=print,
+        ec_max_records=args.ec_max_records,
+        ec_max_searches=args.ec_max_searches,
+        ec_session_reuse=False if args.ec_no_session_reuse else None,
+        ec_count_first=False if args.ec_legacy else None,
     )
 
     # =========================================================================

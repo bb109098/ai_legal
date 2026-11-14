@@ -579,6 +579,97 @@ def compare_identity(target: Dict[str, Any], cand: Dict[str, Any], cites_chain: 
 # ----------------------------------------------------------------------------------------
 # 5. Engine B coverage
 # ----------------------------------------------------------------------------------------
+def ec_policy_years() -> int:
+    """User rule: 30-35 years of EC is sufficient (default 35; AI_LEGAL_EC_POLICY_YEARS)."""
+    try:
+        return int(os.environ.get("AI_LEGAL_EC_POLICY_YEARS", "") or 35)
+    except ValueError:
+        return 35
+
+
+def cited_parent_deeds(run_dir: str) -> List[Dict[str, Any]]:
+    """Parent deeds Engine A fetched or saw cited (document_id, year), from the lineage graph and
+    every deed extraction's PR references. Used to decide whether an OLD EC window is blocking."""
+    out: Dict[str, Dict[str, Any]] = {}
+
+    def _add(doc_id: str, year: Any, src: str):
+        try:
+            y = int(str(year).strip())
+        except (TypeError, ValueError):
+            return
+        if 1800 < y < 2200 and doc_id:
+            out.setdefault(f"{doc_id}", {"document_id": doc_id, "year": y, "source": src})
+
+    g = os.path.join(run_dir, "master_lineage_graph.json")
+    if os.path.exists(g):
+        try:
+            with open(g, "r", encoding="utf-8") as fp:
+                graph = json.load(fp)
+            for key, d in (graph.get("master_deeds") or {}).items():
+                if isinstance(d, dict) and int(d.get("depth", 0) or 0) == 0:
+                    continue
+                m = re.match(r"\s*(\d+)\s*/\s*(\d{4})", str(key))
+                if m:
+                    _add(f"{m.group(1)}/{m.group(2)}", m.group(2), "lineage_graph")
+        except Exception:
+            pass
+    deeds_dir = os.path.join(run_dir, "deeds")
+    for root, _dirs, files in os.walk(deeds_dir) if os.path.isdir(deeds_dir) else []:
+        if "02_pdf_detailed_extraction.json" not in files:
+            continue
+        try:
+            with open(os.path.join(root, "02_pdf_detailed_extraction.json"), "r", encoding="utf-8") as fp:
+                ext = json.load(fp)
+        except Exception:
+            continue
+        for e in ext.get("entries") or []:
+            for prd in ((e.get("pr_lineage") or {}).get("pr_documents") or []):
+                _add(f"{prd.get('doc_no')}/{prd.get('year')}", prd.get("year"), "cited_pr_reference")
+    return sorted(out.values(), key=lambda d: d["year"])
+
+
+def apply_ec_coverage_policy(items: List[Dict[str, Any]], parents: List[Dict[str, Any]],
+                             today: Optional[datetime] = None, years: Optional[int] = None) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """
+    Splits failed windows / blockers into (blocking, policy_exempt).
+    A failed window that ENDS before (today - years) is non-blocking unless a cited parent deed's
+    year falls inside it; then it stays blocking. Anything without a usable date stays blocking.
+    """
+    today = today or datetime.now()
+    years = years if years is not None else ec_policy_years()
+    try:
+        cutoff = today.replace(year=today.year - years)
+    except ValueError:  # 29-Feb
+        cutoff = today.replace(year=today.year - years, day=28)
+    blocking, exempt = [], []
+    for it in items:
+        if not isinstance(it, dict):
+            blocking.append(it)
+            continue
+        ds, de = _parse_dt(it.get("date_start")), _parse_dt(it.get("date_end"))
+        if not de or de >= cutoff:
+            blocking.append(it)
+            continue
+        hit = [p for p in parents if (ds.year if ds else 0) <= p["year"] <= de.year]
+        if hit:
+            blocking.append(dict(it, policy_note=f"older than {years} years but cited parent deed "
+                                                 f"{', '.join(p['document_id'] for p in hit)} falls in this window - blocking"))
+        else:
+            exempt.append(dict(it, policy_note=f"window ends {it.get('date_end')} (before {cutoff.strftime('%d-%b-%Y')}, "
+                                               f"i.e. older than {years} years) and no cited parent deed falls in it - "
+                                               f"non-blocking under the 30-35 year EC rule"))
+    return blocking, exempt
+
+
+def _parse_dt(v: Any) -> Optional[datetime]:
+    for fmt in ("%d-%b-%Y", "%d/%m/%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(str(v), fmt)
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
 def load_coverage(run_dir: str, ledger: Dict[str, Any]) -> Dict[str, Any]:
     """
     Reads Engine B's audit verdict from the ledger and from
@@ -587,6 +678,7 @@ def load_coverage(run_dir: str, ledger: Dict[str, Any]) -> Dict[str, Any]:
     window failed. Missing audit data is UNKNOWN, never complete.
     """
     sources = []
+    cov_warnings: List[Dict[str, Any]] = []
     status = ledger.get("audit_status")
     blockers = list(ledger.get("audit_blockers") or [])
     if status:
@@ -604,6 +696,7 @@ def load_coverage(run_dir: str, ledger: Dict[str, Any]) -> Dict[str, Any]:
                 plan = json.load(fp)
             sources.append(os.path.relpath(plan_path, run_dir))
             windows = plan.get("window_outcomes") or []
+            cov_warnings = plan.get("coverage_warnings") or []
             if plan.get("audit_status") and (not status or plan["audit_status"] != "VERIFIED_EXHAUSTIVE"):
                 status = plan["audit_status"] if status in (None, "", "VERIFIED_EXHAUSTIVE") else status
             seen = {json.dumps(b, sort_keys=True, ensure_ascii=False) for b in blockers}
@@ -614,7 +707,20 @@ def load_coverage(run_dir: str, ledger: Dict[str, Any]) -> Dict[str, Any]:
                     seen.add(k)
         except Exception as e:  # unreadable audit file is itself a coverage gap
             blockers.append({"type": "COVERAGE_AUDIT_UNREADABLE", "reason": str(e)})
-    failed = [w for w in windows if w.get("outcome") == "FAILED"]
+    failed_all = [w for w in windows if w.get("outcome") == "FAILED"]
+    parents = cited_parent_deeds(run_dir)
+    pol_years = ec_policy_years()
+    blockers_all = blockers
+    blockers, exempt_b = apply_ec_coverage_policy(blockers_all, parents, years=pol_years)
+    failed, exempt_w = apply_ec_coverage_policy(failed_all, parents, years=pol_years)
+    policy_exempt = []
+    _seen_ex = set()
+    for it in exempt_b + exempt_w:
+        k = (it.get("job_id"), it.get("date_start"), it.get("date_end"))
+        if k not in _seen_ex:
+            _seen_ex.add(k)
+            policy_exempt.append({"job_id": it.get("job_id"), "date_start": it.get("date_start"), "date_end": it.get("date_end"),
+                                  "reason": it.get("reason"), "policy_note": it.get("policy_note")})
     by_type: Dict[str, int] = {}
     for b in blockers:
         t = b.get("type") if isinstance(b, dict) else "UNSPECIFIED"
@@ -656,6 +762,8 @@ def load_coverage(run_dir: str, ledger: Dict[str, Any]) -> Dict[str, Any]:
         verdict = "UNKNOWN"
     elif status == "VERIFIED_EXHAUSTIVE" and not blockers and not failed:
         verdict = "COMPLETE"
+    elif status in ("VERIFIED_EXHAUSTIVE", "INCOMPLETE_UNRESOLVED_PARCEL") and not blockers and not failed and policy_exempt:
+        verdict = "COMPLETE_WITHIN_POLICY"
     else:
         verdict = "INCOMPLETE"
     return {
@@ -669,5 +777,10 @@ def load_coverage(run_dir: str, ledger: Dict[str, Any]) -> Dict[str, Any]:
         "window_count": len(windows),
         "failed_jobs": [dict(v, reasons=sorted(v["reasons"])) for v in failed_jobs.values()],
         "note": ("A portal search that failed or was not executed is NOT evidence that no "
-                 "transaction exists for that period / survey.") if verdict != "COMPLETE" else "",
+                 "transaction exists for that period / survey.") if verdict not in ("COMPLETE", "COMPLETE_WITHIN_POLICY") else "",
+        "policy": {"rule": f"{pol_years}-year EC search is sufficient; older failed windows are non-blocking unless a cited parent deed falls in them",
+                   "years": pol_years, "cited_parent_deeds": parents,
+                   "policy_exempt_windows": policy_exempt,
+                   "blocking_count_before_policy": len(blockers_all) + len(failed_all)},
+        "coverage_warnings": cov_warnings,
     }

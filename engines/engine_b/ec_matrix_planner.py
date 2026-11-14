@@ -39,6 +39,34 @@ class ECMatrixPlanner:
     """Plans and constructs the complete EC search envelope from PR lineage data."""
 
     SYSTEM_START_DATE = "01-Jan-1975"
+    # Portal constraint: at most 3 VILLAGES per EC search; survey rows per search are unlimited.
+    MAX_VILLAGES_PER_QUERY = 3
+
+    @classmethod
+    def parse_bare_survey_numbers(cls, text: Any, exclude: Optional[Set[str]] = None) -> List[str]:
+        """
+        Survey numbers WITHOUT a subdivision in a schedule survey field, e.g. '173' or '45, 46/2'
+        -> ['173'] / ['45']. Numbers that are the survey part of a pair ('46' in '46/2') and any
+        number in `exclude` (Town Survey numbers) are never returned. Only for survey FIELDS,
+        never free-text remarks.
+        """
+        if not text:
+            return []
+        s_clean = cls.replace_tamil_subdivision_letters(str(text))
+        s_clean = re.sub(r'[\(\)\[\]]', ' ', s_clean)
+        # Remove every survey/subdivision pair first (173/2H, 173-2H, 173 உட்பிரிவு 2H).
+        s_rest = re.sub(r'\b[0-9]+\s*(?:உட்பிரிவு|sub\s*division|பிரிவு)\s*[0-9]+[A-Za-z0-9]*', ' ', s_clean, flags=re.I)
+        s_rest = re.sub(r'\b[0-9]+\s*[\/\-]\s*[0-9]+(?:\s*[\/\-]?\s*[A-Za-z0-9]+)*\b', ' ', s_rest)
+        # A bare survey field must be a plain list of numbers (no extents / door numbers / words).
+        if re.search(r'(?:sq|ft|feet|acre|cent|hect|ஏக்கர்|சதுர|door|plot|ward|block|மனை|கதவு)', s_rest, re.I):
+            return []
+        excl = {str(e).strip() for e in (exclude or set())}
+        out: List[str] = []
+        for m in re.finditer(r'(?<![0-9A-Za-z\.])([0-9]{1,4})(?![0-9A-Za-z\.\/\-])', s_rest):
+            n = m.group(1).lstrip("0") or "0"
+            if n != "0" and n not in excl and n not in out:
+                out.append(n)
+        return out
 
     @classmethod
     def plan_from_engine_a_run(cls, run_dir: str) -> Dict[str, Any]:
@@ -274,6 +302,7 @@ class ECMatrixPlanner:
         primary_surveys = set()
         parent_surveys = set()
         layout_surveys = set()
+        bare_surveys = set()  # (survey_no, "") from schedule survey fields with no subdivision
         tslr_entries = []
         plot_numbers = set()
         flat_numbers = set()
@@ -344,6 +373,25 @@ class ECMatrixPlanner:
                 # Town Survey (TSLR) pairs are municipal identifiers, not rural survey fields.
                 if explicit_ts_pairs:
                     deed_surveys = [(a, b) for a, b in deed_surveys if (str(a).strip(), str(b).strip().upper()) not in explicit_ts_pairs]
+                # Bare survey numbers (no subdivision, e.g. '173' in older deeds). Kept for the
+                # count-first union EC query only (legacy per-survey jobs are unchanged).
+                ts_excl = {str(a).strip() for a, _b in tslr_info.get("ts_pairs", [])}
+                ts_excl |= {str(t.get("survey_or_ts", "")).strip() for t in tslr_info.get("entries", []) if t.get("survey_or_ts")}
+                bare_src = []
+                if isinstance(sur_obj, dict):
+                    if sur_obj.get("raw"):
+                        bare_src.append(str(sur_obj["raw"]))
+                    elif sur_obj.get("survey") and not sur_obj.get("subdivision"):
+                        bare_src.append(str(sur_obj["survey"]))
+                elif isinstance(sur_obj, str):
+                    bare_src.append(sur_obj)
+                if sched.get("survey_subdivision_raw"):
+                    bare_src.append(sched["survey_subdivision_raw"])
+                paired_nos = {str(a).strip() for a, b in deed_surveys if str(b).strip()}
+                for b_txt in bare_src:
+                    for b_no in cls.parse_bare_survey_numbers(b_txt, exclude=ts_excl | paired_nos):
+                        bare_surveys.add((b_no, ""))
+
                 # Deduplicate clean (survey, subdivision) pairs
                 for s_no, sub_no in deed_surveys:
                     s_no = str(s_no).strip()
@@ -646,6 +694,29 @@ class ECMatrixPlanner:
                     })
                     job_seq += 1
 
+        # --- COUNT-FIRST UNION QUERIES (one combined EC search per SRO) ---
+        # ALL survey / subdivision numbers (root + every PR deed + layout + bare surveys) and ALL
+        # villages go into ONE query per SRO, 01-Jan-1975 to today. The orchestrator counts it first
+        # and halves the period only while the count exceeds the record threshold. Villages are
+        # grouped 3 per query later (after portal village matching).
+        union_pairs = sorted(set(primary_surveys) | set(parent_surveys) | set(layout_surveys) | set(bare_surveys))
+        union_queries = []
+        if union_pairs:
+            for uq_idx, sro_info in enumerate(sros_by_era if sros_by_era else [{"sro_name": "", "first_seen_year": 1975, "last_seen_year": current_year}], start=1):
+                sro_name = sro_info["sro_name"]
+                union_queries.append({
+                    "query_id": f"UQ_{uq_idx:02d}_{sro_name.replace(' ', '_') or 'SRO'}",
+                    "track": "COUNT_FIRST_UNION",
+                    "sro_name": sro_name,
+                    "deed_villages": sorted(villages),
+                    "surveys": [[a, b] for a, b in union_pairs],
+                    "date_start": cls.SYSTEM_START_DATE,
+                    "date_end": current_date_str,
+                    "search_mode": "SURVEY_WISE",
+                    "rationale": f"Count-first combined search: every deed-reflected survey ({len(union_pairs)}) and village "
+                                 f"in {sro_name or 'the SRO'}, {cls.SYSTEM_START_DATE} to {current_date_str}.",
+                })
+
         plan = {
             "created_at": datetime.now().isoformat(),
             "target_deeds_analyzed": len(deeds),
@@ -656,6 +727,7 @@ class ECMatrixPlanner:
                 "primary_surveys": [f"{s}/{sub}" if sub else s for s, sub in sorted(primary_surveys)],
                 "parent_surveys": [f"{s}/{sub}" if sub else s for s, sub in sorted(parent_surveys)],
                 "layout_surveys": [f"{s}/{sub}" if sub else s for s, sub in sorted(layout_surveys)],
+                "bare_surveys": sorted(s for s, _ in bare_surveys),
                 "plot_numbers": list(plot_numbers),
                 "flat_numbers": list(flat_numbers),
                 "tslr_entries": tslr_entries,
@@ -663,7 +735,8 @@ class ECMatrixPlanner:
                 "earliest_layout_year": earliest_layout_year
             },
             "total_search_jobs": len(search_jobs),
-            "search_jobs": search_jobs
+            "search_jobs": search_jobs,
+            "union_queries": union_queries
         }
 
         return plan

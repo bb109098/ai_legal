@@ -18,6 +18,7 @@ import re
 import time
 import json
 import glob
+import shutil
 import requests
 from datetime import datetime
 from typing import Dict, List, Any, Optional
@@ -25,7 +26,8 @@ from typing import Dict, List, Any, Optional
 from ec_matrix_planner import ECMatrixPlanner, SearchTrack
 from ec_date_splitter import ECDateSplitter
 from ec_master_merger import ECMasterMerger
-from ec_portal_client import ECPortalClient
+from ec_portal_client import ECPortalClient, PortalDailyLimitError
+from ec_count_first import ECCountFirstRunner, PLAN_FILENAME as EC_QUERY_PLAN_FILENAME, OK_STATUSES as CF_OK_STATUSES
 from engine_a_core import EngineACore
 from pdf_deterministic_extractor import PDFDeterministicExtractor
 
@@ -65,10 +67,20 @@ class ECEngineOrchestrator:
         engine_a_run_dir: str,
         output_base_dir: Optional[str] = None,
         simulate_live_portal: bool = False,
-        log_callback=None
+        log_callback=None,
+        ec_max_records: Optional[int] = None,
+        ec_max_searches: Optional[int] = None,
+        ec_session_reuse: Optional[bool] = None,
+        ec_count_first: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
         Runs the full EC Engine workflow using an Engine A PR lineage directory as input.
+
+        Count-first mode (default; disable with ec_count_first=False or AI_LEGAL_EC_COUNT_FIRST=0):
+        the planner's `union_queries` (ONE combined query per SRO with every deed survey + village)
+        are counted first and date-halved only while count > ec_max_records (default 200,
+        AI_LEGAL_EC_MAX_RECORDS). Final windows are saved to <run>/ec_query_plan.json and reused on
+        rerun. Survey-wise jobs of an SRO covered by a union query are not searched again.
         """
         def log(msg: str):
             if log_callback:
@@ -167,6 +179,10 @@ class ECEngineOrchestrator:
         ) -> List[Dict[str, Any]]:
             """Recursively queries TNREGINET, splitting the date interval when email prompt is triggered."""
             nonlocal session
+            if EngineACore.DAILY_LIMIT_HIT:
+                fail = ECPortalClient.daily_limit_result("skipped (limit reached earlier)")
+                _record_window(base_job_id, cur_start, cur_end, fail)
+                return [fail]
             log(f"      [Step] Querying interval {cur_start} to {cur_end} (depth={depth})...")
             
             clean_sro = sro_info['sro_name'].replace(' ', '_')
@@ -182,6 +198,11 @@ class ECEngineOrchestrator:
                     break
                 except Exception as e_init:
                     log(f"      [!] Session init attempt {s_att}/3 notice: {e_init}")
+                    if isinstance(e_init, PortalDailyLimitError):
+                        EngineACore.mark_daily_limit()
+                        fail = ECPortalClient.daily_limit_result("EC search page")
+                        _record_window(base_job_id, cur_start, cur_end, fail)
+                        return [fail]
                     if s_att < 3:
                         time.sleep(2 * s_att)
                         session = ECPortalClient.create_session()
@@ -254,6 +275,10 @@ class ECEngineOrchestrator:
                     res = {"success": False, "transient": True, "pdf_status": "PORTAL_TRANSIENT_ERROR", "error": str(e_tr)}
 
             results = []
+            if res and res.get("daily_limit"):
+                EngineACore.mark_daily_limit()
+                res["_window_outcome"] = _record_window(base_job_id, cur_start, cur_end, res)
+                return [res]
             if res.get("split_needed") or res.get("overflow"):
                 log(f"      [!] Portal email submission prompt active: records exceed synchronous threshold.")
                 log(f"      [⇄] Applying Adaptive Binary Halving on {cur_start} to {cur_end}...")
@@ -306,8 +331,195 @@ class ECEngineOrchestrator:
             window_outcomes.append({"job_id": job.get("job_id"), "date_start": job.get("date_start"),
                                     "date_end": job.get("date_end"), "outcome": "NOT_EXECUTED", "reason": reason})
 
+        # ---------------------------------------------------------------------------------
+        # STAGE 2a: COUNT-FIRST COMBINED QUERIES (one search per SRO with all surveys + villages)
+        # ---------------------------------------------------------------------------------
+        def _flag(env_name: str, explicit: Optional[bool], default: bool) -> bool:
+            if explicit is not None:
+                return bool(explicit)
+            v = os.environ.get(env_name, "")
+            return default if v == "" else v.strip().lower() not in ("0", "false", "no", "off")
+
+        count_first = _flag("AI_LEGAL_EC_COUNT_FIRST", ec_count_first, True)
+        session_reuse = _flag("AI_LEGAL_EC_SESSION_REUSE", ec_session_reuse, True)
+        union_sros: set = set()
+        coverage_warnings: List[Dict[str, Any]] = []
+        session_stats = {"captcha_sessions": 0, "reuse_ok": 0, "reuse_rejected": 0, "searches": 0,
+                         "search_step_transient_retries": 0, "session_reuse_enabled": session_reuse}
+        cf_summary: Dict[str, Any] = {"enabled": bool(count_first and plan.get("union_queries")), "queries": []}
+
+        if count_first and plan.get("union_queries"):
+            log("\n[STAGE 2a] Count-first combined EC queries (all deed surveys + villages per SRO)...")
+            cf_plan_path = os.path.join(engine_a_run_dir, EC_QUERY_PLAN_FILENAME)
+            cf_state: Dict[str, Any] = {"session": None, "ss": None, "fresh_needed": True}
+
+            def _new_cf_session() -> Optional[str]:
+                """Returns None on success, else a failure reason."""
+                for att in range(1, 4):
+                    try:
+                        cf_state["session"] = ECPortalClient.create_session()
+                        cf_state["ss"] = ECPortalClient.init_ec_session(cf_state["session"], log_callback=log)
+                        session_stats["captcha_sessions"] += 1
+                        cf_state["fresh_needed"] = False
+                        return None
+                    except PortalDailyLimitError:
+                        EngineACore.mark_daily_limit()
+                        return "PORTAL_DAILY_LIMIT"
+                    except Exception as e_s:
+                        log(f"      [!] Count-first session init {att}/3 notice: {e_s}")
+                        if att < 3:
+                            time.sleep(2 * att)
+                cf_state["ss"] = None
+                return "SESSION_INIT_FAILED"
+
+            def _make_search_fn(sro_info_q: Dict[str, str], items: List[Dict[str, str]]):
+                def _exec(start, end, out_pdf_path, print_attempts):
+                    ss = cf_state["ss"]
+                    try:
+                        return ECPortalClient.execute_ec_search(
+                            session=cf_state["session"], auth_token=ss["auth_token"], csrf_token=ss["csrf_token"],
+                            captcha_code=ss["captcha_code"], sro_info=sro_info_q, survey_items=items,
+                            start_date=start, end_date=end, output_pdf_path=out_pdf_path,
+                            base_form_fields=ss.get("base_form_fields"), log_callback=log,
+                            max_records=runner_threshold, print_attempts=print_attempts)
+                    except Exception as e_x:
+                        return {"success": False, "pdf_status": "SEARCH_FAILED", "error": str(e_x), "transient": False}
+
+                def search_fn(start, end, out_pdf_path, print_attempts):
+                    if EngineACore.DAILY_LIMIT_HIT:
+                        return ECPortalClient.daily_limit_result("skipped (limit reached earlier)")
+                    reused = bool(session_reuse and cf_state["ss"] and not cf_state["fresh_needed"])
+                    if not reused:
+                        why = _new_cf_session()
+                        if why == "PORTAL_DAILY_LIMIT":
+                            return ECPortalClient.daily_limit_result("EC search page")
+                        if why:
+                            return {"success": False, "pdf_status": why, "error": why, "_searches_used": 0}
+                    res = _exec(start, end, out_pdf_path, print_attempts)
+                    used = 1
+                    mode = "reused" if reused else "new"
+                    if reused and (res.get("session_rejected") or res.get("session_suspect")):
+                        session_stats["reuse_rejected"] += 1
+                        log("      [session] SESSION_REUSE_REJECTED: portal did not accept the reused captcha/session; "
+                            "retrying this window once with a new session.")
+                        why = _new_cf_session()
+                        if not why:
+                            res = _exec(start, end, out_pdf_path, print_attempts)
+                            used += 1
+                            mode = "reuse_rejected_then_new"
+                    elif reused:
+                        session_stats["reuse_ok"] += 1
+                    if res.get("transient") and res.get("portal_record_count") is None and not res.get("daily_limit"):
+                        # 'try after sometime' on the search step itself: one retry on a new session.
+                        session_stats["search_step_transient_retries"] += 1
+                        time.sleep(cls.WINDOW_TRANSIENT_BACKOFF_S)
+                        if not _new_cf_session():
+                            res = _exec(start, end, out_pdf_path, print_attempts)
+                            used += 1
+                    if res.get("daily_limit"):
+                        EngineACore.mark_daily_limit()
+                    # A certificate print ties the server-side report buffer to this session: next search
+                    # gets a fresh session. Pure count searches (overflow / nil) keep the session.
+                    cf_state["fresh_needed"] = not (res.get("split_needed") or res.get("overflow") or res.get("nil"))
+                    session_stats["searches"] += used
+                    res["_searches_used"] = used
+                    res["_session_mode"] = mode
+                    return res
+                return search_fn
+
+            runner_threshold = int(ec_max_records) if ec_max_records else None
+            runner = ECCountFirstRunner(
+                search_fn=lambda **kw: None,  # replaced per batch below
+                threshold=runner_threshold, max_searches=ec_max_searches, plan_path=cf_plan_path,
+                pdf_dir=ec_downloads_dir, log_callback=log,
+                is_daily_limited=lambda: EngineACore.DAILY_LIMIT_HIT, on_daily_limit=EngineACore.mark_daily_limit)
+            runner_threshold = runner.threshold
+            log(f"  + Threshold: {runner.threshold} records/window | min span {runner.min_span_days}d | "
+                f"search budget {runner.max_searches} | session reuse {'ON' if session_reuse else 'OFF'} | plan: {cf_plan_path}")
+
+            for uq in plan["union_queries"]:
+                sro_info_q, sro_score_q, sro_top_q = ECPortalClient.resolve_sro_hierarchy(uq["sro_name"], return_details=True)
+                if not sro_info_q:
+                    log(f"  [!] Count-first: unresolved SRO '{uq['sro_name']}' (score {sro_score_q:.2f}); falling back to per-job plan.")
+                    continue
+                if EngineACore.DAILY_LIMIT_HIT:
+                    _job_skipped({"job_id": uq["query_id"], "date_start": uq["date_start"], "date_end": uq["date_end"]}, "PORTAL_DAILY_LIMIT")
+                    union_sros.add(uq["sro_name"])
+                    continue
+                why = _new_cf_session()
+                if why:
+                    log(f"  [!] Count-first: session not available ({why}).")
+                    if why == "PORTAL_DAILY_LIMIT":
+                        _job_skipped({"job_id": uq["query_id"], "date_start": uq["date_start"], "date_end": uq["date_end"]}, why)
+                        union_sros.add(uq["sro_name"])
+                    continue
+                try:
+                    v_res = ECPortalClient.match_villages_with_dual_registry(
+                        session=cf_state["session"], csrf_token=cf_state["ss"]["csrf_token"],
+                        sro_id=sro_info_q["sro_id"], deed_villages=uq.get("deed_villages", []), log_callback=log)
+                except Exception as e_v:
+                    log(f"      [!] Village dual-registry resolution notice: {e_v}")
+                    v_res = {"matched_villages": [], "unresolved_villages": []}
+                if v_res.get("unresolved_villages"):
+                    audit_blockers.extend(v_res["unresolved_villages"])
+                matched = v_res.get("matched_villages") or []
+                uq["matched_portal_villages"] = [v[1] for v in matched]
+                if not matched:
+                    log(f"  [!] Count-first: no portal village matched for {uq['deed_villages']}; falling back to per-job plan.")
+                    continue
+                union_sros.add(uq["sro_name"])
+                surveys = [(str(a), str(b or "")) for a, b in uq.get("surveys", [])]
+                v_batches = [matched[i:i + ECMatrixPlanner.MAX_VILLAGES_PER_QUERY]
+                             for i in range(0, len(matched), ECMatrixPlanner.MAX_VILLAGES_PER_QUERY)]
+                log(f"  --> {uq['query_id']}: SRO {sro_info_q['sro_name']} | {len(surveys)} survey(s) "
+                    f"{[f'{a}/{b}' if b else a for a, b in surveys]} | {len(matched)} village(s) in {len(v_batches)} query batch(es)")
+                for b_idx, batch in enumerate(v_batches, start=1):
+                    items = [{"village_id": v_id, "survey_no": a, "subdivision_no": b} for v_id, _vn in batch for a, b in surveys]
+                    runner.search_fn = _make_search_fn(sro_info_q, items)
+                    cf_state["fresh_needed"] = False  # the village-matching session is reused for the first count
+                    qid = f"{uq['query_id']}_B{b_idx:02d}"
+                    rec = runner.run_query({"query_id": qid, "sro_name": sro_info_q["sro_name"],
+                                            "villages": [vn for _vi, vn in batch], "surveys": [list(p) for p in surveys],
+                                            "date_start": uq["date_start"], "date_end": uq["date_end"]})
+                    for w in rec["windows"]:
+                        ok_w = w["status"] in CF_OK_STATUSES
+                        row = {"job_id": qid, "date_start": w["date_start"], "date_end": w["date_end"],
+                               "outcome": w["status"] if ok_w else "FAILED",
+                               "reason": "OK" if ok_w else f"{w['status']}: {w.get('reason', '')}",
+                               "portal_record_count": w.get("search_count"), "pdf_record_count": w.get("pdf_record_count"),
+                               "pdf_saved": w.get("pdf_saved"), "resumed": bool(w.get("resumed")), "track": "COUNT_FIRST_UNION"}
+                        window_outcomes.append(row)
+                        if w.get("pdf_saved") and os.path.exists(w["pdf_saved"]):
+                            collected_pdf_paths.append(w["pdf_saved"])
+                        if not ok_w:
+                            audit_blockers.append({"type": "EC_WINDOW_NOT_CERTIFIED", "job_id": qid, "date_start": w["date_start"],
+                                                   "date_end": w["date_end"], "reason": w["status"],
+                                                   "portal_record_count": w.get("search_count")})
+                    for wn in rec["warnings"]:
+                        coverage_warnings.append(dict(wn, job_id=qid))
+                        if wn["type"] == "SPLIT_COUNT_SUM_MISMATCH":
+                            audit_blockers.append({"type": "EC_SPLIT_COUNT_MISMATCH", "job_id": qid, "date_start": wn["date_start"],
+                                                   "date_end": wn["date_end"], "reason": "SPLIT_COUNT_SUM_MISMATCH",
+                                                   "portal_record_count": wn["parent_count"]})
+                    cf_summary["queries"].append({"query_id": qid, "status": rec["status"], "final_windows": len(rec["windows"]),
+                                                  "resumed_windows": rec["resumed_windows"], "warnings": len(rec["warnings"])})
+                    log(f"      [=] {qid}: {rec['status']} | {rec['stats']['ok_windows']}/{len(rec['windows'])} window(s) verified "
+                        f"| searches so far {runner.searches_used}")
+            cf_summary["searches_used"] = runner.searches_used
+            cf_summary["threshold"] = runner.threshold
+            cf_summary["plan_file"] = cf_plan_path
+
         for job in plan["search_jobs"]:
             track = job.get("track", "")
+            if job.get("sro_name") in union_sros and track in ("MASTER_SRO_BATCH", SearchTrack.PRIMARY_SURVEY, SearchTrack.PARENT_SURVEY,
+                                                              SearchTrack.LAYOUT_AUXILIARY):
+                window_outcomes.append({"job_id": job["job_id"], "date_start": job.get("date_start"), "date_end": job.get("date_end"),
+                                        "outcome": "COVERED_BY_UNION_QUERY",
+                                        "reason": "surveys searched in the count-first combined query (its windows carry the verdict)"})
+                continue
+            if EngineACore.DAILY_LIMIT_HIT:
+                _job_skipped(job, "PORTAL_DAILY_LIMIT")
+                continue
             sro_info, sro_score, sro_top_3 = ECPortalClient.resolve_sro_hierarchy(job["sro_name"], return_details=True)
             if not sro_info:
                 log("\n" + "=" * 76)
@@ -515,6 +727,10 @@ class ECEngineOrchestrator:
         # Fetch official PDF for property encumbrance deeds
         fetched_official_pdfs = []
         for idx, (d_id, d_no, yr, s_name) in enumerate(candidate_deeds_to_fetch, start=len(existing_doc_ids)+1):
+            if EngineACore.DAILY_LIMIT_HIT:
+                log(f"  [!] PORTAL_DAILY_LIMIT: subsequent deed {d_id} not fetched.")
+                audit_blockers.append({"type": "SUBSEQUENT_DEED_NOT_FETCHED", "document_id": d_id, "reason": "PORTAL_DAILY_LIMIT"})
+                continue
             sro_info = ECPortalClient.resolve_sro_hierarchy(s_name)
             sro_id = sro_info["sro_id"] if sro_info else "20445:1"
             sro_name = sro_info["sro_name"] if sro_info else s_name
@@ -666,10 +882,19 @@ class ECEngineOrchestrator:
         log("\n[STAGE 3] Reconciling All EC PDFs into Master Property Ledger (1975-2026)...")
         
         # Save final audit status in plan
-        audit_status = "INCOMPLETE_UNRESOLVED_PARCEL" if audit_blockers else "VERIFIED_EXHAUSTIVE"
+        if EngineACore.DAILY_LIMIT_HIT:
+            audit_status = "PORTAL_DAILY_LIMIT"
+            audit_blockers.append({"type": "PORTAL_DAILY_LIMIT", "reason": "TNREGINET 'Maximum Limit of 100 request' page; "
+                                   "remaining searches were not run. Not evidence of no records - rerun with --resume_run."})
+        else:
+            audit_status = "INCOMPLETE_UNRESOLVED_PARCEL" if audit_blockers else "VERIFIED_EXHAUSTIVE"
         plan["audit_status"] = audit_status
         plan["audit_blockers"] = audit_blockers
         plan["window_outcomes"] = window_outcomes
+        plan["coverage_warnings"] = coverage_warnings
+        plan["count_first"] = cf_summary
+        plan["session_stats"] = session_stats
+        plan["portal_daily_limit"] = bool(EngineACore.DAILY_LIMIT_HIT)
         try:
             with open(plan_file, "w", encoding="utf-8") as fp:
                 json.dump(plan, fp, indent=2, ensure_ascii=False)
