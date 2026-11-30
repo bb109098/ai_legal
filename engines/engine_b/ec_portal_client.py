@@ -17,7 +17,7 @@ import json
 import time
 from datetime import datetime
 from typing import Dict, List, Any, Optional, Tuple
-from urllib.parse import urlencode
+from urllib.parse import urlencode, quote
 import requests
 import urllib3
 from bs4 import BeautifulSoup
@@ -676,6 +676,104 @@ class ECPortalClient:
         return session.post(url, data=b"", headers=headers, verify=False, timeout=timeout)
 
     @classmethod
+    def build_get_village_details_url(
+        cls,
+        csrf_token: str,
+        sro_id: str,
+        village_ids: List[str],
+        start_date: str,
+        end_date: str,
+        is_revenue_village: bool = False,
+    ) -> str:
+        """URL for the official getVillageDetails prelude (params on the query string).
+
+        searchDocDtlsYearWise() does `await getVillageDetails()` before the search POST.
+        For registration (non-revenue) villages the JS leaves surveyNumber and
+        subDivisionNumber at 0 and sends unique village ids as villageList (Array.toString).
+        """
+        unique: List[str] = []
+        for v in village_ids or []:
+            s = str(v or "").strip()
+            if s and s not in unique:
+                unique.append(s)
+        # Keep comma/colon/hyphen unescaped to match the official JS string concat.
+        def q(val: str) -> str:
+            return quote(str(val), safe=",:-")
+
+        return (
+            f"{cls.BASE_URL}?requestType=ApplicationRH&actionVal=getVillageDetails"
+            f"&screenId=8400001&villageList={q(','.join(unique))}"
+            f"&sroId={q(sro_id or '0')}"
+            f"&usrStartDt={q(start_date or '')}&usrEndDt={q(end_date or '')}"
+            f"&isRevenueVillage={str(bool(is_revenue_village)).lower()}"
+            f"&surveyNumber=0&subDivisionNumber=0"
+            f"&_csrf={csrf_token}"
+        )
+
+    @classmethod
+    def parse_village_details_response(cls, text: str) -> Dict[str, Any]:
+        """Mirror getReadyStateHandlerVillageDetails. Never treat a rejection as nil.
+
+        No `<#>` payload (or an empty second segment) => allowed, validVillage=1.
+        A non-empty payload allows the search only when it contains
+        'Data Availability Period for Village' (validVillage=2).
+        """
+        if cls.is_daily_limit_page(text or ""):
+            return {"allowed": False, "daily_limit": True, "valid_village": None, "message": ""}
+        parts = (text or "").split("<#>")
+        mid = parts[1] if len(parts) > 1 else ""
+        data = "".join(parts)
+        if mid is not None and str(mid).strip():
+            allowed = "Data Availability Period for Village" in data
+            return {
+                "allowed": allowed,
+                "daily_limit": False,
+                "valid_village": "2",
+                "message": re.sub(r"\s+", " ", data)[:300],
+            }
+        return {"allowed": True, "daily_limit": False, "valid_village": "1", "message": ""}
+
+    @classmethod
+    def village_details_rejected_result(cls, message: str = "") -> Dict[str, Any]:
+        return {
+            "success": False,
+            "overflow": False,
+            "split_needed": False,
+            "nil": False,
+            "transient": False,
+            "unrendered": False,
+            "error": "VILLAGE_DETAILS_REJECTED: getVillageDetails did not allow the search",
+            "pdf_saved": None,
+            "records": [],
+            "pdf_status": "VILLAGE_DETAILS_REJECTED",
+            "portal_record_count": None,
+            "count_field_present": False,
+            "village_details_message": message or "",
+        }
+
+    @classmethod
+    def post_get_village_details(
+        cls,
+        session,
+        csrf_token: str,
+        sro_id: str,
+        village_ids: List[str],
+        start_date: str,
+        end_date: str,
+        is_revenue_village: bool = False,
+        timeout: int = 20,
+    ):
+        """POST getVillageDetails the way the official XHR does: query string, empty body."""
+        headers = {
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": cls.EC_SEARCH_URL,
+        }
+        url = cls.build_get_village_details_url(
+            csrf_token, sro_id, village_ids, start_date, end_date, is_revenue_village
+        )
+        return session.post(url, data=b"", headers=headers, verify=False, timeout=timeout)
+
+    @classmethod
     def is_daily_limit_page(cls, text: Any) -> bool:
         if isinstance(text, (bytes, bytearray)):
             text = bytes(text[:200000]).decode("utf-8", errors="ignore")
@@ -874,6 +972,30 @@ class ECPortalClient:
             if village_id:
                 payload.append(('multi_cmb_Town', village_id))
                 payload.append(('multi_cmb_Town_Id', village_id))
+
+        # Official sequence: await getVillageDetails() before searchDocYearWise.
+        village_ids: List[str] = []
+        if survey_items:
+            village_ids = [str(s.get("village_id") or "") for s in survey_items]
+        elif village_id:
+            village_ids = [str(village_id)]
+        try:
+            vd_resp = cls.post_get_village_details(
+                session, csrf_token, sro_info.get("sro_id") or "", village_ids, start_date, end_date,
+                is_revenue_village=False, timeout=20,
+            )
+        except (ConnectionResetError, requests.exceptions.RequestException, Exception) as e_vd:
+            log(f"      [!] getVillageDetails network error (not treated as nil): {e_vd}")
+            return cls.village_details_rejected_result(str(e_vd))
+        if cls.is_daily_limit_page(getattr(vd_resp, "text", "") or ""):
+            log("      [!] PORTAL DAILY LIMIT page on getVillageDetails. Stopping portal calls.")
+            return cls.daily_limit_result("getVillageDetails")
+        vd = cls.parse_village_details_response(getattr(vd_resp, "text", "") or "")
+        if not vd.get("allowed"):
+            log("      [!] getVillageDetails did not allow the search (not a nil result).")
+            return cls.village_details_rejected_result(vd.get("message") or "")
+        if vd.get("valid_village"):
+            update_or_add(payload, "validVillage", vd["valid_village"])
 
         resp = None
         for attempt in range(1, 4):

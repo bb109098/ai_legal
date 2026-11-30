@@ -168,7 +168,7 @@ def test_portal_client_max_records_and_count_only():
     assert res["split_needed"] is True and res["portal_record_count"] == 150   # value-before-name order parsed
     s = _CountSession(150)
     res = ECPortalClient.execute_ec_search(session=s, count_only=True, **_KW)
-    assert res["count_only"] and res["portal_record_count"] == 150 and not res["split_needed"] and s.posts == 1
+    assert res["count_only"] and res["portal_record_count"] == 150 and not res["split_needed"] and s.posts == 2
     res = ECPortalClient.execute_ec_search(session=_CountSession(212), **_KW)   # legacy default: >= 200
     assert res["split_needed"] is True
 

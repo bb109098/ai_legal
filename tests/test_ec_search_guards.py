@@ -190,11 +190,19 @@ def test_empty_results_table_with_count_zero_may_be_nil():
 def test_search_post_puts_fields_on_query_string_with_empty_body():
     sess = _CaptureSession(RESULTS_HTML)
     ECPortalClient.execute_ec_search(session=sess, count_only=True, **_KW)
-    assert len(sess.posts) == 1
-    post = sess.posts[0]
-    assert post["data"] == b""
+    vd_posts = [p for p in sess.posts if "actionVal=getVillageDetails" in p["url"]]
+    search_posts = [p for p in sess.posts if "actionVal=searchDocYearWise" in p["url"]]
+    assert len(vd_posts) == 1 and len(search_posts) == 1
+    assert vd_posts[0]["data"] == b"" and search_posts[0]["data"] == b""
+    vd = vd_posts[0]["url"]
+    assert "villageList=17908" in vd
+    assert "sroId=20445:1" in vd or "sroId=20445%3A1" in vd
+    assert "usrStartDt=30-Jul-2019" in vd
+    assert "usrEndDt=20-May-2020" in vd
+    assert "isRevenueVillage=false" in vd
+    assert "surveyNumber=0" in vd and "subDivisionNumber=0" in vd
+    post = search_posts[0]
     url = post["url"]
-    assert "actionVal=searchDocYearWise" in url
     assert "txt_PeriodStartDt=30-Jul-2019" in url
     assert "txt_PeriodEndDt=20-May-2020" in url
     assert "multi_SurveyNo=173" in url
@@ -204,3 +212,29 @@ def test_search_post_puts_fields_on_query_string_with_empty_body():
     assert post["headers"].get("Referer") == ECPortalClient.EC_SEARCH_URL
     # The official JS also sends captcha on the query string; do not print it.
     assert "txt_Captcha=" in url
+
+
+def test_get_village_details_empty_payload_allows_search():
+    parsed = ECPortalClient.parse_village_details_response("")
+    assert parsed["allowed"] is True and parsed["valid_village"] == "1"
+    parsed = ECPortalClient.parse_village_details_response("<#>")
+    assert parsed["allowed"] is True and parsed["valid_village"] == "1"
+
+
+def test_get_village_details_availability_notice_allows_search():
+    html = "Note<#>Data Availability Period for Village K-Abishekapuram is 01-Jan-1989 to 30-Nov-2026"
+    parsed = ECPortalClient.parse_village_details_response(html)
+    assert parsed["allowed"] is True and parsed["valid_village"] == "2"
+
+
+def test_get_village_details_other_warning_is_not_nil():
+    html = "Error<#>Village not available for this SRO"
+    parsed = ECPortalClient.parse_village_details_response(html)
+    assert parsed["allowed"] is False
+    sess = _CaptureSession(html)
+    res = ECPortalClient.execute_ec_search(session=sess, count_only=True, **_KW)
+    assert res["success"] is False and res["nil"] is False
+    assert res["pdf_status"] == "VILLAGE_DETAILS_REJECTED"
+    # Only the prelude was posted; the search itself must not run.
+    assert sum("searchDocYearWise" in p["url"] for p in sess.posts) == 0
+    assert ECEngineOrchestrator.classify_window_result(res)["outcome"] == "FAILED"
