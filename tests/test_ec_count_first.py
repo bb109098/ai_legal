@@ -14,7 +14,7 @@ import ec_portal_client as portal_mod
 from ec_matrix_planner import ECMatrixPlanner
 from engine_a_core import EngineACore
 import ec_engine_orchestrator as orch_mod
-from ec_engine_orchestrator import should_rotate_session_after_result,  ECEngineOrchestrator
+from ec_engine_orchestrator import phase1_session_should_rotate, ECEngineOrchestrator
 import ec_property_tracer as T
 from title_scrutiny_engine import TitleScrutinyEngine, TitleRiskStatus
 
@@ -40,8 +40,8 @@ def _dates(n, start="01-Jan-1975", end="14-Nov-2026", dense=None):
 
 
 class FakePortal:
-    """search_fn compatible with ECCountFirstRunner: counts documents in a window; above the
-    threshold -> overflow; otherwise writes a 'PDF' with that many records."""
+    """Phase-aware fake: count_only=True never writes a PDF; downloads write one.
+    error_windows apply only to the download phase (Phase 1 must still obtain the count)."""
     def __init__(self, docs, threshold=200, error_windows=(), pdf_count_delta=None, daily_limit_after=None, count_bias=None):
         self.docs = docs
         self.threshold = threshold
@@ -50,17 +50,35 @@ class FakePortal:
         self.daily_limit_after = daily_limit_after
         self.count_bias = count_bias or {}
         self.calls = []
+        self.count_calls = []
+        self.download_calls = []
+        self.download_sessions = []
         self.pdf_counts = {}
 
     def count(self, start, end):
         s, e = D.parse_date(start), D.parse_date(end)
         return sum(1 for d in self.docs if s <= d <= e) + self.count_bias.get((start, end), 0)
 
-    def __call__(self, start, end, out_pdf_path, print_attempts):
+    def __call__(self, start, end, out_pdf_path="", print_attempts=None, count_only=False,
+                 expected_count=None, attempt=1, **kw):
         self.calls.append((start, end))
+        if count_only:
+            self.count_calls.append((start, end))
+        else:
+            self.download_calls.append((start, end))
+            self.download_sessions.append(id(self) + attempt + len(self.download_calls))
         if self.daily_limit_after is not None and len(self.calls) > self.daily_limit_after:
             return ECPortalClient.daily_limit_result("test")
         c = self.count(start, end)
+        if count_only:
+            if c > self.threshold:
+                return {"success": False, "overflow": True, "split_needed": True, "portal_record_count": c,
+                        "count_field_present": True, "pdf_status": "OVERFLOW", "count_only": True}
+            if c == 0:
+                return {"success": True, "nil": True, "portal_record_count": 0, "count_field_present": True,
+                        "count_only": True, "pdf_status": "COUNT_ONLY"}
+            return {"success": True, "count_only": True, "overflow": False, "split_needed": False,
+                    "portal_record_count": c, "count_field_present": True, "pdf_status": "COUNT_ONLY"}
         if c > self.threshold:
             return {"success": False, "overflow": True, "split_needed": True, "portal_record_count": c, "count_field_present": True}
         if c == 0:
@@ -70,7 +88,9 @@ class FakePortal:
                     "count_field_present": True}
         with open(out_pdf_path, "wb") as fp:
             fp.write(b"%PDF-1.4 " + b"x" * 2000)
-        self.pdf_counts[out_pdf_path] = c + self.pdf_count_delta.get((start, end), 0)
+        # Identity target is the Phase-1 count when provided.
+        recorded = (expected_count if expected_count is not None else c) + self.pdf_count_delta.get((start, end), 0)
+        self.pdf_counts[out_pdf_path] = recorded
         return {"success": True, "pdf_saved": out_pdf_path, "pdf_status": "CERTIFIED", "portal_record_count": c,
                 "count_field_present": True}
 
@@ -120,7 +140,9 @@ def test_split_sum_mismatch_is_a_coverage_warning(tmp_path):
 def test_small_window_needs_one_search_only(tmp_path):
     portal = FakePortal(_dates(26))
     rec = _runner(tmp_path, portal).run_query(Q)
-    assert len(portal.calls) == 1 and rec["windows"][0]["status"] == CF.CERTIFIED
+    assert portal.count_calls == [("01-Jan-1975", "14-Nov-2026")]
+    assert portal.download_calls == [("01-Jan-1975", "14-Nov-2026")]
+    assert len(portal.calls) == 2 and rec["windows"][0]["status"] == CF.CERTIFIED
 
 
 # ------------------------------------------------------------------ 2. threshold
@@ -202,8 +224,10 @@ def test_plan_saved_and_resume_skips_verified_windows(tmp_path):
     p2 = FakePortal(docs)
     second = _runner(tmp_path, p2).run_query(Q)
     last = (stored["windows"][-1]["date_start"], stored["windows"][-1]["date_end"])
-    assert p2.calls == [last]                      # only the failed window is searched again
-    assert second["status"] == "COMPLETE" and second["resumed_windows"] == len(leaves) - 1
+    assert p2.count_calls == []                    # Phase-1 counts are all reused
+    assert p2.calls == p2.download_calls == [last]  # only the failed window is re-downloaded
+    assert second["status"] == "COMPLETE"
+    assert second["resumed_windows"] == len(leaves)  # every counted leaf was reused; last was re-downloaded
 
 
 # ------------------------------------------------------------------ 4. PDF count mismatch
@@ -392,7 +416,9 @@ def test_orchestrator_count_first_union_and_session_reuse(monkeypatch, tmp_path)
     def fake_exec(**kw):
         seen_items.append(len(kw["survey_items"]))
         assert kw["max_records"] == 190
-        return portal(kw["start_date"], kw["end_date"], kw["output_pdf_path"], kw["print_attempts"])
+        return portal(kw["start_date"], kw["end_date"], kw.get("output_pdf_path") or "",
+                      kw.get("print_attempts"), count_only=kw.get("count_only", False),
+                      expected_count=kw.get("expected_count"), attempt=kw.get("attempt", 1))
 
     monkeypatch.setattr(orch_mod, "ECCountFirstRunner", lambda **kw: ECCountFirstRunner(count_pdf_fn=lambda p: portal.pdf_counts.get(p), **kw))
     run, inits = _orch_env(monkeypatch, tmp_path, fake_exec, UNION_PLAN)
@@ -404,14 +430,17 @@ def test_orchestrator_count_first_union_and_session_reuse(monkeypatch, tmp_path)
     assert outc["JOB_01_MASTER"] == outc["JOB_02_PRIMARY_SF_173_2H"] == "COVERED_BY_UNION_QUERY"
     assert out["audit_status"] == "VERIFIED_EXHAUSTIVE"
     st = out["session_stats"]
-    # first count (overflow) reused the village-matching session; every window after
-    # overflow or a certified print starts a fresh session (portal print buffer).
-    assert st["reuse_ok"] >= 1 and st["captcha_sessions"] == len(inits) < len(portal.calls) + 1
+    # Phase 1: overflow and child counts reuse the village-matching session.
+    # Phase 2: one brand-new session per download window.
+    assert st["reuse_ok"] >= 1
+    assert st["phase1_counts"] >= 1 and st["phase2_downloads"] >= 1
+    assert st["phase2_sessions"] == st["phase2_downloads"]
+    assert st["captcha_sessions"] == len(inits)
     cf_plan = json.load(open(run / CF.PLAN_FILENAME, encoding="utf-8"))
     tree = next(iter(cf_plan["queries"].values()))["split_tree"]
-    # live overflow nodes record overflow via flags, not always pdf_status="OVERFLOW"
     assert tree[0]["search_count"] and tree[0]["search_count"] > 190, tree
-    assert tree[1]["session"] == "new", tree
+    # child COUNT in Phase 1 reuses the overflow session (printing is a later session)
+    assert tree[1]["session"] == "reused", tree
 
 
 def test_orchestrator_session_reuse_rejected_falls_back(monkeypatch, tmp_path):
@@ -426,7 +455,9 @@ def test_orchestrator_session_reuse_rejected_falls_back(monkeypatch, tmp_path):
             return {"success": True, "nil": True, "portal_record_count": 0, "count_field_present": True}
         if state["n"] == 2:   # first search of the second village batch, reused session
             return {"success": False, "session_rejected": True, "pdf_status": "SESSION_REJECTED", "portal_record_count": None}
-        return portal(kw["start_date"], kw["end_date"], kw["output_pdf_path"], kw["print_attempts"])
+        return portal(kw["start_date"], kw["end_date"], kw.get("output_pdf_path") or "",
+                      kw.get("print_attempts"), count_only=kw.get("count_only", False),
+                      expected_count=kw.get("expected_count"), attempt=kw.get("attempt", 1))
 
     monkeypatch.setattr(orch_mod, "ECCountFirstRunner", lambda **kw: ECCountFirstRunner(count_pdf_fn=lambda p: portal.pdf_counts.get(p), **kw))
     plan = json.loads(json.dumps(UNION_PLAN))
@@ -440,15 +471,43 @@ def test_orchestrator_session_reuse_rejected_falls_back(monkeypatch, tmp_path):
     assert out["audit_status"] == "VERIFIED_EXHAUSTIVE"
 
 
-def test_should_rotate_session_after_overflow_and_print_failure():
-    assert should_rotate_session_after_result({"split_needed": True, "overflow": True, "portal_record_count": 206}) is True
-    assert should_rotate_session_after_result({"pdf_status": "OVERFLOW", "portal_record_count": 206}) is True
-    assert should_rotate_session_after_result({"pdf_status": "PRINT_FAILED", "portal_record_count": 83}) is True
-    assert should_rotate_session_after_result({"pdf_status": "IDENTITY_MISMATCH"}) is True
-    assert should_rotate_session_after_result({"pdf_status": "CERTIFIED", "pdf_saved": "x.pdf"}) is True
-    assert should_rotate_session_after_result({"session_rejected": True}) is True
-    # a plain successful count that did not print (NIL) may keep the session
-    assert should_rotate_session_after_result({"success": True, "nil": True, "portal_record_count": 0, "pdf_status": "NIL"}) is False
+def test_phase1_session_rotates_only_on_rejection():
+    # Overflow no longer rotates the count session; downloads use a fresh session instead.
+    assert phase1_session_should_rotate({"split_needed": True, "overflow": True, "portal_record_count": 206}) is False
+    assert phase1_session_should_rotate({"pdf_status": "OVERFLOW"}) is False
+    assert phase1_session_should_rotate({"pdf_status": "COUNT_ONLY", "portal_record_count": 83}) is False
+    assert phase1_session_should_rotate({"session_rejected": True}) is True
+    assert phase1_session_should_rotate({"unrendered": True}) is True
+    assert phase1_session_should_rotate({"success": True, "nil": True, "portal_record_count": 0, "pdf_status": "NIL"}) is False
+
+
+def test_two_phase_count_then_download_for_overflow_shape(tmp_path):
+    """1579-shaped: 206 records split into two leaves = 3 count searches + 2 downloads."""
+    logs = []
+    portal = FakePortal(_dates(206), threshold=190)
+    rec = ECCountFirstRunner(
+        search_fn=portal, threshold=190, plan_path=str(tmp_path / CF.PLAN_FILENAME),
+        pdf_dir=str(tmp_path), count_pdf_fn=lambda p: portal.pdf_counts.get(p),
+        log_callback=lambda m: None, user_log=logs.append,
+    ).run_query(Q)
+    assert rec["status"] == "COMPLETE"
+    assert len(portal.count_calls) == 3
+    assert portal.count_calls[0] == ("01-Jan-1975", "14-Nov-2026")
+    assert len(portal.download_calls) == 2
+    assert sum(w["search_count"] for w in rec["windows"]) == 206
+    assert all(w["status"] == CF.CERTIFIED and w["search_count"] <= 190 for w in rec["windows"])
+    assert any(m.startswith("Phase 1: counting...") for m in logs)
+    assert any("Phase 2: downloading window 1/2" in m for m in logs)
+    assert any("Phase 2: downloading window 2/2" in m for m in logs)
+    # resume reuses counts: only no downloads if already CERTIFIED
+    p2 = FakePortal(_dates(206), threshold=190)
+    rec2 = ECCountFirstRunner(
+        search_fn=p2, threshold=190, plan_path=str(tmp_path / CF.PLAN_FILENAME),
+        pdf_dir=str(tmp_path), count_pdf_fn=lambda p: p2.pdf_counts.get(p) or portal.pdf_counts.get(p),
+        log_callback=lambda m: None,
+    ).run_query(Q)
+    assert rec2["status"] == "COMPLETE"
+    assert p2.count_calls == [] and p2.download_calls == []
 
 
 def test_orchestrator_daily_limit_marks_run(monkeypatch, tmp_path):

@@ -1,25 +1,28 @@
 """
 ec_count_first.py - Count-first EC window planner / executor (deterministic, no LLM)
 =====================================================================================
-Agreed design (user, Nov 2026):
-  1. ONE combined EC query per SRO: every survey / subdivision number and village harvested from the
-     root deed + all PR deeds (+ layout / bare surveys). Villages go 3 per query (portal limit);
-     survey rows per query are unlimited.
-  2. Count first: search 01-Jan-1975 .. today WITHOUT a PDF and read countNoRecords.
-  3. While a window's count > threshold (default 190) halve the period and count each half.
-     Only parts still > threshold recurse. Child counts must sum to the parent count (else a
-     coverage warning). A window that cannot be halved below the minimum span is marked.
-  4. Every final window is saved in ec_query_plan.json (villages, surveys, dates, count, status)
-     and reused on rerun: verified windows are not searched again.
-  5. Per final window the certificate PDF is downloaded and identified (header + serial count).
-     A mismatch makes the window INCOMPLETE (never clear). A window already at or below the
-     threshold whose print fails is retried on the SAME window, then marked PRINT_FAILED —
-     it is never date-split. Total searches are bounded by a budget.
-  6. 'Maximum Limit of 100 request' stops everything: PORTAL_DAILY_LIMIT, never "no records".
+Agreed design (user, Nov 2026; confirmed t70u — two strict phases):
 
-The runner is transport-agnostic: `search_fn(start, end, out_pdf_path, print_attempts)` performs
-one portal search (+ certificate download when count <= threshold) and returns the
-ECPortalClient.execute_ec_search result dict. That keeps it fully testable offline.
+  Phase 1 COUNT (session may be reused across counts; no certificate is printed):
+    1. ONE combined EC query per SRO. Villages go 3 per query; survey rows are unlimited.
+    2. Search the full period WITHOUT a PDF and read countNoRecords.
+    3. While a window's count > threshold (default 190) halve the period and count each half.
+       Child counts must sum to the parent (else a coverage warning). A window that cannot
+       be halved below the minimum span is marked OVERFLOW_AT_MIN_SPAN.
+    4. Every counted leaf is saved in ec_query_plan.json and reused on resume (no recount).
+
+  Phase 2 DOWNLOAD (one brand-new portal session per window; never a second search in it):
+    5. For each counted leaf with 0 < count <= threshold, open a fresh session (new cookies,
+       new captcha), do exactly ONE search for that period, and print immediately.
+    6. The saved Phase-1 count is the identity/serial target. A same-window retry opens
+       another fresh session (one search + one print). Print failure is never date-split.
+    7. NIL windows (count 0) are not downloaded.
+
+  8. 'Maximum Limit of 100 request' stops everything: PORTAL_DAILY_LIMIT, never "no records".
+
+`search_fn` is the Phase-1 count transport (`count_only=True`). `download_fn` (optional;
+falls back to `search_fn` with `count_only=False` and `expected_count`) is Phase 2.
+Both return an execute_ec_search-style dict. Fully testable offline.
 """
 
 import os
@@ -29,13 +32,14 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ec_date_splitter import ECDateSplitter
-from ec_constants import overflow_threshold, PRINT_MAX_ATTEMPTS
+from ec_constants import overflow_threshold, PRINT_MAX_ATTEMPTS, print_backoffs
 
 PLAN_FILENAME = "ec_query_plan.json"
 
 # Final window statuses
-CERTIFIED = "CERTIFIED"                      # authentic PDF, PDF count == search count
+CERTIFIED = "CERTIFIED"                      # authentic PDF, PDF count == Phase-1 search count
 NIL_VERIFIED = "NIL_VERIFIED"                # countNoRecords explicitly 0
+COUNTED = "COUNTED"                          # Phase 1 done, awaiting Phase 2 download
 SPLIT = "SPLIT"                              # internal node (count > threshold or adaptive split)
 INCOMPLETE_COUNT_MISMATCH = "INCOMPLETE_PDF_COUNT_MISMATCH"
 OVERFLOW_AT_MIN_SPAN = "OVERFLOW_AT_MIN_SPAN"
@@ -46,6 +50,13 @@ PORTAL_DAILY_LIMIT = "PORTAL_DAILY_LIMIT"
 BUDGET_EXHAUSTED = "BUDGET_EXHAUSTED"
 FAILED = "FAILED"
 OK_STATUSES = (CERTIFIED, NIL_VERIFIED)
+COUNTED_REUSE_STATUSES = (
+    CERTIFIED, NIL_VERIFIED, COUNTED, PRINT_FAILED, IDENTITY_MISMATCH,
+    INCOMPLETE_COUNT_MISMATCH, OVERFLOW_AT_MIN_SPAN, PORTAL_ERROR,
+)
+DOWNLOAD_RETRY_STATUSES = (
+    COUNTED, PRINT_FAILED, IDENTITY_MISMATCH, INCOMPLETE_COUNT_MISMATCH, PORTAL_ERROR,
+)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -301,8 +312,10 @@ class ECCountFirstRunner:
         is_daily_limited: Optional[Callable[[], bool]] = None,
         on_daily_limit: Optional[Callable[[], None]] = None,
         user_log: Optional[Callable[[str], None]] = None,
+        download_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     ):
         self.search_fn = search_fn
+        self.download_fn = download_fn
         self.threshold = int(threshold if threshold is not None else default_threshold())
         self.min_span_days = int(min_span_days if min_span_days is not None else default_min_span_days())
         self.max_searches = int(max_searches if max_searches is not None else default_max_searches())
@@ -341,12 +354,25 @@ class ECCountFirstRunner:
             self.log(f"      [!] Could not save {PLAN_FILENAME}: {e}")
 
     # ------------------------------------------------------------------ resume
+    def _certified_pdf_present(self, w: Dict[str, Any]) -> bool:
+        p = w.get("pdf_saved") or ""
+        return bool(p) and os.path.exists(p) and os.path.getsize(p) > 1000
+
     def _resumable(self, w: Dict[str, Any]) -> bool:
+        """Phase-1 resume: the window already has a saved count (or is a verified NIL)."""
         if w.get("status") == NIL_VERIFIED:
             return True
-        if w.get("status") == CERTIFIED:
-            p = w.get("pdf_saved") or ""
-            return bool(p) and os.path.exists(p) and os.path.getsize(p) > 1000
+        if w.get("status") not in COUNTED_REUSE_STATUSES:
+            return False
+        if w.get("status") == CERTIFIED and self._certified_pdf_present(w):
+            return True
+        return isinstance(w.get("search_count"), int)
+
+    def _needs_download(self, w: Dict[str, Any]) -> bool:
+        if w.get("status") == CERTIFIED and not self._certified_pdf_present(w):
+            return isinstance(w.get("search_count"), int) and int(w["search_count"]) > 0
+        if w.get("status") in DOWNLOAD_RETRY_STATUSES:
+            return isinstance(w.get("search_count"), int) and int(w["search_count"]) > 0
         return False
 
     # ------------------------------------------------------------------ main
@@ -379,9 +405,13 @@ class ECCountFirstRunner:
         }
         self.plan["queries"][sig] = rec
         if done:
-            self.log(f"      [↺] Resume: {len(done)} verified window(s) of {qid} reused from {PLAN_FILENAME}.")
+            self.log(f"      [↺] Resume: {len(done)} counted window(s) of {qid} reused from {PLAN_FILENAME}.")
 
+        self.user_log("Phase 1: counting...")
         self._process(rec, qid, query["date_start"], query["date_end"], done, depth=0)
+        self._save()
+
+        self._download_leaves(rec, qid)
 
         ok = all(w["status"] in OK_STATUSES for w in rec["windows"]) and bool(rec["windows"])
         rec["status"] = "COMPLETE" if ok else (PORTAL_DAILY_LIMIT if self.daily_limit_hit else "INCOMPLETE")
@@ -443,7 +473,8 @@ class ECCountFirstRunner:
 
         out_pdf = self._pdf_path(qid, start, end)
         self.log(f"      [Count] {qid} {start} .. {end} (depth={depth}, threshold={self.threshold})")
-        res = self.search_fn(start=start, end=end, out_pdf_path=out_pdf, print_attempts=self.error_print_attempts) or {}
+        res = self.search_fn(start=start, end=end, out_pdf_path=out_pdf, print_attempts=0,
+                             count_only=True) or {}
         self.searches_used += int(res.get("_searches_used") or 1)
         count = res.get("portal_record_count")
         count = int(count) if isinstance(count, (int, float)) or (isinstance(count, str) and count.isdigit()) else None
@@ -476,50 +507,129 @@ class ECCountFirstRunner:
             self._leaf(rec, start, end, FAILED, count, reason="NIL_UNVERIFIED (count field not rendered)")
             return None
 
-        pdf = res.get("pdf_saved")
-        if res.get("success") and pdf and os.path.exists(pdf):
-            n_raw = self.count_pdf_fn(pdf)
-            if isinstance(n_raw, dict):
-                cands = [v for v in (n_raw.get("unique"), n_raw.get("rows")) if isinstance(v, int)]
-                n_pdf = n_raw.get("unique")
-                if count is not None and count in cands:
-                    n_pdf = count
-            else:
-                n_pdf = n_raw
-            if count is not None and n_pdf is not None and n_pdf == count:
-                self.user_log(f"CERTIFIED  {qid}  {start} .. {end}  count={count}  {os.path.basename(pdf)}")
-                self._leaf(rec, start, end, CERTIFIED, count, pdf_saved=pdf, pdf_record_count=n_pdf,
-                           reason="OK", identity=res.get("identity") or {})
-            else:
-                self.log(f"      [!] PDF record count {n_pdf} != search count {count} for {start}..{end}: window INCOMPLETE.")
-                self.user_log(f"COUNT_MISMATCH  {qid}  {start} .. {end}  pdf={n_pdf} search={count}")
-                self._leaf(rec, start, end, INCOMPLETE_COUNT_MISMATCH, count, pdf_saved=pdf, pdf_record_count=n_pdf,
-                           reason=f"PDF has {n_pdf} record(s), search count {count}")
-            return count
-
-        if res.get("transient") or res.get("pdf_status") in (
-            "PORTAL_TRANSIENT_ERROR", "ERROR_PAGE", "PRINT_FAILED", "IDENTITY_MISMATCH"
+        # Phase 1 never prints. A clean count at or below the threshold is saved
+        # and downloaded later in a fresh session.
+        blocked = res.get("transient") or res.get("daily_limit") or res.get("session_rejected") or res.get("unrendered") or (
+            res.get("pdf_status") in (
+                "PORTAL_TRANSIENT_ERROR", "ERROR_PAGE", "PRINT_FAILED", "IDENTITY_MISMATCH",
+                "SESSION_REJECTED", "SEARCH_FAILED", "SESSION_INIT_FAILED", "UNRENDERED_SEARCH",
+                "PORTAL_DAILY_LIMIT",
+            )
+        )
+        if count is not None and count <= self.threshold and not blocked and (
+            res.get("count_field_present") or res.get("count_only") or res.get("success")
+            or res.get("pdf_status") in ("COUNT_ONLY", "COUNTED", None)
         ):
-            # Never date-split a window whose count is already within the cap: the print
-            # failed, the count did not overflow. Resume may retry print on this same window.
-            status = IDENTITY_MISMATCH if res.get("pdf_status") == "IDENTITY_MISMATCH" else PRINT_FAILED
-            reason = str(res.get("error") or res.get("pdf_status") or "print failed")
-            ident = res.get("identity") or {}
-            if ident.get("mismatches"):
-                reason = f"{reason}; identity {ident.get('reason')}"
-            self.log(f"      [!] Print failed for {start}..{end} at count {count} (<= {self.threshold}); "
-                     f"not splitting. Marking {status}.")
-            self.user_log(f"{status}  {qid}  {start} .. {end}  count={count}  {reason}")
-            rec["warnings"].append({"type": "PRINT_FAILED_NO_SPLIT", "date_start": start, "date_end": end,
-                                    "failed_at_count": count, "threshold": self.threshold, "status": status})
-            self._leaf(rec, start, end, status, count, reason=reason, identity=ident,
-                       print_meta=res.get("print_meta") or {})
+            self.user_log(f"COUNTED  {qid}  {start} .. {end}  count={count}")
+            self._leaf(rec, start, end, COUNTED, count, reason="Phase 1 count; download deferred")
             return count
 
         self._leaf(rec, start, end, FAILED, count, reason=str(res.get("pdf_status") or res.get("error") or "SEARCH_FAILED"))
         return count
 
+
+    def _download_leaves(self, rec: Dict[str, Any], qid: str) -> None:
+        pending = [w for w in rec["windows"] if self._needs_download(w)]
+        n = len(pending)
+        if not n:
+            return
+        for i, w in enumerate(pending, 1):
+            if self._stopped():
+                w["status"] = PORTAL_DAILY_LIMIT
+                w["reason"] = "daily limit reached before download"
+                continue
+            self.user_log(
+                f"Phase 2: downloading window {i}/{n}  {w['date_start']} .. {w['date_end']}  "
+                f"count={w.get('search_count')}"
+            )
+            self._download_window(rec, qid, w)
+        self._save()
+
+    def _apply_pdf_count(self, rec, qid, w, pdf, count, identity, print_meta) -> None:
+        n_raw = self.count_pdf_fn(pdf) if pdf else None
+        if isinstance(n_raw, dict):
+            cands = [v for v in (n_raw.get("unique"), n_raw.get("rows")) if isinstance(v, int)]
+            n_pdf = n_raw.get("unique")
+            if count is not None and count in cands:
+                n_pdf = count
+        else:
+            n_pdf = n_raw
+        w["pdf_saved"] = pdf
+        w["pdf_record_count"] = n_pdf
+        w["identity"] = identity or {}
+        w["print_meta"] = print_meta or {}
+        if count is not None and n_pdf is not None and n_pdf == count:
+            w["status"] = CERTIFIED
+            w["reason"] = "OK"
+            self.user_log(f"CERTIFIED  {qid}  {w['date_start']} .. {w['date_end']}  count={count}  {os.path.basename(pdf)}")
+        else:
+            w["status"] = INCOMPLETE_COUNT_MISMATCH
+            w["reason"] = f"PDF has {n_pdf} record(s), Phase-1 count {count}"
+            self.log(f"      [!] PDF record count {n_pdf} != Phase-1 count {count} for {w['date_start']}..{w['date_end']}: window INCOMPLETE.")
+            self.user_log(f"COUNT_MISMATCH  {qid}  {w['date_start']} .. {w['date_end']}  pdf={n_pdf} search={count}")
+        self._save()
+
+    def _download_window(self, rec: Dict[str, Any], qid: str, w: Dict[str, Any]) -> None:
+        start, end = w["date_start"], w["date_end"]
+        count = w.get("search_count")
+        out_pdf = self._pdf_path(qid, start, end)
+        fn = self.download_fn or self.search_fn
+        backoffs = print_backoffs()
+        n_try = max(1, int(self.error_print_attempts or 1))
+        last: Dict[str, Any] = {}
+        for attempt in range(1, n_try + 1):
+            if self._stopped():
+                w["status"] = PORTAL_DAILY_LIMIT
+                w["reason"] = "daily limit reached during download"
+                self._save()
+                return
+            if self.searches_used >= self.max_searches:
+                w["status"] = BUDGET_EXHAUSTED
+                w["reason"] = f"search budget {self.max_searches} exhausted; counted window not downloaded"
+                self.user_log(f"BUDGET_EXHAUSTED  {qid}  {start} .. {end}  (not downloaded)")
+                self._save()
+                return
+            try:
+                last = fn(start=start, end=end, out_pdf_path=out_pdf, print_attempts=1,
+                          count_only=False, expected_count=count, attempt=attempt) or {}
+            except TypeError:
+                last = fn(start=start, end=end, out_pdf_path=out_pdf, print_attempts=1) or {}
+            self.searches_used += int(last.get("_searches_used") or 1)
+            if last.get("daily_limit"):
+                self.daily_limit_hit = True
+                self._on_daily_limit()
+                w["status"] = PORTAL_DAILY_LIMIT
+                w["reason"] = "'Maximum Limit of 100 request' page"
+                self._save()
+                return
+            pdf = last.get("pdf_saved")
+            if last.get("success") and pdf and os.path.exists(pdf):
+                self._apply_pdf_count(rec, qid, w, pdf, count, last.get("identity") or {}, last.get("print_meta") or {})
+                return
+            # Never split a download window. Retry in a brand-new session (caller must
+            # open one — this loop does not reuse a download session).
+            if attempt < n_try:
+                delay = backoffs[min(attempt - 1, len(backoffs) - 1)] if backoffs else 0
+                if delay:
+                    time.sleep(delay)
+        status = IDENTITY_MISMATCH if last.get("pdf_status") == "IDENTITY_MISMATCH" else PRINT_FAILED
+        reason = str(last.get("error") or last.get("pdf_status") or "print failed")
+        ident = last.get("identity") or {}
+        if ident.get("mismatches"):
+            reason = f"{reason}; identity {ident.get('reason')}"
+        w["status"] = status
+        w["reason"] = reason
+        w["identity"] = ident
+        w["print_meta"] = last.get("print_meta") or {}
+        self.log(f"      [!] Print failed for {start}..{end} at Phase-1 count {count} (<= {self.threshold}); "
+                 f"not splitting. Marking {status}.")
+        self.user_log(f"{status}  {qid}  {start} .. {end}  count={count}  {reason}")
+        rec["warnings"].append({"type": "PRINT_FAILED_NO_SPLIT", "date_start": start, "date_end": end,
+                                "failed_at_count": count, "threshold": self.threshold, "status": status})
+        self._save()
+
     def _split(self, rec, qid, start, end, done, depth, count, reason) -> Optional[int]:
+
         (l0, l1), (r0, r1) = ECDateSplitter.split_interval(start, end)
         self.log(f"      [⇄] Split {start}..{end} ({reason}) -> {l0}..{l1} | {r0}..{r1}")
         c_left = self._process(rec, qid, l0, l1, done, depth + 1)

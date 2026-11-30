@@ -112,30 +112,38 @@ certificate* downloads as possible.
 2. Emit **one combined query per SRO** (`union_queries` in the search plan).
    All surveys for that SRO go in the same search (survey rows are
    unlimited). **At most 3 villages per search**; extra villages are batched.
-3. **Count first**: POST the official search (`searchDocYearWise`) *without*
-   generating a certificate PDF, and read `countNoRecords`.
+3. **Phase 1 — count only** (`user.log`: `Phase 1: counting...`): POST the
+   official search (`searchDocYearWise`) *without* generating a certificate
+   PDF, and read `countNoRecords`. One portal session may be reused for
+   every count, including after an overflow split (no print happens here,
+   so the report buffer cannot poison a later download).
 4. If the count is **190 or fewer** (`EC_OVERFLOW_THRESHOLD`; override with
-   `--ec-max-records` / `AI_LEGAL_EC_MAX_RECORDS`), download the official
-   EC PDF for that window, identify it (SRO, villages, surveys, dates,
-   serials vs count), and keep the HTML first-page extract as supporting
-   evidence. The print POST now mirrors `printEC()`: it sends the result
-   page's `appTransId` in the body with AJAX headers. A print failure
-   retries the **same** window (backoff 30s / 2m / 5m / 10m) and is
-   never date-split. `--fetch-mode auto|direct|browser` selects HTTP
-   print, a Playwright click of the portal's own Print link, or auto
-   fallback.
-5. If the count is **over 190**, bisect the date range and repeat (minimum
-   span 31 days). Do not download a certificate for an overflowing window.
-   The next (child) window starts a **new** portal session — printing in the
-   same session as an overflow search leaves the portal's report buffer on
-   the overflowing count (live 1579/2021 run at 17:36 IST on 30 Nov 2026:
-   windows of 83 and 123 records still printed as "EC No Of Records:: 206").
-   A failed print also rotates the session before the next window; retries
-   of the *same* window stay in the current session.
-6. Combine downloaded certificates, dedupe records, and reconcile PDF /
-   HTML counts against each window's `countNoRecords`. Any mismatch or
+   `--ec-max-records` / `AI_LEGAL_EC_MAX_RECORDS`), the window is saved in
+   `ec_query_plan.json` as `COUNTED` (or `NIL_VERIFIED` when the count is
+   0). Counts are reused on `--resume_run`; they are not searched again.
+5. If the count is **over 190**, bisect the date range and repeat Phase 1
+   (minimum span 31 days). Do not download a certificate for an overflowing
+   window.
+6. **Phase 2 — download** (`user.log`: `Phase 2: downloading window i/N`):
+   for each counted leaf with 0 < count ≤ 190, open a **brand-new** portal
+   session (new cookies, new captcha), do **exactly one** search for that
+   period, and print immediately in that session. A second search is never
+   run in a download session. A same-window retry opens another fresh
+   session (backoff 30s / 2m / 5m / 10m) and is never date-split. The
+   printed PDF is identified (SRO, villages, surveys, dates) and its
+   serial count is checked against the **Phase-1** count, not the Phase-2
+   HTML count. `--fetch-mode auto|direct|browser` selects HTTP print, a
+   Playwright click of the portal's own Print link, or auto fallback.
+   This supersedes the earlier db6ee26 “rotate after overflow, then
+   search+print in the new session” policy: counting and downloading are
+   now strictly separate phases.
+   For 1579/2021 (206 → 83 + 123) the expected hits are **3 count searches
+   + 2 download searches + 2 prints**, plus 1 count session and 2 download
+   sessions.
+7. Combine downloaded certificates, dedupe records, and reconcile PDF /
+   HTML counts against each window's `countNoRecords` (the Phase-1 count). Any mismatch or
    undownloaded window is `NOT_CHECKED`, never "no encumbrance".
-7. Persist the split tree and every final window in `ec_query_plan.json`.
+8. Persist the split tree and every final window in `ec_query_plan.json`.
    A later `--resume_run` reuses Engine A output and already-verified
    windows (`CERTIFIED` / `NIL_VERIFIED`) and retries `PRINT_FAILED`
    windows without splitting them again. New runs write traces under
@@ -255,6 +263,7 @@ Do not force-push this branch.
 
 ## Dated logs
 
+- [2026-11-30 — Two-phase count then per-window fresh-session download (section 16)](logs/2026-11-30_ec_portal_investigation.md#16-two-phase-count-then-per-window-fresh-session-download-no-live-portal)
 - [2026-11-30 — 1579/2021 17:36 IST live test (section 15): print payload was correct; overflow session poisoned later prints](logs/2026-11-30_ec_portal_investigation.md#15-15792021-1736-ist-live-test--print-payload-correct-session-poisoned-after-overflow)
 - [2026-11-30 — Print request vs the browser, 190-record cap, production-grade fetch (section 14)](logs/2026-11-30_ec_portal_investigation.md)
 - [2026-11-30 — 1579/2021 16:50 run diagnosis (no certified EC PDF; print failed, budget burned on splits)](logs/2026-11-30_1579_run_165050_diagnosis.md)

@@ -100,43 +100,18 @@ def relabel_misnamed_master_ec(
 
 
 
-_ROTATE_AFTER_STATUSES = frozenset({
-    "OVERFLOW",
-    "PRINT_FAILED",
-    "IDENTITY_MISMATCH",
-    "PORTAL_TRANSIENT_ERROR",
-    "ERROR_PAGE",
-})
 
+def phase1_session_should_rotate(res) -> bool:
+    """Phase 1 (count-only) keeps one session across overflow splits.
 
-def should_rotate_session_after_result(res) -> bool:
-    """Whether the next window must start a new portal session.
-
-    Print retries for the *current* window stay inside execute_ec_search and
-    keep the same session (no extra captcha). We rotate before the *next*
-    window when:
-
-    - a certified PDF was printed (the portal report buffer is consumed);
-    - the captcha/session was rejected;
-    - the window overflowed — a >threshold search poisons printEC() for later
-      windows in the same session (live 2026-11-30 17:36 IST: after a 206-record
-      overflow, prints of later windows with counts 83 and 123 still returned
-      "EC No Of Records:: 206", even though the POST carried those windows'
-      own appTransId and countNoRecords);
-    - print failed or the PDF failed identity checks (the session may already
-      be poisoned).
+    Rotate only when the captcha/session was actually rejected. Printing never
+    happens in a count session, so an overflow search no longer poisons a later
+    window: each download uses its own brand-new session (see download_fn).
+    This supersedes the db6ee26 rotate-after-overflow policy.
     """
     if not res:
         return False
-    if res.get("pdf_status") == "CERTIFIED" and res.get("pdf_saved"):
-        return True
-    if res.get("session_rejected"):
-        return True
-    if res.get("split_needed") or res.get("overflow") or res.get("pdf_status") == "OVERFLOW":
-        return True
-    if res.get("pdf_status") in _ROTATE_AFTER_STATUSES:
-        return True
-    return False
+    return bool(res.get("session_rejected") or res.get("session_suspect") or res.get("unrendered"))
 
 
 class ECEngineOrchestrator:
@@ -498,13 +473,14 @@ class ECEngineOrchestrator:
         union_sros: set = set()
         coverage_warnings: List[Dict[str, Any]] = []
         session_stats = {"captcha_sessions": 0, "reuse_ok": 0, "reuse_rejected": 0, "searches": 0,
-                         "search_step_transient_retries": 0, "session_reuse_enabled": session_reuse}
+                         "search_step_transient_retries": 0, "session_reuse_enabled": session_reuse,
+                         "phase1_counts": 0, "phase2_downloads": 0, "phase2_sessions": 0}
         cf_summary: Dict[str, Any] = {"enabled": bool(count_first and plan.get("union_queries")), "queries": []}
 
         if count_first and plan.get("union_queries"):
             log("\n[STAGE 2a] Count-first combined EC queries (all deed surveys + villages per SRO)...")
             cf_plan_path = os.path.join(engine_a_run_dir, EC_QUERY_PLAN_FILENAME)
-            cf_state: Dict[str, Any] = {"session": None, "ss": None, "fresh_needed": True}
+            cf_state: Dict[str, Any] = {"session": None, "ss": None, "fresh_needed": True, "phase": "count"}
 
             def _new_cf_session() -> Optional[str]:
                 """Returns None on success, else a failure reason."""
@@ -532,8 +508,8 @@ class ECEngineOrchestrator:
                 cf_state["ss"] = None
                 return "SESSION_INIT_FAILED"
 
-            def _make_search_fn(sro_info_q: Dict[str, str], items: List[Dict[str, str]]):
-                def _exec(start, end, out_pdf_path, print_attempts):
+            def _make_count_fn(sro_info_q: Dict[str, str], items: List[Dict[str, str]]):
+                def _exec(start, end, out_pdf_path="", print_attempts=0, count_only=True, expected_count=None, **_kw):
                     ss = cf_state["ss"]
                     if not ledger.can_afford(1):
                         EngineACore.mark_daily_limit()
@@ -551,58 +527,102 @@ class ECEngineOrchestrator:
                             captcha_code=ss["captcha_code"], sro_info=sro_info_q, survey_items=items,
                             start_date=start, end_date=end, output_pdf_path=out_pdf_path,
                             base_form_fields=ss.get("base_form_fields"), log_callback=log,
-                            max_records=runner_threshold, print_attempts=print_attempts,
+                            max_records=runner_threshold, count_only=True, print_attempts=0,
                             rejected_pdf_dir=rejected_dir, request_hook=_hook)
                     except Exception as e_x:
                         return {"success": False, "pdf_status": "SEARCH_FAILED", "error": str(e_x), "transient": False}
 
-                def search_fn(start, end, out_pdf_path, print_attempts):
+                def count_fn(start, end, out_pdf_path="", print_attempts=0, count_only=True, **kw):
+                    # Phase 1: reuse one session across overflow splits. Never print here.
                     if EngineACore.DAILY_LIMIT_HIT:
                         return ECPortalClient.daily_limit_result("skipped (limit reached earlier)")
-                    reused = bool(session_reuse and cf_state["ss"] and not cf_state["fresh_needed"])
-                    if not reused:
+                    reusable = (session_reuse and cf_state["ss"] and not cf_state["fresh_needed"]
+                                and cf_state.get("phase") == "count")
+                    if not reusable:
                         why = _new_cf_session()
                         if why == "PORTAL_DAILY_LIMIT":
                             return ECPortalClient.daily_limit_result("EC search page")
                         if why:
                             return {"success": False, "pdf_status": why, "error": why, "_searches_used": 0}
-                    res = _exec(start, end, out_pdf_path, print_attempts)
+                    cf_state["phase"] = "count"
+                    res = _exec(start, end, out_pdf_path, print_attempts, count_only=True)
                     used = 1
-                    mode = "reused" if reused else "new"
-                    if reused and (res.get("session_rejected") or res.get("session_suspect") or res.get("unrendered")):
+                    mode = "reused" if reusable else "new"
+                    if reusable and phase1_session_should_rotate(res):
                         session_stats["reuse_rejected"] += 1
                         log("      [session] SESSION_REUSE_REJECTED: portal did not accept the reused captcha/session; "
-                            "retrying this window once with a new session.")
+                            "retrying this count once with a new session.")
                         why = _new_cf_session()
                         if not why:
-                            res = _exec(start, end, out_pdf_path, print_attempts)
+                            cf_state["phase"] = "count"
+                            res = _exec(start, end, out_pdf_path, print_attempts, count_only=True)
                             used += 1
                             mode = "reuse_rejected_then_new"
-                    elif reused:
+                    elif reusable:
                         session_stats["reuse_ok"] += 1
                     if res.get("transient") and res.get("portal_record_count") is None and not res.get("daily_limit"):
-                        # 'try after sometime' on the search step itself: one retry on a new session.
                         session_stats["search_step_transient_retries"] += 1
                         time.sleep(cls.WINDOW_TRANSIENT_BACKOFF_S)
                         if not _new_cf_session():
-                            res = _exec(start, end, out_pdf_path, print_attempts)
+                            cf_state["phase"] = "count"
+                            res = _exec(start, end, out_pdf_path, print_attempts, count_only=True)
                             used += 1
                     if res.get("daily_limit"):
                         EngineACore.mark_daily_limit()
-                    # One captcha covers a batch of counts. Print retries for *this* window
-                    # stay in execute_ec_search (same session). Before the *next* window,
-                    # rotate after overflow / failed print / certified print / rejection —
-                    # the portal report buffer stays tied to an earlier search in this session.
-                    rotate = should_rotate_session_after_result(res)
-                    cf_state["fresh_needed"] = bool(rotate)
-                    if rotate and not (res.get("pdf_status") == "CERTIFIED" and res.get("pdf_saved")) and not res.get("session_rejected"):
-                        log(f"      [session] Will open a fresh session before the next window "
-                            f"(reason={res.get('pdf_status') or 'OVERFLOW'}).")
+                    # Stay on this count session even after overflow. Download sessions are separate.
+                    cf_state["fresh_needed"] = bool(res.get("session_rejected"))
+                    cf_state["phase"] = "count"
                     session_stats["searches"] += used
+                    session_stats["phase1_counts"] = session_stats.get("phase1_counts", 0) + used
                     res["_searches_used"] = used
                     res["_session_mode"] = mode
                     return res
-                return search_fn
+                return count_fn
+
+            def _make_download_fn(sro_info_q: Dict[str, str], items: List[Dict[str, str]]):
+                def download_fn(start, end, out_pdf_path, print_attempts=1, count_only=False,
+                                expected_count=None, attempt=1, **kw):
+                    # Phase 2: brand-new session, exactly one search, then print. Never a second search.
+                    if EngineACore.DAILY_LIMIT_HIT:
+                        return ECPortalClient.daily_limit_result("skipped (limit reached earlier)")
+                    why = _new_cf_session()
+                    if why == "PORTAL_DAILY_LIMIT":
+                        return ECPortalClient.daily_limit_result("EC search page")
+                    if why:
+                        return {"success": False, "pdf_status": why, "error": why, "_searches_used": 0}
+                    cf_state["phase"] = "download"
+                    cf_state["fresh_needed"] = True  # this session must never be reused
+                    ss = cf_state["ss"]
+                    if not ledger.can_afford(1):
+                        EngineACore.mark_daily_limit()
+                        return ECPortalClient.daily_limit_result("request ledger budget")
+                    def _hook(cat, n=1, _led=ledger):
+                        try:
+                            snap = _led.record(cat, n)
+                            if snap["total"] >= snap["budget"]:
+                                EngineACore.mark_daily_limit()
+                        except Exception:
+                            pass
+                    try:
+                        res = ECPortalClient.execute_ec_search(
+                            session=cf_state["session"], auth_token=ss["auth_token"], csrf_token=ss["csrf_token"],
+                            captcha_code=ss["captcha_code"], sro_info=sro_info_q, survey_items=items,
+                            start_date=start, end_date=end, output_pdf_path=out_pdf_path,
+                            base_form_fields=ss.get("base_form_fields"), log_callback=log,
+                            max_records=runner_threshold, count_only=False, print_attempts=1,
+                            expected_count=expected_count,
+                            rejected_pdf_dir=rejected_dir, request_hook=_hook)
+                    except Exception as e_x:
+                        res = {"success": False, "pdf_status": "SEARCH_FAILED", "error": str(e_x), "transient": False}
+                    if res.get("daily_limit"):
+                        EngineACore.mark_daily_limit()
+                    session_stats["searches"] += 1
+                    session_stats["phase2_downloads"] = session_stats.get("phase2_downloads", 0) + 1
+                    session_stats["phase2_sessions"] = session_stats.get("phase2_sessions", 0) + 1
+                    res["_searches_used"] = 1
+                    res["_session_mode"] = "new"
+                    return res
+                return download_fn
 
             runner_threshold = int(ec_max_records) if ec_max_records else None
             runner = ECCountFirstRunner(
@@ -680,8 +700,10 @@ class ECEngineOrchestrator:
                     f"{[f'{a}/{b}' if b else a for a, b in surveys]} | {len(matched)} village(s) in {len(v_batches)} query batch(es)")
                 for b_idx, batch in enumerate(v_batches, start=1):
                     items = [{"village_id": v_id, "survey_no": a, "subdivision_no": b} for v_id, _vn in batch for a, b in surveys]
-                    runner.search_fn = _make_search_fn(sro_info_q, items)
-                    cf_state["fresh_needed"] = False  # the village-matching session is reused for the first count
+                    runner.search_fn = _make_count_fn(sro_info_q, items)
+                    runner.download_fn = _make_download_fn(sro_info_q, items)
+                    cf_state["fresh_needed"] = False  # village-matching session is reused for Phase 1 counts only
+                    cf_state["phase"] = "count"
                     qid = f"{uq['query_id']}_B{b_idx:02d}"
                     rec = runner.run_query({"query_id": qid, "sro_name": sro_info_q["sro_name"],
                                             "villages": [vn for _vi, vn in batch], "surveys": [list(p) for p in surveys],

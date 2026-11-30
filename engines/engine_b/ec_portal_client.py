@@ -928,6 +928,7 @@ class ECPortalClient:
         rejected_pdf_dir: str = "",
         request_hook=None,
         identify: bool = True,
+        expected_count: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         max_records: overflow threshold (count > max_records => split_needed, no PDF). Default 190. count_only=True returns right after the count is read.
@@ -1202,6 +1203,11 @@ class ECPortalClient:
                 "nil_evidence": nil_evidence,
             }
 
+        identify_count = rec_count if expected_count is None else expected_count
+        if expected_count is not None and rec_count is not None and expected_count != rec_count:
+            log(f"      [!] Phase-2 HTML count {rec_count} != Phase-1 count {expected_count}; "
+                f"identity will use the Phase-1 count.")
+
         # 3. Trigger official PDF generation (mirror printEC(): serialize search
         #    payload + result-state fields, POST body, AJAX headers, template 8400004).
         pdf_downloaded_path = None
@@ -1273,7 +1279,7 @@ class ECPortalClient:
                                     surveys=surveys,
                                     date_start=start_date,
                                     date_end=end_date,
-                                    portal_count=rec_count,
+                                    portal_count=identify_count,
                                 )
                             except Exception as e_id:
                                 identity_info = {"ok": False, "reason": f"IDENTITY_CHECK_FAILED: {e_id}", "mismatches": ["CHECK_FAILED"]}

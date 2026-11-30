@@ -971,3 +971,32 @@ This run's request ledger (started fresh; earlier 30 Nov runs were not back-fill
 
 **Fix (code, no further live call):** rotate the portal session after an overflow (and after a failed print) before the next window's search+print. Print retries of the same window still use the current session.
 
+## 16. Two-phase count, then per-window fresh-session download (no live portal)
+
+User t70u confirmed the design after the 17:36 IST live test (section 15): first
+take counts and bifurcate, then run an **individual fresh session for each
+period**. This supersedes the db6ee26 “rotate the session after overflow, then
+search+print the child in the new session” policy.
+
+**Phase 1 COUNT** (`user.log`: `Phase 1: counting...`): count-only searches (no
+print). One session may be reused across overflow splits. Split until every
+leaf is ≤ 190 (or `OVERFLOW_AT_MIN_SPAN`). Every count is saved in
+`ec_query_plan.json` and reused on resume.
+
+**Phase 2 DOWNLOAD** (`user.log`: `Phase 2: downloading window i/N`): for each
+counted leaf with 0 < count ≤ 190, open a brand-new portal session (new
+cookies, new captcha), do exactly **one** search for that window, and print
+immediately. A second search is never run in a download session. A same-window
+retry is a new fresh session (one search + one print). The PDF is identified
+against the **Phase-1** count.
+
+Expected portal hits for 1579/2021 (206 → 83 + 123), one successful pass:
+
+| Step | Hits |
+|---|---|
+| Phase 1 counts | 3 searches (full 206 + left 83 + right 123) in 1 session |
+| Phase 2 downloads | 2 searches + 2 prints, each in its own fresh session |
+| **Total** | **3 count searches + 2 download searches + 2 prints** (plus 1 count session, 2 download sessions, and typically 1 `getVillageDetails` during Phase 1) |
+
+No live portal call was made for this change.
+
