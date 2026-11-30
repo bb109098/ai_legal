@@ -26,6 +26,7 @@ from typing import Dict, List, Any, Optional
 from ec_matrix_planner import ECMatrixPlanner, SearchTrack
 from ec_date_splitter import ECDateSplitter
 from ec_master_merger import ECMasterMerger
+from ec_final_output import write_final_output
 from ec_portal_client import ECPortalClient, PortalDailyLimitError
 from ec_count_first import (
     ECCountFirstRunner,
@@ -1074,6 +1075,16 @@ class ECEngineOrchestrator:
         log(f"  + Unsatisfied Mortgages: {master_ledger.get('unsatisfied_mortgages_count', 0)}")
         log(f"  + Master JSON Ledger: {master_ledger.get('_saved_json')}")
         log(f"  + Interactive HTML Dossier: {master_ledger.get('_saved_html')}")
+
+        # Publish the small user-facing pack. Safe when there are no certified PDFs
+        # (no fake Master EC is written). Does not alter trace folders.
+        try:
+            fo = write_final_output(engine_a_run_dir, ledger=master_ledger, log_callback=log)
+            if fo.get("output_dir"):
+                log(f"[✓] FINAL_OUTPUT -> {fo['output_dir']} ({fo.get('coverage')})")
+        except Exception as e_fo:
+            log(f"    [!] FINAL_OUTPUT could not be written: {e_fo}")
+
         log("========================================================================")
 
         return {
@@ -1089,7 +1100,8 @@ class ECEngineOrchestrator:
             "unsatisfied_mortgages_count": master_ledger.get("unsatisfied_mortgages_count", 0),
             "dossier_html": master_ledger.get("_saved_html"),
             "ledger_json": master_ledger.get("_saved_json"),
-            "output_dir": output_base_dir
+            "output_dir": output_base_dir,
+            "final_output_dir": os.path.join(engine_a_run_dir, "FINAL_OUTPUT"),
         }
 
 

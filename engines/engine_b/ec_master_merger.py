@@ -59,6 +59,121 @@ class ECMasterMerger:
                         return unit
         return ""
 
+    DOCLESS_FLAG = "NO_DOC_NUMBER_KEPT_FOR_REVIEW"
+    _WINDOW_RE = re.compile(
+        r"(\d{1,2}-[A-Za-z]{3}-\d{4})_to_(\d{1,2}-[A-Za-z]{3}-\d{4})"
+    )
+    _DATE_FMTS = ("%d-%b-%Y", "%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d")
+
+    @staticmethod
+    def _ws(s: Any) -> str:
+        return re.sub(r"\s+", " ", str(s or "")).strip()
+
+    @classmethod
+    def _missing_doc_number(cls, entry: Dict[str, Any]) -> bool:
+        reg = entry.get("registration_particulars") or {}
+        d_no = cls._ws(reg.get("document_number"))
+        yr = cls._ws(reg.get("registration_year"))
+        return (not d_no or d_no in ("-", ".", "0", "None")) or (not yr or yr in ("-", ".", "0", "None"))
+
+    @classmethod
+    def _parties_text(cls, entry: Dict[str, Any]) -> str:
+        parties = entry.get("parties") or {}
+        bits = []
+        for role in ("executants", "claimants"):
+            for p in parties.get(role) or []:
+                if isinstance(p, dict):
+                    bits.append(cls._ws(p.get("raw") or p.get("name") or ""))
+                else:
+                    bits.append(cls._ws(p))
+        return " | ".join(b for b in bits if b)
+
+    @classmethod
+    def _nature_text(cls, entry: Dict[str, Any]) -> str:
+        reg = entry.get("registration_particulars") or {}
+        return cls._ws(reg.get("nature_of_deed")).lower()
+
+    @classmethod
+    def _date_pair(cls, entry: Dict[str, Any]) -> Tuple[str, str]:
+        dates = (entry.get("registration_particulars") or {}).get("dates") or {}
+        return (cls._ws(dates.get("execution_date")), cls._ws(dates.get("registration_date")))
+
+    @classmethod
+    def _parse_date(cls, raw: str) -> Optional[datetime]:
+        raw = cls._ws(raw)
+        if not raw:
+            return None
+        for fmt in cls._DATE_FMTS:
+            try:
+                return datetime.strptime(raw, fmt)
+            except ValueError:
+                continue
+        return None
+
+    @classmethod
+    def _window_from_source(cls, source: str) -> Optional[Tuple[datetime, datetime]]:
+        m = cls._WINDOW_RE.search(str(source or ""))
+        if not m:
+            return None
+        a, b = cls._parse_date(m.group(1)), cls._parse_date(m.group(2))
+        if a and b:
+            return (a, b) if a <= b else (b, a)
+        return None
+
+    @staticmethod
+    def _windows_overlap(a: Optional[Tuple[datetime, datetime]], b: Optional[Tuple[datetime, datetime]]) -> bool:
+        if not a or not b:
+            return False
+        return a[0] <= b[1] and b[0] <= a[1]
+
+    @classmethod
+    def _source_name(cls, entry: Dict[str, Any]) -> str:
+        return cls._ws(entry.get("_source_pdf") or (entry.get("source_pdfs") or ["unknown"])[0] or "unknown") or "unknown"
+
+    @classmethod
+    def _docless_serial(cls, entry: Dict[str, Any], fallback: int) -> str:
+        for key in ("entry_index", "serial_no", "page_row_index", "row_index"):
+            val = entry.get(key)
+            if val is None:
+                val = (entry.get("registration_particulars") or {}).get(key)
+            if val is not None and cls._ws(val):
+                return cls._ws(val)
+        return f"auto{fallback}"
+
+    @classmethod
+    def _docless_should_collapse(cls, existing: Dict[str, Any], incoming: Dict[str, Any]) -> bool:
+        """Collapse only when overlapping certificate windows share date, nature and parties."""
+        if cls._source_name(existing) == cls._source_name(incoming):
+            # Same file + same identifying text is the same extracted row re-seen.
+            if (cls._date_pair(existing) == cls._date_pair(incoming)
+                    and cls._nature_text(existing) == cls._nature_text(incoming)
+                    and cls._parties_text(existing) == cls._parties_text(incoming)):
+                return True
+        win_a = cls._window_from_source(cls._source_name(existing))
+        win_b = cls._window_from_source(cls._source_name(incoming))
+        if not cls._windows_overlap(win_a, win_b):
+            return False
+        return (
+            cls._date_pair(existing) == cls._date_pair(incoming)
+            and cls._nature_text(existing) == cls._nature_text(incoming)
+            and cls._parties_text(existing) == cls._parties_text(incoming)
+        )
+
+    @classmethod
+    def _merge_source_tags(cls, existing: Dict[str, Any], incoming: Dict[str, Any]) -> None:
+        src_pdf = incoming.get("_source_pdf", "")
+        if src_pdf and src_pdf not in existing.setdefault("source_pdfs", []):
+            existing["source_pdfs"].append(src_pdf)
+        for s in incoming.get("schedules") or []:
+            raw = (s.get("survey_number") or {}).get("raw")
+            if raw and raw not in existing.setdefault("discovered_in_surveys", []):
+                existing["discovered_in_surveys"].append(raw)
+        existing_sched_ids = {s.get("schedule_id") for s in existing.get("schedules", [])}
+        for s in incoming.get("schedules") or []:
+            if s.get("schedule_id") not in existing_sched_ids:
+                existing.setdefault("schedules", []).append(s)
+                existing_sched_ids.add(s.get("schedule_id"))
+
 
     @classmethod
     def compile_from_run_directory(
@@ -120,8 +235,7 @@ class ECMasterMerger:
                     target_pdfs.append(path)
 
         if not target_pdfs:
-            log("  [!] No valid EC PDF found in current run downloads.")
-            return {"success": False, "total_unique_transactions": 0, "transactions": []}
+            log("  [!] No valid EC PDF found in current run downloads. Writing an empty ledger for FINAL_OUTPUT.")
 
         log(f"  + Running deterministic extractor ONCE on Master EC PDF: {[os.path.basename(p) for p in target_pdfs]}...")
 
@@ -203,6 +317,8 @@ class ECMasterMerger:
         # "S.R.O:" blank) are processed last and joined to the single SRO-qualified record with
         # the same doc/year/book, if exactly one exists; otherwise they stay separate.
         unique_ledger = {}
+        duplicates_removed = 0
+        docless_auto_seq = 0
         all_raw_entries = sorted(
             all_raw_entries,
             key=lambda e: 0 if str(e.get("registration_particulars", {}).get("sro_name", "")).strip() else 1
@@ -213,19 +329,48 @@ class ECMasterMerger:
             yr = str(reg.get("registration_year", "")).strip()
             sro = str(reg.get("sro_name", "")).strip()
             book_no = str(reg.get("book_no", "1")).strip()
-            
-            if not d_no or not yr:
+            src_pdf = entry.get("_source_pdf", "")
+            surv_list = [s.get("survey_number", {}).get("raw") for s in entry.get("schedules", []) if s.get("survey_number", {}).get("raw")]
+
+            if cls._missing_doc_number(entry):
+                docless_auto_seq += 1
+                serial = cls._docless_serial(entry, docless_auto_seq)
+                src = cls._source_name(entry)
+                unique_key = f"NODOC|{src}|{serial}"
+                collapsed = None
+                for k, existing in unique_ledger.items():
+                    if not str(k).startswith("NODOC|"):
+                        continue
+                    if cls._docless_should_collapse(existing, entry):
+                        collapsed = existing
+                        break
+                if collapsed is not None:
+                    duplicates_removed += 1
+                    cls._merge_source_tags(collapsed, entry)
+                    collapsed.setdefault("dedup_notes", []).append(
+                        "Collapsed doc-less duplicate from overlapping windows "
+                        "(identical execution/registration date, nature, and parties text)"
+                    )
+                    continue
+                entry["source_pdfs"] = [src_pdf] if src_pdf else []
+                entry["discovered_in_surveys"] = [s for s in surv_list if s]
+                entry.setdefault("ledger_flags", [])
+                if cls.DOCLESS_FLAG not in entry["ledger_flags"]:
+                    entry["ledger_flags"].append(cls.DOCLESS_FLAG)
+                entry.setdefault("registration_particulars", {})
+                if not entry["registration_particulars"].get("document_id"):
+                    entry["registration_particulars"]["document_id"] = f"NO_DOC:{src}:{serial}"
+                unique_ledger[unique_key] = entry
                 continue
 
             unique_key = f"{sro}_{d_no}_{yr}_{book_no}"
             if not sro:
-                cands = [k for k in unique_ledger if k.endswith(f"_{d_no}_{yr}_{book_no}") and not k.startswith("_")]
+                cands = [k for k in unique_ledger if k.endswith(f"_{d_no}_{yr}_{book_no}") and not k.startswith("NODOC|") and not k.startswith("_")]
                 if len(cands) == 1:
                     unique_key = cands[0]
                     unique_ledger[unique_key].setdefault("dedup_notes", []).append(
                         "Merged SRO-less deed certificate by unique doc/year/book match")
-            src_pdf = entry.get("_source_pdf", "")
-            surv_list = [s.get("survey_number", {}).get("raw") for s in entry.get("schedules", []) if s.get("survey_number", {}).get("raw")]
+                    duplicates_removed += 1
 
             if unique_key not in unique_ledger:
                 entry["source_pdfs"] = [src_pdf] if src_pdf else []
@@ -233,17 +378,13 @@ class ECMasterMerger:
                 unique_ledger[unique_key] = entry
             else:
                 existing = unique_ledger[unique_key]
+                duplicates_removed += 1
+                cls._merge_source_tags(existing, entry)
                 if src_pdf and src_pdf not in existing.setdefault("source_pdfs", []):
                     existing["source_pdfs"].append(src_pdf)
                 for s_raw in surv_list:
                     if s_raw and s_raw not in existing.setdefault("discovered_in_surveys", []):
                         existing["discovered_in_surveys"].append(s_raw)
-                # Merge schedules:
-                existing_sched_ids = {s.get("schedule_id") for s in existing.get("schedules", [])}
-                for s in entry.get("schedules", []):
-                    if s.get("schedule_id") not in existing_sched_ids:
-                        existing.setdefault("schedules", []).append(s)
-                        existing_sched_ids.add(s.get("schedule_id"))
 
         # Ingest direct survey search records from portal
         if survey_records:
@@ -303,30 +444,31 @@ class ECMasterMerger:
 
         deduped_entries = list(unique_ledger.values())
 
-        # Strict Chronological Sort: YYYY-MM-DD ascending, int(doc_no) tie-breaker
+        # Chronological sort. Doc-less rows with a date interleave by that date;
+        # doc-less rows without a date sit at the end of their source window (or the ledger).
         def get_sort_key(e):
             reg = e.get("registration_particulars", {})
-            dates = reg.get("dates", {})
+            dates = reg.get("dates", {}) or {}
             raw_date = dates.get("registration_date") or dates.get("execution_date") or dates.get("presentation_date") or ""
-            dt = None
-            if raw_date:
-                for fmt in ["%d-%b-%Y", "%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d"]:
-                    try:
-                        dt = datetime.strptime(raw_date.strip(), fmt)
-                        break
-                    except ValueError:
-                        pass
-            if not dt:
-                yr_str = str(reg.get("registration_year", "1975")).strip()
+            dt = cls._parse_date(raw_date)
+            docless = cls._missing_doc_number(e)
+            if not dt and not docless:
+                yr_str = str(reg.get("registration_year", "")).strip()
                 try:
                     dt = datetime(int(yr_str), 1, 1)
                 except ValueError:
-                    dt = datetime(1975, 1, 1)
-
+                    dt = None
             doc_no_str = str(reg.get("document_number", "0")).strip()
-            m = re.search(r'\d+', doc_no_str)
+            m = re.search(r"\d+", doc_no_str)
             doc_num = int(m.group(0)) if m else 0
-            return (dt.strftime("%Y-%m-%d"), doc_num)
+            if dt:
+                return (0, dt.strftime("%Y-%m-%d"), doc_num)
+            if docless:
+                win = cls._window_from_source(cls._source_name(e))
+                if win:
+                    return (0, win[1].strftime("%Y-%m-%d"), 10 ** 12)
+                return (1, "9999-12-31", 10 ** 12)
+            return (1, "9999-12-31", doc_num)
 
         deduped_entries.sort(key=get_sort_key)
 
@@ -451,7 +593,9 @@ class ECMasterMerger:
                 "document_remarks": entry.get("document_remarks", ""),
                 "discovered_in_surveys": entry.get("discovered_in_surveys", []),
                 "source_pdfs": entry.get("source_pdfs", []),
-                "_source_pdf": entry.get("_source_pdf", "")
+                "_source_pdf": entry.get("_source_pdf", ""),
+                "ledger_flags": list(entry.get("ledger_flags") or []),
+                "dedup_notes": list(entry.get("dedup_notes") or []),
             })
 
         # Second pass: Check unsatisfied mortgages
@@ -489,6 +633,8 @@ class ECMasterMerger:
             "sources": source_summary,
             "total_raw_entries_scanned": len(all_raw_entries),
             "total_unique_transactions": len(classified_entries),
+            "duplicates_removed": duplicates_removed,
+            "doc_less_entries_kept": sum(1 for c in classified_entries if cls.DOCLESS_FLAG in (c.get("ledger_flags") or [])),
             "tier_summary": {
                 "target_plot": target_plot,
                 "tier1_target_property_transactions_count": len(tier1_entries),

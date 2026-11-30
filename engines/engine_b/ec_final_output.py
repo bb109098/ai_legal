@@ -1,0 +1,646 @@
+"""Write <run_dir>/FINAL_OUTPUT/ — the small set of files the user actually needs.
+
+Offline only: reads existing run artefacts (query plan, certified EC PDFs, Engine A
+deed copies, the unified ledger). Never talks to the portal. Safe to call at the
+end of Engine B, on --resume_run, or standalone with --final-output-only.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import sys
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
+
+_ENGINES_B = os.path.dirname(os.path.abspath(__file__))
+_ENGINES = os.path.dirname(_ENGINES_B)
+_ROOT = os.path.dirname(_ENGINES)
+for p in (_ENGINES_B, _ENGINES, _ROOT):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import ec_count_first as _cf  # noqa: E402
+from ec_count_first import (  # noqa: E402
+    PLAN_FILENAME,
+    CERTIFIED,
+    NIL_VERIFIED,
+    BUDGET_EXHAUSTED,
+    INCOMPLETE_COUNT_MISMATCH,
+    FAILED,
+    OVERFLOW_AT_MIN_SPAN,
+)
+
+PORTAL_DAILY_LIMIT = getattr(_cf, "PORTAL_DAILY_LIMIT", "PORTAL_DAILY_LIMIT")
+PORTAL_ERROR = getattr(_cf, "PORTAL_ERROR", "PORTAL_ERROR")
+PENDING = "PENDING"
+MATCHED = "MATCHED"
+MISMATCH = "MISMATCH"
+
+FINAL_DIRNAME = "FINAL_OUTPUT"
+LEDGER_JSON_NAME = "Final_EC_Ledger.json"
+RECON_JSON_NAME = "EC_Coverage_Reconciliation.json"
+RECON_TXT_NAME = "EC_Coverage_Reconciliation.txt"
+README_NAME = "README.txt"
+WINDOW_RE = re.compile(r"(\d{1,2}-[A-Za-z]{3}-\d{4})_to_(\d{1,2}-[A-Za-z]{3}-\d{4})")
+ROOT_DEED_RE = re.compile(r"(?:01_Root_Doc|01_Target_Deed_Doc|Target_Deed).*?(\d+)_(\d+)", re.I)
+PR_DEED_RE = re.compile(r"(?:02_PR_Doc|02_Parent_Deed_Doc|PR_Deed|Parent_Deed).*?(\d+)_(\d+)", re.I)
+DOC_YEAR_RE = re.compile(r"(?:^|[_-])(\d{1,7})_(\d{4})(?:\b|_)")
+
+
+def _ws(s: Any) -> str:
+    return re.sub(r"\s+", " ", str(s or "")).strip()
+
+
+def _load_json(path: str) -> Optional[Dict[str, Any]]:
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as fp:
+            data = json.load(fp)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _parse_date(raw: str) -> Optional[datetime]:
+    raw = _ws(raw)
+    for fmt in ("%d-%b-%Y", "%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _fmt(dt: Optional[datetime], fallback: str = "") -> str:
+    return dt.strftime("%d-%b-%Y") if dt else fallback
+
+
+def _window_from_name(name: str) -> Optional[Tuple[str, str]]:
+    m = WINDOW_RE.search(name or "")
+    return (m.group(1), m.group(2)) if m else None
+
+
+def _normalize_status(raw: str, portal_count: Any, pdf_count: Any, json_count: Any) -> str:
+    st = _ws(raw) or PENDING
+    if st == NIL_VERIFIED:
+        return NIL_VERIFIED
+    if st == BUDGET_EXHAUSTED:
+        return BUDGET_EXHAUSTED
+    if st in (PENDING, "", "INCOMPLETE") and portal_count is None and not pdf_count:
+        return PENDING
+    if st == CERTIFIED:
+        counts = [c for c in (portal_count, pdf_count, json_count) if isinstance(c, int)]
+        if len(counts) >= 2 and len(set(counts)) == 1:
+            return MATCHED
+        if len(counts) >= 2 and len(set(counts)) > 1:
+            return MISMATCH
+        return MATCHED if not counts or (isinstance(portal_count, int) and portal_count == (pdf_count or portal_count)) else MISMATCH
+    if st in (INCOMPLETE_COUNT_MISMATCH, "INCOMPLETE_PDF_COUNT_MISMATCH"):
+        return MISMATCH
+    if st in (FAILED, PORTAL_ERROR, PORTAL_DAILY_LIMIT, OVERFLOW_AT_MIN_SPAN):
+        return st
+    return st or PENDING
+
+
+def _is_deed_copy_name(name: str) -> bool:
+    low = (name or "").lower()
+    return "deed_document_copy" in low or "not_an_ec" in low
+
+
+def _authentic_survey_ec(path: str) -> bool:
+    if not path or not os.path.isfile(path) or os.path.getsize(path) < 1000:
+        return False
+    if _is_deed_copy_name(os.path.basename(path)):
+        return False
+    try:
+        from ec_portal_client import ECPortalClient
+        with open(path, "rb") as fp:
+            insp = ECPortalClient.inspect_ec_pdf(fp.read())
+        return bool(insp.get("authentic"))
+    except Exception:
+        return False
+
+
+def _list_certified_pdfs(run_dir: str) -> List[str]:
+    """Authentic survey EC certificates only — never deed copies or a leftover Master built from them."""
+    downloads = os.path.join(run_dir, "ec_engine_full_trace", "downloaded_ec_pdfs")
+    if not os.path.isdir(downloads):
+        return []
+    out = []
+    for f in sorted(os.listdir(downloads)):
+        if not f.lower().endswith(".pdf"):
+            continue
+        if f.startswith("Master_"):
+            continue
+        if _is_deed_copy_name(f):
+            continue
+        path = os.path.join(downloads, f)
+        if _authentic_survey_ec(path):
+            out.append(path)
+    return out
+
+
+def _merge_pdfs(paths: List[str], dest: str) -> Optional[str]:
+    if not paths:
+        return None
+    from pypdf import PdfWriter, PdfReader
+    writer = PdfWriter()
+    for pdf_p in paths:
+        try:
+            reader = PdfReader(pdf_p)
+            for page in reader.pages:
+                writer.add_page(page)
+        except Exception:
+            continue
+    if not writer.pages:
+        return None
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    with open(dest, "wb") as fp:
+        writer.write(fp)
+    return dest
+
+
+def _span_from_pdfs(paths: List[str], plan: Optional[Dict[str, Any]]) -> Tuple[str, str]:
+    starts, ends = [], []
+    for p in paths:
+        win = _window_from_name(os.path.basename(p))
+        if win:
+            a, b = _parse_date(win[0]), _parse_date(win[1])
+            if a:
+                starts.append(a)
+            if b:
+                ends.append(b)
+    if starts and ends:
+        return _fmt(min(starts)), _fmt(max(ends))
+    # Fall back to the planned overall window
+    qs = list((plan or {}).get("queries") or {}).values() if isinstance((plan or {}).get("queries"), dict) else []
+    for q in qs:
+        a, b = _parse_date(q.get("date_start")), _parse_date(q.get("date_end"))
+        if a:
+            starts.append(a)
+        if b:
+            ends.append(b)
+    if starts and ends:
+        return _fmt(min(starts)), _fmt(max(ends))
+    return "01-Jan-1975", datetime.now().strftime("%d-%b-%Y")
+
+
+def _find_deeds(run_dir: str) -> List[Dict[str, str]]:
+    """Target and parent/PR deed PDFs, clearly named. Prefer root 01_Root / 02_PR copies."""
+    found: List[Dict[str, str]] = []
+    seen_ids = set()
+
+    def _add(path: str, role: str, doc_no: str = "", year: str = "") -> None:
+        if not path or not os.path.isfile(path) or os.path.getsize(path) < 100:
+            return
+        if not doc_no or not year:
+            m = DOC_YEAR_RE.search(os.path.basename(path))
+            if m:
+                doc_no, year = m.group(1), m.group(2)
+        key = (role, doc_no, year, os.path.abspath(path))
+        id_key = (role, doc_no, year)
+        if id_key in seen_ids and doc_no and year:
+            return
+        seen_ids.add(id_key)
+        found.append({"path": path, "role": role, "doc_no": doc_no, "year": year})
+
+    # Run-root published copies first
+    if os.path.isdir(run_dir):
+        for f in sorted(os.listdir(run_dir)):
+            if not f.lower().endswith(".pdf"):
+                continue
+            path = os.path.join(run_dir, f)
+            if ROOT_DEED_RE.search(f) or f.startswith("01_Root_Doc_") or f.startswith("01_Target_Deed"):
+                m = ROOT_DEED_RE.search(f) or DOC_YEAR_RE.search(f)
+                _add(path, "target", *(m.group(1), m.group(2)) if m else ("", ""))
+            elif PR_DEED_RE.search(f) or f.startswith("02_PR_Doc_") or f.startswith("02_Parent_Deed"):
+                m = PR_DEED_RE.search(f) or DOC_YEAR_RE.search(f)
+                _add(path, "parent", *(m.group(1), m.group(2)) if m else ("", ""))
+
+    deeds_dir = os.path.join(run_dir, "deeds")
+    if os.path.isdir(deeds_dir):
+        for root, _dirs, files in os.walk(deeds_dir):
+            for f in sorted(files):
+                if not f.lower().endswith(".pdf"):
+                    continue
+                path = os.path.join(root, f)
+                if f.startswith("01_Target_Deed") or "Target_Deed" in f:
+                    m = ROOT_DEED_RE.search(f) or DOC_YEAR_RE.search(f)
+                    _add(path, "target", *(m.group(1), m.group(2)) if m else ("", ""))
+                elif f.startswith("02_Parent_Deed") or "Parent_Deed" in f or f.startswith("02_PR"):
+                    m = PR_DEED_RE.search(f) or DOC_YEAR_RE.search(f)
+                    _add(path, "parent", *(m.group(1), m.group(2)) if m else ("", ""))
+                elif f == "official_encumbrance_certificate.pdf":
+                    folder = os.path.basename(root)
+                    m = DOC_YEAR_RE.search(folder) or re.search(r"(\d{1,7})[_/-](\d{4})", folder)
+                    doc_no, year = (m.group(1), m.group(2)) if m else ("", "")
+                    # Heuristic: first remaining unknown is target only if we have none yet
+                    role = "parent"
+                    if not any(d["role"] == "target" for d in found):
+                        role = "target"
+                    _add(path, role, doc_no, year)
+
+    return found
+
+
+def _deed_dest_name(info: Dict[str, str]) -> str:
+    doc, yr = info.get("doc_no") or "unknown", info.get("year") or "unknown"
+    if info.get("role") == "target":
+        return f"Target_Deed_{doc}_{yr}.pdf"
+    return f"Parent_Deed_{doc}_{yr}.pdf"
+
+
+def _count_pdf_serials(path: str) -> Optional[int]:
+    try:
+        from ec_count_first import count_pdf_records
+        rec = count_pdf_records(path)
+    except Exception:
+        return None
+    if isinstance(rec, dict):
+        return rec.get("rows") if rec.get("rows") is not None else rec.get("unique")
+    return rec if isinstance(rec, int) else None
+
+
+def _json_count_for_window(ledger: Dict[str, Any], pdf_saved: str, date_start: str, date_end: str) -> int:
+    """Ledger entries attributable to this window (by source PDF name, else by date)."""
+    txns = ledger.get("transactions") or []
+    base = os.path.basename(pdf_saved or "")
+    if base:
+        n = 0
+        for t in txns:
+            sources = [os.path.basename(s) for s in (t.get("source_pdfs") or []) if s]
+            if t.get("_source_pdf"):
+                sources.append(os.path.basename(t["_source_pdf"]))
+            if base in sources:
+                n += 1
+        if n or pdf_saved:
+            return n
+    start, end = _parse_date(date_start), _parse_date(date_end)
+    if not (start and end):
+        return 0
+    n = 0
+    for t in txns:
+        dates = (t.get("registration_particulars") or {}).get("dates") or {}
+        raw = dates.get("registration_date") or dates.get("execution_date") or ""
+        dt = _parse_date(raw)
+        if dt and start <= dt <= end:
+            n += 1
+    return n
+
+
+def _collect_windows(plan: Optional[Dict[str, Any]], ledger: Dict[str, Any]) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    queries = []
+    if plan and isinstance(plan.get("queries"), dict):
+        queries = list(plan["queries"].values())
+    elif plan and isinstance(plan.get("queries"), list):
+        queries = plan["queries"]
+
+    for q in queries:
+        windows = q.get("windows") or []
+        # A query with no windows yet is still PENDING coverage.
+        if not windows:
+            rows.append({
+                "query_id": q.get("query_id") or q.get("signature") or "",
+                "date_start": q.get("date_start") or "",
+                "date_end": q.get("date_end") or "",
+                "sro": q.get("sro_name") or q.get("sro") or "",
+                "villages": list(q.get("villages") or []),
+                "surveys": list(q.get("surveys") or []),
+                "portal_countNoRecords": None,
+                "pdf_serial_count": 0,
+                "json_entry_count": 0,
+                "status": PENDING,
+                "raw_status": q.get("status") or PENDING,
+                "reason": q.get("rationale") or "Query has not been searched yet.",
+                "pdf_saved": "",
+            })
+            continue
+        for w in windows:
+            pdf_saved = w.get("pdf_saved") or ""
+            portal = w.get("search_count")
+            if portal is None:
+                portal = w.get("portal_record_count")
+            pdf_count = w.get("pdf_record_count")
+            if pdf_count is None and pdf_saved and os.path.isfile(pdf_saved):
+                pdf_count = _count_pdf_serials(pdf_saved)
+            json_count = _json_count_for_window(ledger, pdf_saved, w.get("date_start") or "", w.get("date_end") or "")
+            raw = w.get("status") or w.get("outcome") or PENDING
+            rows.append({
+                "query_id": q.get("query_id") or q.get("signature") or "",
+                "date_start": w.get("date_start") or "",
+                "date_end": w.get("date_end") or "",
+                "sro": q.get("sro_name") or q.get("sro") or "",
+                "villages": list(w.get("villages") or q.get("villages") or []),
+                "surveys": list(w.get("surveys") or q.get("surveys") or []),
+                "portal_countNoRecords": portal,
+                "pdf_serial_count": pdf_count if pdf_count is not None else (0 if not pdf_saved else None),
+                "json_entry_count": json_count,
+                "status": _normalize_status(raw, portal, pdf_count, json_count),
+                "raw_status": raw,
+                "reason": w.get("reason") or "",
+                "pdf_saved": os.path.basename(pdf_saved) if pdf_saved else "",
+            })
+    return rows
+
+
+def _coverage_complete(windows: List[Dict[str, Any]]) -> bool:
+    if not windows:
+        return False
+    ok = {MATCHED, NIL_VERIFIED}
+    return all(w.get("status") in ok for w in windows)
+
+
+def _what_remains(windows: List[Dict[str, Any]]) -> List[str]:
+    remains = []
+    for w in windows:
+        st = w.get("status")
+        if st in (MATCHED, NIL_VERIFIED):
+            continue
+        span = f"{w.get('date_start') or '?'} to {w.get('date_end') or '?'}"
+        qid = w.get("query_id") or ""
+        label = f"{qid} {span}".strip()
+        if st == BUDGET_EXHAUSTED:
+            remains.append(f"{label}: search budget exhausted — not yet searched or certified.")
+        elif st == PENDING:
+            remains.append(f"{label}: still PENDING — no count or certificate yet.")
+        elif st == MISMATCH:
+            remains.append(
+                f"{label}: count mismatch (portal={w.get('portal_countNoRecords')}, "
+                f"PDF={w.get('pdf_serial_count')}, JSON={w.get('json_entry_count')})."
+            )
+        else:
+            remains.append(f"{label}: {st}" + (f" ({w.get('reason')})" if w.get("reason") else "."))
+    return remains
+
+
+def _run_label(run_dir: str, portal: Optional[Dict[str, Any]]) -> str:
+    base = os.path.basename(os.path.abspath(run_dir))
+    m = re.search(r"Doc_(\d+)_(\d+)_([^/\\\\]+)", base)
+    if m:
+        return f"{m.group(1)}/{m.group(2)} {m.group(3).replace('_', ' ')}"
+    if portal:
+        doc = portal.get("doc_no") or portal.get("document_number") or ""
+        year = portal.get("year") or portal.get("registration_year") or ""
+        sro = portal.get("sro_name") or ""
+        if doc and year:
+            return f"{doc}/{year} {sro}".strip()
+    return base
+
+
+def _write_recon_txt(path: str, label: str, coverage: str, rec: Dict[str, Any]) -> None:
+    lines = [
+        f"EC coverage reconciliation — {label}",
+        f"Coverage: {coverage}",
+        f"Generated: {rec.get('generated_at')}",
+        "",
+        "Totals",
+        f"  Windows: {rec['totals'].get('windows', 0)}",
+        f"  Portal countNoRecords (sum of known counts): {rec['totals'].get('portal_count_sum', 0)}",
+        f"  PDF serials (sum): {rec['totals'].get('pdf_serial_sum', 0)}",
+        f"  JSON ledger entries (unique): {rec['totals'].get('json_unique_entries', 0)}",
+        f"  Duplicates removed: {rec['totals'].get('duplicates_removed', 0)}",
+        f"  Doc-less entries kept for review: {rec['totals'].get('doc_less_entries_kept', 0)}",
+        "",
+        "Per window",
+    ]
+    for w in rec.get("windows") or []:
+        surveys = ", ".join(
+            "/".join(str(x) for x in s) if isinstance(s, (list, tuple)) else str(s)
+            for s in (w.get("surveys") or [])
+        ) or "-"
+        villages = ", ".join(w.get("villages") or []) or "-"
+        lines.append(
+            f"  [{w.get('status')}] {w.get('query_id')}  {w.get('date_start')} .. {w.get('date_end')}"
+        )
+        lines.append(f"      SRO: {w.get('sro') or '-'}  Villages: {villages}  Surveys: {surveys}")
+        lines.append(
+            f"      portal countNoRecords={w.get('portal_countNoRecords')}  "
+            f"PDF serials={w.get('pdf_serial_count')}  JSON entries={w.get('json_entry_count')}"
+        )
+        if w.get("reason"):
+            lines.append(f"      reason: {w['reason']}")
+    remains = rec.get("remaining") or []
+    lines.append("")
+    if remains:
+        lines.append("What remains")
+        for r in remains:
+            lines.append(f"  - {r}")
+    else:
+        lines.append("What remains: nothing — every window is MATCHED or NIL_VERIFIED.")
+    lines.append("")
+    path_dir = os.path.dirname(path)
+    os.makedirs(path_dir, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fp:
+        fp.write("\n".join(lines) + "\n")
+
+
+def _write_readme(
+    path: str,
+    label: str,
+    coverage: str,
+    files: List[str],
+    remains: List[str],
+    totals: Dict[str, Any],
+    master_written: bool,
+) -> str:
+    headline = f"FINAL OUTPUT — {label}"
+    cover_line = f"COVERAGE: {coverage}"
+    lines = [
+        headline,
+        cover_line,
+        "",
+        "This folder holds only the files you need to review the encumbrance search.",
+        "Working traces, HTML extracts, session files and intermediate JSON stay in the",
+        "run folder and in ec_engine_full_trace/ — they were not moved or deleted.",
+        "",
+        "What each file is",
+        "-----------------",
+        "Final_EC_Ledger.json",
+        "    The deduplicated unified EC ledger (every unique transaction extracted from",
+        "    certified survey EC PDFs). Entries that had no document number / year were",
+        "    KEPT and flagged NO_DOC_NUMBER_KEPT_FOR_REVIEW, not dropped.",
+        "EC_Coverage_Reconciliation.json",
+        "    Machine-readable per-window comparison: date range, SRO, surveys, villages,",
+        "    portal countNoRecords, PDF serial count, JSON entry count, and status.",
+        "EC_Coverage_Reconciliation.txt",
+        "    The same comparison in short plain language, plus totals and what remains.",
+        "Master_Property_EC_<from>_to_<to>.pdf",
+        "    Concatenation of authentic certified survey EC PDFs only. Never a deed copy.",
+        "    This file is omitted when no certified survey EC PDF has been downloaded yet.",
+        "Target_Deed_<doc>_<year>.pdf",
+        "    The root / target registered document (Engine A).",
+        "Parent_Deed_<doc>_<year>.pdf",
+        "    A parent / prior (PR) deed that Engine A fetched.",
+        "README.txt",
+        "    This file.",
+        "",
+        "Coverage status",
+        "---------------",
+        cover_line,
+        f"Unique ledger entries: {totals.get('json_unique_entries', 0)}",
+        f"Duplicates removed during merge: {totals.get('duplicates_removed', 0)}",
+        f"Doc-less entries kept for review: {totals.get('doc_less_entries_kept', 0)}",
+        f"Master EC PDF written: {'yes' if master_written else 'no (no certified survey EC PDFs yet; no fake file was created)'}",
+        "",
+    ]
+    if coverage != "COMPLETE":
+        lines.append("Coverage is INCOMPLETE. What remains:")
+        if remains:
+            for r in remains:
+                lines.append(f"  - {r}")
+        else:
+            lines.append("  - Review the reconciliation file for window-level status.")
+        lines.append("")
+        lines.append("A later --resume_run (on a day with portal budget) will continue unfinished")
+        lines.append("windows and refresh this folder. Do not treat an incomplete harvest as a nil.")
+    else:
+        lines.append("Every planned window is MATCHED or NIL_VERIFIED.")
+    lines.append("")
+    lines.append("Files in this folder:")
+    for f in files:
+        lines.append(f"  - {f}")
+    lines.append("")
+    with open(path, "w", encoding="utf-8") as fp:
+        fp.write("\n".join(lines) + "\n")
+    return headline + "\n" + cover_line
+
+
+def write_final_output(
+    run_dir: str,
+    ledger: Optional[Dict[str, Any]] = None,
+    log_callback=None,
+) -> Dict[str, Any]:
+    """Build <run_dir>/FINAL_OUTPUT/ from existing artefacts. No portal calls."""
+    log = log_callback or print
+    run_dir = os.path.abspath(run_dir)
+    out_dir = os.path.join(run_dir, FINAL_DIRNAME)
+    os.makedirs(out_dir, exist_ok=True)
+
+    plan = _load_json(os.path.join(run_dir, PLAN_FILENAME)) or {}
+    portal = _load_json(os.path.join(run_dir, "01_portal_summary.json")) or {}
+    label = _run_label(run_dir, portal)
+
+    if ledger is None:
+        # Prefer a freshly compiled ledger (picks up doc-less keep + flags). Fall back to saved.
+        try:
+            from ec_master_merger import ECMasterMerger
+            compiled = ECMasterMerger.compile_from_run_directory(run_dir, log_callback=log)
+            if compiled:
+                ledger = compiled
+        except Exception as e:
+            log(f"  [!] FINAL_OUTPUT: could not recompile ledger ({e}); using any saved copy.")
+            ledger = None
+        if not ledger or not isinstance(ledger, dict):
+            trace_ledger = os.path.join(run_dir, "ec_engine_full_trace", "unified_master_property_ledger_1975_2026.json")
+            root_ledger = os.path.join(run_dir, "04_unified_master_property_ledger_1975_2026.json")
+            ledger = _load_json(trace_ledger) or _load_json(root_ledger) or {
+                "transactions": [],
+                "total_unique_transactions": 0,
+                "duplicates_removed": 0,
+                "doc_less_entries_kept": 0,
+            }
+
+    # Ledger copy
+    ledger_path = os.path.join(out_dir, LEDGER_JSON_NAME)
+    slim = {k: v for k, v in ledger.items() if not str(k).startswith("_")}
+    with open(ledger_path, "w", encoding="utf-8") as fp:
+        json.dump(slim, fp, indent=2, ensure_ascii=False)
+
+    # Certified master PDF (only if authentic survey ECs exist)
+    certified = _list_certified_pdfs(run_dir)
+    master_path = None
+    if certified:
+        start, end = _span_from_pdfs(certified, plan)
+        dest = os.path.join(out_dir, f"Master_Property_EC_{start}_to_{end}.pdf")
+        master_path = _merge_pdfs(certified, dest)
+        if master_path:
+            log(f"  [✓] FINAL_OUTPUT master EC ({len(certified)} certificate(s)) -> {os.path.basename(master_path)}")
+    else:
+        log("  [i] FINAL_OUTPUT: no certified survey EC PDFs — not writing a Master EC file.")
+
+    # Deed copies
+    copied_deeds = []
+    for info in _find_deeds(run_dir):
+        dest = os.path.join(out_dir, _deed_dest_name(info))
+        try:
+            shutil.copy2(info["path"], dest)
+            copied_deeds.append(os.path.basename(dest))
+        except Exception as e:
+            log(f"  [!] FINAL_OUTPUT: could not copy deed {info['path']}: {e}")
+
+    windows = _collect_windows(plan, ledger)
+    remains = _what_remains(windows)
+    complete = _coverage_complete(windows)
+    coverage = "COMPLETE" if complete else "INCOMPLETE"
+
+    portal_sum = sum(w["portal_countNoRecords"] for w in windows if isinstance(w.get("portal_countNoRecords"), int))
+    pdf_sum = sum(w["pdf_serial_count"] for w in windows if isinstance(w.get("pdf_serial_count"), int))
+    totals = {
+        "windows": len(windows),
+        "portal_count_sum": portal_sum,
+        "pdf_serial_sum": pdf_sum,
+        "json_unique_entries": int(ledger.get("total_unique_transactions") or len(ledger.get("transactions") or [])),
+        "duplicates_removed": int(ledger.get("duplicates_removed") or 0),
+        "doc_less_entries_kept": int(ledger.get("doc_less_entries_kept") or 0),
+        "certified_pdfs_merged": len(certified),
+        "master_ec_written": bool(master_path),
+        "coverage": coverage,
+    }
+    rec = {
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "run_dir": run_dir,
+        "label": label,
+        "coverage": coverage,
+        "windows": windows,
+        "totals": totals,
+        "remaining": remains,
+    }
+    recon_json = os.path.join(out_dir, RECON_JSON_NAME)
+    with open(recon_json, "w", encoding="utf-8") as fp:
+        json.dump(rec, fp, indent=2, ensure_ascii=False)
+    _write_recon_txt(os.path.join(out_dir, RECON_TXT_NAME), label, coverage, rec)
+
+    written = [LEDGER_JSON_NAME, RECON_JSON_NAME, RECON_TXT_NAME]
+    if master_path:
+        written.append(os.path.basename(master_path))
+    written.extend(copied_deeds)
+    written.append(README_NAME)
+    headline = _write_readme(
+        os.path.join(out_dir, README_NAME),
+        label,
+        coverage,
+        written,
+        remains,
+        totals,
+        bool(master_path),
+    )
+    log(f"  [✓] FINAL_OUTPUT written -> {out_dir}")
+    log(f"      {headline.splitlines()[0]}  |  {coverage}")
+    return {
+        "success": True,
+        "output_dir": out_dir,
+        "files": written,
+        "coverage": coverage,
+        "headline": headline,
+        "totals": totals,
+        "remaining": remains,
+        "master_ec": master_path,
+    }
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args or args[0] in ("-h", "--help"):
+        print("Usage: python ec_final_output.py <run_dir>")
+        print("Offline: writes <run_dir>/FINAL_OUTPUT/ from existing files. No portal calls.")
+        return 0
+    write_final_output(args[0])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

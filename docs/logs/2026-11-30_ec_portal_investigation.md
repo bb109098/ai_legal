@@ -764,3 +764,61 @@ Open question 9 (identity parse) from section 8 is addressed for remarks
 flat/plot/ward/block/TS and party wrapping. Questions 2, 4, 5, 6, 8 and
 10 remain. Question 6 is now sharper: the HTML 10-row extract is an index
 page, not a missed pagination bug on these saved results.
+
+## 12. Offline afternoon — keep doc-less rows; FINAL_OUTPUT pack (no portal)
+
+Times are Asia/Calcutta (UTC+5:30). Approved by the user (t61u / pt61u).
+No portal calls.
+
+### 12.1 Why doc-less rows were being lost
+
+`ECMasterMerger.compile_from_pdf_list` used a composite key of
+SRO + document number + year + book. A certificate row with no
+`document_number` or `registration_year` hit `continue` and vanished.
+That conflicts with "never miss a record": a wrap, a truncated table
+cell, or a poorly printed serial can leave those fields blank even
+though the rest of the entry (dates, nature, parties, schedule) is
+on the page.
+
+Change: keep every such row. Give it a unique key
+`NODOC|<source-pdf>|<serial-or-row-index>`, flag
+`ledger_flags: ["NO_DOC_NUMBER_KEPT_FOR_REVIEW"]`, set
+`document_id` to `NO_DOC:<pdf>:<serial>`, include it in the
+chronological sort (by execution/registration date when present;
+otherwise at the end of the source PDF's date window, or the end of
+the ledger), and count `doc_less_entries_kept` and
+`duplicates_removed` on the ledger and in the FINAL_OUTPUT
+reconciliation.
+
+Two doc-less rows are collapsed only when they come from
+**overlapping certificate windows** (date range parsed from the
+source PDF name) **and** have identical execution date, registration
+date, nature, and parties text. A `dedup_note` records the collapse.
+Non-overlapping windows, or any field mismatch, keeps both rows.
+Numbered (doc/year) dedupe is unchanged.
+
+### 12.2 FINAL_OUTPUT folder
+
+The run folder and `ec_engine_full_trace/` still hold the working
+tree (plans, HTML extracts, sessions, intermediate JSON). What the
+user actually needs is now copied into `<run_dir>/FINAL_OUTPUT/` at
+the end of Engine B, on `--resume_run`, or offline with
+`--final-output-only` (no portal calls):
+
+| File | Role |
+|------|------|
+| `Master_Property_EC_<from>_to_<to>.pdf` | Concatenated authentic survey EC certificates only. **Not written** when none have been downloaded. Never a deed copy. |
+| `Final_EC_Ledger.json` | Deduplicated unified ledger, including flagged doc-less rows. |
+| `EC_Coverage_Reconciliation.json` / `.txt` | Per window: dates, SRO, surveys, villages, `countNoRecords`, PDF serial count, JSON entry count, status (`MATCHED` / `MISMATCH` / `NIL_VERIFIED` / `BUDGET_EXHAUSTED` / `PENDING`, plus other raw statuses such as `PORTAL_DAILY_LIMIT`). Totals include duplicates removed and doc-less rows kept. |
+| `Target_Deed_<doc>_<year>.pdf` | Root / target registered document. |
+| `Parent_Deed_<doc>_<year>.pdf` | Each parent / PR deed Engine A fetched. |
+| `README.txt` | Explains every file and states clearly if coverage is INCOMPLETE and what remains. |
+
+The existing 8396/2022 count-first run is used as the first offline
+proof: 0 certified survey EC PDFs, so no Master EC file, ledger empty,
+coverage INCOMPLETE, pending / budget-exhausted windows listed in the
+README.
+
+`--final-output-only` is a short-circuit in `run_scrutiny_pipeline.py`
+that writes this folder from an existing `--resume_run` directory and
+exits before any SRO resolve or portal session.

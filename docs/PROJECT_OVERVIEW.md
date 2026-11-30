@@ -72,6 +72,31 @@ come from the remarks text (e.g. 8396 unit **C-1319**, ward **AJ**; 1579 plot
 26. Party wraps and `(முக.)` / `(முத.)` role tags are repaired without
 splitting a full name.
 
+### Never drop a PDF row, and one FINAL_OUTPUT folder
+
+As of 16:34 IST (Asia/Calcutta) on 30 Nov 2026 (user-approved, offline):
+
+- The merger **no longer silently drops** certificate rows that have no
+  document number or registration year. Each is kept under a unique key
+  (`source PDF` + serial / row index), flagged
+  `NO_DOC_NUMBER_KEPT_FOR_REVIEW`, sorted by date when one is present
+  (otherwise at the end of its source window), and counted in the
+  reconciliation totals. Two doc-less rows are collapsed only when they
+  come from **overlapping date windows** and share the same execution /
+  registration date, nature, and parties text (a `dedup_note` is recorded).
+- At the end of Engine B, and on `--resume_run` / `--final-output-only`,
+  the run writes `<run_dir>/FINAL_OUTPUT/` with only what you need:
+  `Master_Property_EC_<from>_to_<to>.pdf` (merged **certified survey EC
+  PDFs only** — never a deed copy; the file is omitted if none exist),
+  `Final_EC_Ledger.json`, `EC_Coverage_Reconciliation.json` + `.txt`
+  (per-window portal count, PDF serials, JSON entries, status
+  MATCHED / MISMATCH / NIL_VERIFIED / BUDGET_EXHAUSTED / PENDING, plus
+  totals for duplicates removed and doc-less rows kept), clearly named
+  copies of the target and parent/PR deeds, and a `README.txt` that
+  states plainly if coverage is **INCOMPLETE** and what remains.
+  Trace folders are left untouched.
+
+Details: the dated log, section 12.
 
 ## EC search design (Engine B)
 
@@ -187,7 +212,9 @@ After the user's review of the 8396 gaps, planner/harvest changes were
 logged in section 10 of the dated log. A later offline pass the same
 afternoon (no portal calls) focused on EC PDF→JSON fidelity, remarks
 identity, party repair, and the raw-source investigation above. Details:
-the dated log, section 11.
+the dated log, section 11. A further offline pass the same afternoon
+keeps doc-less ledger rows and writes a per-run `FINAL_OUTPUT/` pack
+(section 12).
 
 
 | Hash | What |

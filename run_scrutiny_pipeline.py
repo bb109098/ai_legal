@@ -104,8 +104,32 @@ Example:
                         help="Use the legacy per-job EC plan instead of the count-first combined query")
     parser.add_argument("--resume_run", "--resume-run", dest="resume_run", default="",
                         help="Existing run folder to resume: reuses Engine A output and EC windows already verified in ec_query_plan.json")
+    parser.add_argument("--final-output-only", action="store_true",
+                        help="Offline only: write <run>/FINAL_OUTPUT/ from existing files (requires --resume_run). No portal calls.")
 
+    if "--final-output-only" in sys.argv:
+        for action in parser._actions:
+            if action.dest in ("doc", "year", "sro"):
+                action.required = False
+                if action.default is None:
+                    action.default = ""
     args = parser.parse_args()
+
+
+    if getattr(args, "final_output_only", False):
+        if not args.resume_run:
+            print("[!] --final-output-only requires --resume_run <existing run folder>. No portal calls.")
+            sys.exit(2)
+        run_folder = os.path.abspath(args.resume_run)
+        if not os.path.isdir(run_folder):
+            print(f"[!] --resume_run folder not found: {run_folder}")
+            sys.exit(1)
+        from ec_final_output import write_final_output
+        print("[OFFLINE] Writing FINAL_OUTPUT from existing files (no portal calls)...")
+        result = write_final_output(run_folder, log_callback=print)
+        print(f"[✓] {result.get('headline', '')}")
+        sys.exit(0 if result.get("success") else 1)
+
 
     doc_no = str(args.doc).strip()
     year = str(args.year).strip()
@@ -329,3 +353,4 @@ Example:
 
 if __name__ == "__main__":
     main()
+
