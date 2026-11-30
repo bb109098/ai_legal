@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
 """EXP2 — reload of a validated session (PREPARE ONLY; do not run until approved).
+SUPERSEDED for the next live run by scripts/ec_live_experiment.py,
+which orchestrates a control print, this EXP2 step, the other session
+test, and only then the 1579 end-to-end, under one hit budget and one
+summary. Keep this script as the standalone form of the test; do not
+run both on the same day.
+
 
 Expected outcomes (stated up front)
 -----------------------------------

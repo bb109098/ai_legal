@@ -66,11 +66,12 @@ BUDGET_EXHAUSTED = "BUDGET_EXHAUSTED"
 FAILED = "FAILED"
 PORTAL_UNHEALTHY = "PORTAL_UNHEALTHY"
 TAIL_GREW = "TAIL_GREW"
+PDF_EXCEEDS_COUNT = "PDF_EXCEEDS_COUNT"      # PDF has more entries than the Phase-1/portal count
 OK_STATUSES = (CERTIFIED, NIL_VERIFIED, TAIL_GREW)
 COUNTED_REUSE_STATUSES = (
     CERTIFIED, NIL_VERIFIED, COUNTED, PRINT_FAILED, IDENTITY_MISMATCH,
     INCOMPLETE_COUNT_MISMATCH, OVERFLOW_AT_MIN_SPAN, PORTAL_ERROR,
-    PORTAL_UNHEALTHY, TAIL_GREW,
+    PORTAL_UNHEALTHY, TAIL_GREW, PDF_EXCEEDS_COUNT,
 )
 DOWNLOAD_RETRY_STATUSES = (
     COUNTED, PRINT_FAILED, IDENTITY_MISMATCH, INCOMPLETE_COUNT_MISMATCH, PORTAL_ERROR,
@@ -795,6 +796,11 @@ class ECCountFirstRunner:
                 f"count={w.get('search_count')}"
             )
             self._download_window(rec, qid, w)
+            # A PDF_EXCEEDS_COUNT split may have appended new COUNTED leaves.
+            if rec.pop("_refetch_pending", False):
+                extra = [nw for nw in rec["windows"] if self._needs_download(nw) and nw not in pending]
+                pending.extend(extra)
+                n = len(pending)
         self._save()
 
     def _apply_pdf_count(self, rec, qid, w, pdf, count, identity, print_meta) -> None:
@@ -819,10 +825,45 @@ class ECCountFirstRunner:
             self.user_log(f"IDENTITY_MISMATCH  {qid}  {w['date_start']} .. {w['date_end']}  duplicate PDF hash")
             self._save()
             return
+        unique, rows, n_entries, reported = self._pdf_size_metrics(n_raw, n_pdf)
+        w["pdf_record_count"] = unique if unique is not None else n_pdf
+        w["pdf_size_metrics"] = {"unique": unique, "property_rows": rows, "entries": n_entries, "reported": reported}
+
+        # If the PDF has *more* entries than the Phase-1/portal count, the count
+        # is not a safe upper bound (Job 05: portal 23, PDF 42). Do not certify;
+        # treat as possible truncation or wrong-scope print (PDF_EXCEEDS_COUNT).
+        exceeds = (
+            count is not None
+            and any(isinstance(x, int) and x > count for x in (unique, rows, n_entries, reported))
+        )
+        too_big = any(
+            isinstance(x, int) and x >= self.threshold
+            for x in (unique, rows, n_entries, reported)
+        )
+        if exceeds:
+            w["status"] = PDF_EXCEEDS_COUNT
+            w["reason"] = (
+                f"PDF_EXCEEDS_COUNT: PDF has {reported} record(s), Phase-1/portal count {count}; "
+                "possible truncation or wrong-scope print (count is not an upper bound)"
+            )
+            rec["warnings"].append({
+                "type": PDF_EXCEEDS_COUNT,
+                "date_start": w["date_start"], "date_end": w["date_end"],
+                "phase1_count": count, "pdf_reported": reported,
+                "metrics": w["pdf_size_metrics"],
+                "will_split": bool(too_big),
+            })
+            self.log(f"      [!] {w['reason']} for {w['date_start']}..{w['date_end']}.")
+            self.user_log(f"PDF_EXCEEDS_COUNT  {qid}  {w['date_start']} .. {w['date_end']}  pdf={reported} search={count}")
+            if too_big:
+                self._split_exceeded_window(rec, qid, w, reported if isinstance(reported, int) else count)
+            self._save()
+            return
+
         tail_old = self._tail_old.get((w["date_start"], w["date_end"]))
         if tail_old and count is not None and n_pdf is not None and n_pdf > (tail_old.get("search_count") or count):
             # Re-counted tail under a later as-on: extras dated after the old as-on → TAIL_GREW.
-            grew = True
+            # (Current Phase-1 count already matches the PDF; this is not an exceed.)
             w["prior_search_count"] = tail_old.get("search_count")
             w["status"] = TAIL_GREW
             w["reason"] = (
@@ -847,6 +888,60 @@ class ECCountFirstRunner:
             self.log(f"      [!] PDF record count {n_pdf} != Phase-1 count {count} for {w['date_start']}..{w['date_end']}: window INCOMPLETE.")
             self.user_log(f"COUNT_MISMATCH  {qid}  {w['date_start']} .. {w['date_end']}  pdf={n_pdf} search={count}")
         self._save()
+
+
+    @staticmethod
+    def _pdf_size_metrics(n_raw, n_pdf):
+        unique = n_pdf if isinstance(n_pdf, int) else None
+        rows = None
+        n_entries = None
+        if isinstance(n_raw, dict):
+            if isinstance(n_raw.get("unique"), int):
+                unique = n_raw["unique"]
+            if isinstance(n_raw.get("property_rows"), int):
+                rows = n_raw["property_rows"]
+            elif isinstance(n_raw.get("rows"), int):
+                rows = n_raw["rows"]
+            if isinstance(n_raw.get("entries"), int):
+                n_entries = n_raw["entries"]
+        reported_vals = [x for x in (unique, rows, n_entries, n_pdf if isinstance(n_pdf, int) else None) if isinstance(x, int)]
+        reported = max(reported_vals) if reported_vals else unique
+        return unique, rows, n_entries, reported
+
+    def _split_exceeded_window(self, rec, qid, w, reported) -> None:
+        """PDF >= 190 (or the overflow threshold) and larger than the Phase-1 count: split and re-fetch.
+
+        The portal count understated the certificate, so children are re-counted
+        rather than trusted. A window already at the 1-day / one-survey floor
+        stays PDF_EXCEEDS_COUNT (visible hole).
+        """
+        start, end = w["date_start"], w["date_end"]
+        surveys = [list(p) for p in (w.get("surveys") or rec.get("surveys") or [])]
+        span = self._span_days(start, end)
+        if span <= 1 and len(surveys) <= 1:
+            rec["warnings"].append({
+                "type": "PDF_EXCEEDS_COUNT_AT_MIN_SPAN",
+                "date_start": start, "date_end": end,
+                "pdf_reported": reported,
+            })
+            self.user_log(f"PDF_EXCEEDS_COUNT  {qid}  {start} .. {end}  at minimum span; not splitting")
+            return
+        # Demote this leaf; children become the new leaves.
+        if w in rec["windows"]:
+            rec["windows"].remove(w)
+        rec["split_tree"].append({
+            "date_start": start, "date_end": end, "search_count": w.get("search_count"),
+            "pdf_status": PDF_EXCEEDS_COUNT, "pdf_reported": reported,
+            "session": "split_after_exceed",
+        })
+        self.user_log(
+            f"PDF_EXCEEDS_COUNT  {qid}  {start} .. {end}  pdf={reported} >= {self.threshold}  — split and re-fetch"
+        )
+        # Count children against the *PDF* size so k = ceil(reported/160) is meaningful.
+        self._overflow_action(rec, qid, start, end, done={}, depth=0,
+                              count=int(reported) if isinstance(reported, int) else w.get("search_count"),
+                              surveys=surveys)
+        rec.setdefault("_refetch_pending", True)
 
     def _pdf_guards(self, w: Dict[str, Any], pdf: str, extracted: Optional[Dict[str, Any]]) -> Dict[str, Any]:
         info: Dict[str, Any] = {"flags": []}

@@ -1114,3 +1114,195 @@ prints**, plus 1 count session and 2 download sessions (typically one
 `getVillageDetails` per search). A later ≤190 property would be 1 search + 1
 print in a single session.
 
+## 18. Job 05 forensic, PDF_EXCEEDS_COUNT, and the orchestrated live plan (offline, 30 Nov 2026 evening, IST)
+
+No portal calls were made for this section. The Job 05 certificate, its companion
+`search_resp.html`, the first-page `_records.json`, and
+`01_ec_search_matrix_plan.json` were read from the 13 Nov 2026 1579 run
+`output/run_20261113_111859_Doc_1579_2021_Trichy_Joint_1` (certificate date
+13-Nov-2026, Asia/Calcutta). The 42-vs-23 mismatch goes the other way from
+Job 02 (portal 194, PDF 191 unique / 194 rows): here the PDF holds nearly
+double the portal count. That matters because the 190 safety margin and the
+160-piece split both assumed the portal count was an upper bound on the
+certificate. If a count can understate, a window counted at 150 could print
+250 entries, hit the ~200 print limit, and a truncated short certificate
+could still pass an identity check.
+
+### Job 05 request (the plan)
+
+`JOB_05_PARENT_SF_173_2`, track `PARENT_SURVEY`, search mode `SURVEY_WISE`:
+
+| Field | Value |
+|---|---|
+| SRO | Trichy Joint 1 |
+| Village | Ward -AG (K.Abishekapuram) only |
+| Survey | 173/2 (`survey_no` 173, `subdivision_no` 2) |
+| Dates | 01-Jan-1975 to 31-Dec-2021 |
+| Rationale | Parent land verification on Survey 173/2 before subdivision |
+
+The plan's window outcome was recorded as `CERTIFIED` / portal 23. That
+outcome is wrong given the PDF (see below) and should not be trusted.
+
+### Certificate header (same request, not a previous job)
+
+22-page PDF, 249759 bytes. Header:
+
+- S.R.O: Trichy Joint 1
+- Date of issue: 13-Nov-2026
+- Village: Ward -AG (K.Abishekapuram)
+- Survey Details: 173/2
+- Data Availability Period: From 01-Jan-1975 To 31-Dec-2021
+- Search Period: `- - -` (blank)
+
+This matches the Job 05 request, not Job 02 (Job 02 used more villages, included
+173/2H, and ran through 13-Nov-2026).
+
+### Companion search HTML (the count of 23)
+
+`EC_JOB_05_...pdf.search_resp.html`: `countNoRecords=23`,
+`appTransId=651813602`. The first-page `_records.json` (10 rows) is, in
+order: 440/2019, 2726/2019, 6901/2019, 6902/2019, 1979/2020, 1980/2020,
+1990/2020, 2251/2020, 2918/2020, 3252/2020 — all village Ward -AG, surveys
+173/2 (last row `173/2,7`). Those ten documents are exactly the first ten
+unique serials in the PDF. (A naive regex over the raw HTML can pick
+`1/1979` out of book/doc/year strings such as `புத்தகம் 1/1979/2020`;
+the records JSON is the authoritative first page.)
+
+So the printed certificate is the same search that produced the count of 23,
+not a previous-job print and not first-search pinning of a different session.
+
+### All 44 property rows (42 unique serials)
+
+Registration date is the date used for the window test. Requested window:
+01-Jan-1975 .. 31-Dec-2021. Every row's village is Ward -AG (K.Abishekapuram).
+Serials 33 (369/2025) and 38 (6932/2025) have two schedules.
+
+| Ser | Sch | Document | Registration date | In requested window? | Survey (schedule) |
+|---:|---:|---|---|---|---|
+| 1 | 1 | 440/2019 | 25-Jan-2019 | yes | 173/2 |
+| 2 | 1 | 2726/2019 | 07-May-2019 | yes | 173/2 |
+| 3 | 1 | 6901/2019 | 18-Nov-2019 | yes | 173/2 |
+| 4 | 1 | 6902/2019 | 18-Nov-2019 | yes | 173/2 |
+| 5 | 1 | 1979/2020 | 04-Jun-2020 | yes | 173/2 |
+| 6 | 1 | 1980/2020 | 04-Jun-2020 | yes | 173/2 |
+| 7 | 1 | 1990/2020 | 04-Jun-2020 | yes | 173/2 |
+| 8 | 1 | 2251/2020 | 19-Jun-2020 | yes | 173/2 |
+| 9 | 1 | 2918/2020 | 24-Jul-2020 | yes | 173/2 |
+| 10 | 1 | 3252/2020 | 17-Aug-2020 | yes | 173/2, 7 |
+| 11 | 1 | 3255/2020 | 17-Aug-2020 | yes | 173/2, 7 |
+| 12 | 1 | 3264/2020 | 17-Aug-2020 | yes | 173/2, 7 |
+| 13 | 1 | 3616/2020 | 31-Aug-2020 | yes | 173/2, 7 |
+| 14 | 1 | 3617/2020 | 31-Aug-2020 | yes | 173/2, 7 |
+| 15 | 1 | 3635/2020 | 31-Aug-2020 | yes | 173/2, 7 |
+| 16 | 1 | 9525/2020 | 07-Dec-2020 | yes | 173/2 |
+| 17 | 1 | 6314/2020 | 11-Dec-2020 | yes | 173/2 |
+| 18 | 1 | 6315/2020 | 11-Dec-2020 | yes | 173/2 |
+| 19 | 1 | 6342/2020 | 11-Dec-2020 | yes | 173/2 |
+| 20 | 1 | 1579/2021 | 11-Mar-2021 | yes | 173/2H |
+| 21 | 1 | 1583/2021 | 11-Mar-2021 | yes | 173/2H |
+| 22 | 1 | 3897/2021 | 22-Jul-2021 | yes | 173/2V |
+| 23 | 1 | 15491/2021 | 20-Dec-2021 | yes | 173/2 |
+| 24 | 1 | 1333/2022 | 28-Feb-2022 | **no** | 173/2 |
+| 25 | 1 | 3802/2022 | 01-Jun-2022 | **no** | 173/2 |
+| 26 | 1 | 4415/2022 | 24-Jun-2022 | **no** | 173/2, 175/3 |
+| 27 | 1 | 4416/2022 | 24-Jun-2022 | **no** | 173/2, 175/3 |
+| 28 | 1 | 2238/2023 | 28-Mar-2023 | **no** | 173/2, 78 |
+| 29 | 1 | 5055/2023 | 25-Jul-2023 | **no** | 173/2, 20 |
+| 30 | 1 | 5349/2023 | 07-Aug-2023 | **no** | 17, 173/2 |
+| 31 | 1 | 83/2024 | 04-Jan-2024 | **no** | 13, 173/2H |
+| 32 | 1 | 583/2024 | 30-Jan-2024 | **no** | 173/2, 7 |
+| 33 | 1 | 369/2025 | 24-Jan-2025 | **no** | 173/2 |
+| 33 | 2 | 369/2025 | 24-Jan-2025 | **no** | 173/2, 4 |
+| 34 | 1 | 2411/2025 | 21-Apr-2025 | **no** | 173/2, 58 |
+| 35 | 1 | 2529/2025 | 24-Apr-2025 | **no** | 173/2 |
+| 36 | 1 | 5725/2025 | 30-Aug-2025 | **no** | 173/2, 58 |
+| 37 | 1 | 6245/2025 | 18-Sep-2025 | **no** | 173/2, 38 |
+| 38 | 1 | 6932/2025 | 16-Oct-2025 | **no** | 10, 173/2 |
+| 38 | 2 | 6932/2025 | 16-Oct-2025 | **no** | 10, 173/2 |
+| 39 | 1 | 7089/2025 | 24-Oct-2025 | **no** | 173/2, 7 |
+| 40 | 1 | 7092/2025 | 24-Oct-2025 | **no** | 173/2, 7 |
+| 41 | 1 | 8218/2025 | 05-Dec-2025 | **no** | 173/2, 7 |
+| 42 | 1 | 3627/2026 | 11-Jun-2026 | **no** | 173/2, 177/2, 9 |
+
+In-window (serials 1–23): 23 unique documents, 23 property rows — equal to
+`countNoRecords=23`. Last in-window deed is 15491/2021 on 20-Dec-2021.
+Out of window (serials 24–42): 19 unique documents, 21 property rows, from
+1333/2022 (28-Feb-2022) through 3627/2026 (11-Jun-2026). The certificate
+date is 13-Nov-2026, so the print ran on to present / as-on, not to the
+requested 31-Dec-2021. The blank Search Period on the header is consistent
+with that: the availability line shows the request, but the body was not
+clipped to it.
+
+In-window surveys: exact 173/2 (serials 1–9, 16–19, 23); compound `173/2, 7`
+(10–15); **child subdivision 173/2H** (20–21 = 1579/2021, the target deed,
+and 1583/2021); **child subdivision 173/2V** (22 = 3897/2021). No other
+village appears in any of the 44 rows. Compound schedules that also name
+175/3, 78, 20, 17, 13, 4, 58, 38, 10, 177/2, 9 still include 173/2 or 173/2H
+and are the same village — ordinary multi-survey schedules, not a wider
+search.
+
+### Conclusion
+
+The 42-vs-23 gap is a **date-range overshoot on print**, not a wider survey
+or village scope in the request, and not a different-session / previous-search
+print. The search that produced `countNoRecords=23` honoured 31-Dec-2021
+(23 in-window serials). The print did not: it continued through 11-Jun-2026.
+The count is therefore **not a safe upper bound** on the certificate.
+
+Implication for the survey hierarchy expansion (173/2H → 173/2 and 173)
+just built: a parent search on 173/2 already returns some child-subdivision
+deeds (173/2H, including the target 1579/2021, and 173/2V). Expanding those
+levels remains useful for older parent-only citations that a child-subdiv
+search would miss, but the same child-subdiv records will likely be
+**duplicated** and will inflate counts when both the child and the parent
+are searched. That overlap is real, but it is **not** what caused 42 vs 23.
+The 42-vs-23 finding is about print end-date behaviour and is why
+`PDF_EXCEEDS_COUNT` is required.
+
+### `PDF_EXCEEDS_COUNT` rule
+
+If any PDF size metric (unique serials, property rows, rows, entries) is
+greater than the Phase-1 / portal count, the window is marked
+`PDF_EXCEEDS_COUNT` and is **not** certified. It is treated as possible
+truncation or wrong-scope print (the Job 05 case: the print ran past the
+requested end). If any metric is ≥ the 190 overflow threshold, the window
+is demoted and re-split, and the children are re-counted, using the
+*reported PDF size* for `k = ceil(C/160)`. At the 1-day / one-survey floor
+the status stays `PDF_EXCEEDS_COUNT` (no further split). This check runs
+before `TAIL_GREW`. Hash collision across windows is still first. The
+status is reusable as a counted parent (`COUNTED_REUSE_STATUSES`) but is
+not in `OK_STATUSES` and is not retried with a plain re-print
+(`DOWNLOAD_RETRY`).
+
+### Orchestrated live experiment (prepared, not run)
+
+`scripts/ec_live_experiment.py` is dry-run by default. Live execution
+requires both `--go` and `AI_LEGAL_EC_LIVE_EXPERIMENT=1`. It supersedes
+running `scripts/exp1_ec_session_semantics.py` and
+`scripts/exp2_ec_session_reload.py` as separate live sessions (those
+scripts remain as the standalone form of each test).
+
+Steps, with expected outcomes written to `expected_outcomes.json` *before*
+any live step; each has its own hit budget; stop at the first anomaly; no
+retries of a failed step; sanitised response + ledger snapshot after every
+step; PC kept awake with `SetThreadExecutionState` on Windows:
+
+| Step | Budget | What |
+|---:|---:|---|
+| 0 control | 10 | Fresh session, one search of window A (known count 83, 01-Jan-1975 .. 15-Dec-2000) and print immediately (optimistic path). If this fails, stop. A PDF with more entries than the known count is `PDF_EXCEEDS_COUNT` (anomaly). |
+| 1 session | 12 | Fresh session: count-only search A, count-only search B (16-Dec-2000 .. 30-Nov-2026, implied count 123), then **one print-only POST using B's form state** (no third search). Findings: `H1_FIRST_SEARCH_PINNING` (print is A) or `LAST_SEARCH_PRINTED` (print is B). A mix/error is an anomaly. |
+| 2 reload | 10 | Validated session, GET the search page, search+print A. Either print succeeds without a new captcha, or the portal clearly demands a new captcha (`RELOAD_REQUIRES_NEW_CAPTCHA`, a finding, not automatically an anomaly). |
+| 3 full 1579 | 25 | Only if 1 and 2 both PASS with an unambiguous finding: a new `--fetch-mode direct` 1579/2021 Trichy Joint 1 run (do not resume the 16:50 or 17:36 folders). Also checks known-deed recall for 1579/2021 and 2776/1983. |
+
+Total hit budget: **57**. Window B's 123 is an implied remainder (206−83),
+not an independently saved leaf; override on the CLI if a later plan has a
+saved count.
+
+Exact command, from `D:\ai_legal_clean`, PowerShell, only after explicit
+approval (do not start as part of this work):
+
+```
+$env:AI_LEGAL_EC_LIVE_EXPERIMENT = "1"
+python scripts/ec_live_experiment.py --go --out output/ec_live_experiment_1579
+```
+

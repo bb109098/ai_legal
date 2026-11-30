@@ -361,7 +361,7 @@ The app itself never calls the portal. It starts `run_scrutiny_pipeline.py`.
 
 Implemented offline after the review of this document, with the follow-up
 tightenings. No live portal calls. Details and measurements: investigation
-log §17.
+log §17. Follow-up (Job 05 forensic, `PDF_EXCEEDS_COUNT`, orchestrated live plan): log §18.
 
 | Item | Decision / implementation |
 |---|---|
@@ -374,9 +374,11 @@ log §17.
 | **`as_on_date`** | Pinned in IST at run start and saved in `ec_query_plan.json`. On resume, keep the old as-on for certified immutable windows (those ending before it). Re-count the tail under the new as-on and mark `TAIL_GREW` when extra serials/rows are dated after the old as-on. |
 | **Survey hierarchy** | The planner already unioned surveys harvested from deeds (including cited parents and bare surveys) but did **not** automatically derive `173/2` and `173` from `173/2H`. It does now. Expansion-only rows are tagged `scope=BROADER_PARENT_SURVEY` with `provenance=hierarchy_expansion` (cited ones stay `from_deed`) and are shown in the report. |
 | **PDF guards** | SHA-256 every PDF and reject an identical hash across different windows; flag serial monotonicity issues; flag entries whose registration date sits outside the requested window. |
-| **Experiments** | `scripts/exp1_ec_session_semantics.py` and `scripts/exp2_ec_session_reload.py` are prepared, not run. Each states expected outcomes up front, has a hit budget, stops at the first anomaly, uses 1579 windows with known saved counts, and writes sanitised results plus ledger hits per step. **Run order when approved: exp1 → exp2 → only then 1579 end-to-end.** Combined budget about 15 hits. |
+| **`PDF_EXCEEDS_COUNT`** | If the PDF has more entries (unique serials, property rows, or rows) than the Phase-1 / portal count, mark `PDF_EXCEEDS_COUNT` and do **not** certify — possible truncation or wrong-scope print. Job 05 is the evidence: portal 23, PDF 42 unique / 44 rows, because print continued past the requested 31-Dec-2021 through 11-Jun-2026. The portal count is **not** a safe upper bound. If the PDF has 190 or more entries, split the window and re-fetch (use the reported PDF size for `k`); do not mark certified. Investigation log §18. |
+| **Survey hierarchy (caveat)** | Expanding `173/2H` → `173/2` and `173` is still warranted for older parent-only citations. A 173/2 parent search already returns some child-subdivision deeds (Job 05 in-window: 173/2H including 1579/2021, and 173/2V), so the expansion will likely duplicate those records and inflate counts. The Job 05 42-vs-23 gap itself is print end-date overshoot, not the expansion. |
+| **Experiments** | The next live run is `scripts/ec_live_experiment.py` (dry-run default; live needs `--go` and `AI_LEGAL_EC_LIVE_EXPERIMENT=1`). Order: 0 control (fresh session, small known-count window, print; exercises the optimistic path; stop if it fails) → 1 session test (A then B then print-only of B's form state) → 2 reload test → 3 full 1579 run only if 1 and 2 behave sensibly. Each step writes expected outcomes first, has its own hit budget (10+12+10+25 = **57** total), stops at the first anomaly, does not retry, keeps the PC awake, and saves a sanitised response plus the ledger hit count. `exp1_ec_session_semantics.py` and `exp2_ec_session_reload.py` remain as standalone forms of steps 1 and 2; do not run them as a second live session on the same day. |
 
-**Deferred** (noted, not implemented as product changes; wait until session behaviour is known from exp1/exp2):
+**Deferred** (noted, not implemented as product changes; wait until session behaviour is known from the orchestrated live experiment):
 
 - Content-fingerprint dedupe (review item H): key match + fingerprint differ → flag, no merge; fingerprint match + SRO differ → `CROSS_SRO_DUPLICATE_SUSPECTED`.
 - Village → SRO history table, and `getVillageDetails` SRO-history probes.

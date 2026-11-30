@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
 """EXP1 — session semantics (PREPARE ONLY; do not run until explicitly approved).
+SUPERSEDED for the next live run by scripts/ec_live_experiment.py,
+which orchestrates a control print, this EXP1 step, the other session
+test, and only then the 1579 end-to-end, under one hit budget and one
+summary. Keep this script as the standalone form of the test; do not
+run both on the same day.
+
 
 Expected outcomes (stated up front)
 -----------------------------------

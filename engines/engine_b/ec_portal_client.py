@@ -1202,7 +1202,11 @@ class ECPortalClient:
                     "session_suspect": not count_field_present and not has_results,
                     "portal_record_count": rec_count if count_field_present else None,
                     "count_field_present": count_field_present,
-                    "nil_evidence": nil_evidence}
+                    "nil_evidence": nil_evidence,
+                    # For experiment print-only (A then B then print) — not logged raw.
+                    "search_html": resp.text or "",
+                    "search_payload": list(payload),
+                    }
         if not has_results and count_field_present and rec_count == 0 and (
             cls.is_verified_nil_search_response(resp.text or "")
             or nil_evidence["surveys_echoed"]

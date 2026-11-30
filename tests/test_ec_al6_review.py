@@ -189,3 +189,80 @@ def test_pdf_guards_flags_and_hash():
 def test_jitter_disabled_in_tests():
     assert jitter_seconds() == 0.0
     assert pin_as_on_date(datetime(2026, 11, 30, 18, 0, tzinfo=timezone(timedelta(hours=5, minutes=30)))) == "30-Nov-2026"
+
+
+def test_pdf_exceeds_phase1_count_is_not_certified(tmp_path):
+    # Job 05 shape: portal/Phase-1 count 26, PDF has 28. Must not be CERTIFIED.
+    portal = FakePortal(_dates(26), pdf_count_delta={("01-Jan-1975", "14-Nov-2026"): 2})
+    rec = _runner(tmp_path, portal).run_query(Q)
+    w = rec["windows"][0]
+    assert w["status"] == CF.PDF_EXCEEDS_COUNT
+    assert w["pdf_record_count"] == 28
+    assert rec["status"] == "INCOMPLETE"
+    assert any(x["type"] == CF.PDF_EXCEEDS_COUNT and x.get("will_split") is False for x in rec["warnings"])
+    # Below 190: do not split into more windows.
+    assert len(rec["windows"]) == 1
+
+
+def test_pdf_of_190_or_more_splits_and_refetches(tmp_path):
+    # Counted at 150 (<=190 so first contact prints) but the PDF reports 200.
+    # The window must be split and the children re-fetched; none of the leaves
+    # may be CERTIFIED against the stale 150.
+    docs = _dates(150)
+    portal = FakePortal(docs, threshold=190, pdf_count_delta={("01-Jan-1975", "14-Nov-2026"): 50})
+    rec = _runner(tmp_path, portal, threshold=190).run_query(Q)
+    leaves = rec["windows"]
+    assert all(w["status"] != CF.CERTIFIED or w.get("search_count") != 150 for w in leaves)
+    assert len(leaves) >= 2
+    # Children are dated sub-windows of the original period and are certified
+    # against their own re-counted portal totals (no +50 delta on child keys).
+    assert all(w["status"] in (CF.CERTIFIED, CF.PDF_EXCEEDS_COUNT, CF.OVERFLOW_AT_MIN_SPAN,
+                               CF.INCOMPLETE_COUNT_MISMATCH, CF.NIL_VERIFIED) for w in leaves)
+    assert any(w["status"] == CF.CERTIFIED for w in leaves)
+    _tiles(leaves)
+    assert sum(w["search_count"] or 0 for w in leaves if isinstance(w.get("search_count"), int)) == 150
+    assert any(x["type"] == CF.PDF_EXCEEDS_COUNT and x.get("will_split") for x in rec["warnings"])
+
+
+def test_ec_live_experiment_dry_run(tmp_path):
+    """The orchestrated script is dry-run by default and writes expected outcomes first."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path as P
+    script = P(__file__).resolve().parents[1] / "scripts" / "ec_live_experiment.py"
+    out = tmp_path / "exp"
+    r = subprocess.run(
+        [sys.executable, str(script), "--out", str(out)],
+        capture_output=True, text=True, check=False,
+    )
+    assert r.returncode == 0, r.stdout + "\n" + r.stderr
+    expected = json.loads((out / "expected_outcomes.json").read_text(encoding="utf-8"))
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert (out / "summary.txt").is_file()
+    assert expected["total_hit_budget"] == 57
+    assert expected["step_budgets"] == {"0": 10, "1": 12, "2": 10, "3": 25} or expected["step_budgets"] == {0: 10, 1: 12, 2: 10, 3: 25}
+    # JSON keys may be ints or strings; compare values.
+    budgets = {int(k): int(v) for k, v in expected["step_budgets"].items()}
+    assert budgets == {0: 10, 1: 12, 2: 10, 3: 25}
+    assert summary["live"] is False
+    assert summary["total_hit_budget"] == 57
+    assert [s["status"] for s in summary["steps"]] == ["DRY_RUN"] * 4
+    assert (out / "steps" / "0_control" / "expected.json").is_file()
+
+
+def test_ec_live_experiment_go_without_env_is_refused(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path as P
+    script = P(__file__).resolve().parents[1] / "scripts" / "ec_live_experiment.py"
+    env = dict(os.environ)
+    env.pop("AI_LEGAL_EC_LIVE_EXPERIMENT", None)
+    r = subprocess.run(
+        [sys.executable, str(script), "--go", "--out", str(tmp_path / "exp")],
+        capture_output=True, text=True, check=False, env=env,
+    )
+    assert r.returncode != 0
+    assert "AI_LEGAL_EC_LIVE_EXPERIMENT" in (r.stderr or "") + (r.stdout or "")
+
