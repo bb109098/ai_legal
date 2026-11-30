@@ -1,9 +1,18 @@
-"""Guards for unrendered EC search pages and visible-only captcha errors.
+"""Guards for unrendered EC search pages, genuine nil pages, and visible-only captcha errors.
 
-A missing search is never a negative (nil) result. The 30 Nov 2026 probe against
-TNREGINET showed searchDocYearWise returning the blank form (default
-countNoRecords=0, no DocPropertyDesc) when the POST put fields only in the body.
-The official page JS appends the serialized form to the query string.
+A missing or failed search is never a negative (nil) result. A genuine nil is
+recorded only when the portal executed the search and reported countNoRecords=0
+with evidence (echoed surveys in #multiAddSurveyReadOnly, or a header-only
+DocPropertyDesc table).
+
+On 30 Nov 2026 a live search of 173/2H in K-Abishekapuram for 30-Jul-2019 to
+20-May-2020 returned count 0, no DocPropertyDesc, and multiAddSurveyReadOnly
+listing 173/2H. The user checked the same query manually and found no
+registered documents, so that page is a genuine nil — not UNRENDERED_SEARCH.
+The 13 Nov HTML count of 98 was a different query (8396 MASTER, surveys
+71/2+94/1+95/1, village WARD -AJ / Piratiyur East, same dates). A validation
+search of that known-positive window on 30 Nov 2026 returned count 98 and a
+results table, confirming the client.
 """
 from __future__ import annotations
 
@@ -75,6 +84,51 @@ EMPTY_TABLE_NIL_HTML = """
 <span class="pagebanner">No items found.</span>
 <table id="DocPropertyDesc">
   <tr><th>Document No.</th><th>Sub Registrar Office</th></tr>
+</table>
+</html>
+"""
+
+# Shape of the 30 Nov 2026 live 173/2H K-Abishekapuram nil page (tokens omitted).
+GENUINE_NIL_HTML = f"""
+<html><title>Personal Details</title>
+{_JS_CAPTCHA}
+<form id="feedBackForm" name="feedBackForm" action="web?" method="post">
+  <input type="hidden" name="appTransId" id="appTransId" value="671137197"/>
+  <input type="hidden" name="surveyNos" value=""/>
+  <input type="hidden" name="sroName" id="sroName" value=""/>
+  <input type="hidden" name="txt_PeriodStartDt" id="txt_PeriodStartDt" value=""/>
+  <input type="hidden" name="txt_PeriodEndDt" id="txt_PeriodEndDt" value=""/>
+  <input type="hidden" name="txt_SurveyNo" id="txt_SurveyNo" value=""/>
+  <input type="hidden" name="countNoRecords" id="countNoRecords" value="0"/>
+  <input type="hidden" name="isECValid" id="isECValid" value="N"/>
+  <input type="hidden" name="validVillage" id="validVillage" value="1"/>
+  <span id="incCaptcha" class="alertmsg"></span>
+</form>
+<table id="multiAddSurveyReadOnly">
+  <tr><th>Survey No.</th><th>Subdivision No.</th></tr>
+  <tr><td>173</td><td>2H</td></tr>
+</table>
+</html>
+"""
+
+CAPTCHA_ON_NIL_SHAPED_HTML = """
+<html>
+<input type="hidden" name="countNoRecords" id="countNoRecords" value="0"/>
+<input type="hidden" name="sroName" value=""/>
+<span id="incCaptcha" class="alertmsg">Please Enter Valid Captcha</span>
+<table id="multiAddSurveyReadOnly">
+  <tr><th>Survey No.</th><th>Subdivision No.</th></tr>
+  <tr><td>173</td><td>2H</td></tr>
+</table>
+</html>
+"""
+
+MISSING_COUNT_WITH_ECHOED_SURVEYS_HTML = """
+<html>
+<input type="hidden" name="sroName" value=""/>
+<table id="multiAddSurveyReadOnly">
+  <tr><th>Survey No.</th><th>Subdivision No.</th></tr>
+  <tr><td>173</td><td>2H</td></tr>
 </table>
 </html>
 """
@@ -185,6 +239,71 @@ def test_empty_results_table_with_count_zero_may_be_nil():
     assert res["portal_record_count"] == 0
     v = ECEngineOrchestrator.classify_window_result(res)
     assert v["ok"] is True and v["outcome"] == "NIL_VERIFIED"
+
+
+def test_genuine_nil_is_not_unrendered():
+    assert ECPortalClient.is_verified_nil_search_response(GENUINE_NIL_HTML) is True
+    assert ECPortalClient.is_unrendered_search_response(GENUINE_NIL_HTML) is False
+    assert ECPortalClient.is_verified_nil_search_response(BLANK_FORM_HTML) is False
+    assert ECPortalClient.is_verified_nil_search_response(RESULTS_HTML) is False
+    ev = ECPortalClient.nil_search_evidence(GENUINE_NIL_HTML)
+    assert ev["count_field_present"] is True
+    assert ev["portal_record_count"] == 0
+    assert ev["surveys_echoed"] == [["173", "2H"]]
+    assert ev["has_results_table"] is False
+
+
+def test_execute_genuine_nil_is_nil_verified():
+    res = ECPortalClient.execute_ec_search(session=_CaptureSession(GENUINE_NIL_HTML), **_KW)
+    assert res["success"] is True
+    assert res["nil"] is True
+    assert not res.get("unrendered")
+    assert res["pdf_status"] == "NIL"
+    assert res["portal_record_count"] == 0
+    assert res["count_field_present"] is True
+    assert res["nil_evidence"]["surveys_echoed"] == [["173", "2H"]]
+    v = ECEngineOrchestrator.classify_window_result(res)
+    assert v["ok"] is True and v["outcome"] == "NIL_VERIFIED"
+
+
+def test_execute_genuine_nil_count_only_is_nil_verified():
+    res = ECPortalClient.execute_ec_search(session=_CaptureSession(GENUINE_NIL_HTML), count_only=True, **_KW)
+    assert res["success"] is True and res["nil"] is True
+    assert not res.get("unrendered")
+    assert res["portal_record_count"] == 0
+    v = ECEngineOrchestrator.classify_window_result(res)
+    assert v["ok"] is True and v["outcome"] == "NIL_VERIFIED"
+
+
+def test_captcha_on_nil_shaped_page_is_not_nil():
+    assert ECPortalClient.is_verified_nil_search_response(CAPTCHA_ON_NIL_SHAPED_HTML) is False
+    res = ECPortalClient.execute_ec_search(session=_CaptureSession(CAPTCHA_ON_NIL_SHAPED_HTML), **_KW)
+    assert res["nil"] is False
+    assert res.get("session_rejected") is True
+    assert res["pdf_status"] == "SESSION_REJECTED"
+    assert ECEngineOrchestrator.classify_window_result(res)["outcome"] == "FAILED"
+
+
+def test_missing_count_is_never_nil_even_if_surveys_echoed():
+    assert ECPortalClient.is_verified_nil_search_response(MISSING_COUNT_WITH_ECHOED_SURVEYS_HTML) is False
+    # No count field and no results table: still a failed / unrendered search, never a nil.
+    assert ECPortalClient.is_unrendered_search_response(MISSING_COUNT_WITH_ECHOED_SURVEYS_HTML) is True
+    res = ECPortalClient.execute_ec_search(session=_CaptureSession(MISSING_COUNT_WITH_ECHOED_SURVEYS_HTML), **_KW)
+    assert res["nil"] is False
+    assert res["success"] is False
+    assert res["pdf_status"] == "UNRENDERED_SEARCH"
+    assert ECEngineOrchestrator.classify_window_result(res)["outcome"] == "FAILED"
+
+
+def test_live_get_village_details_availability_body_allows_search():
+    html = (
+        "<?xml version=\"1.0\" encoding='UTF-8' standalone='yes'?>"
+        "<#>Data Availability Period for Village WARD -AJ (Piratiyur East)<br/> "
+        "Trichy Joint 1 Sub Registrar Office: From 30-Jul-2019 To 20-May-2020 "
+        "<br/> <br/> <br/>"
+    )
+    parsed = ECPortalClient.parse_village_details_response(html)
+    assert parsed["allowed"] is True and parsed["valid_village"] == "2"
 
 
 def test_search_post_puts_fields_on_query_string_with_empty_body():

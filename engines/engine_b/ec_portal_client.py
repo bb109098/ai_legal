@@ -585,13 +585,98 @@ class ECPortalClient:
         return text or None
 
     @classmethod
+    def echoed_search_surveys(cls, html: str):
+        """Survey rows the portal echoed in #multiAddSurveyReadOnly after a search ran.
+
+        Official result pages and genuine nil pages both populate this table with the
+        surveys that were submitted. The pre-search / bounced blank form does not
+        (it may have an empty #multiAddSurvey editor table, which is ignored here).
+        """
+        soup = BeautifulSoup(html or "", "html.parser")
+        table = soup.find("table", id="multiAddSurveyReadOnly")
+        if not table:
+            return []
+        rows = []
+        for tr in table.find_all("tr"):
+            cols = [c.get_text(" ", strip=True) for c in tr.find_all(["th", "td"])]
+            if not cols:
+                continue
+            if any(re.search(r"survey\s*no", c, re.I) for c in cols):
+                continue
+            if cols[0]:
+                rows.append([cols[0], cols[1] if len(cols) > 1 else ""])
+        return rows
+
+    @classmethod
+    def nil_search_evidence(cls, html: str) -> dict:
+        """Structured evidence used to tell a verified nil from a failed search."""
+        soup = BeautifulSoup(html or "", "html.parser")
+        m = cls.COUNT_VALUE_RE.search(html or "")
+        rec_count = int(m.group(1) or m.group(2)) if m else None
+        doc = soup.find("table", id="DocPropertyDesc")
+        data_rows = 0
+        if doc:
+            data_rows = max(0, len(doc.find_all("tr")) - 1)
+        surveys = cls.echoed_search_surveys(html)
+        captcha = cls.visible_captcha_error(html or "")
+        daily = cls.is_daily_limit_page(html or "")
+        return {
+            "count_field_present": rec_count is not None,
+            "portal_record_count": rec_count,
+            "has_results_table": bool(doc) and data_rows > 0,
+            "doc_property_desc_present": bool(doc),
+            "doc_data_rows": data_rows,
+            "surveys_echoed": surveys,
+            "visible_captcha": bool(captcha),
+            "daily_limit": bool(daily),
+        }
+
+    @classmethod
+    def is_verified_nil_search_response(cls, html: str) -> bool:
+        """True when the portal executed the search and reported zero records.
+
+        Required evidence (all of):
+        - countNoRecords is present and equals 0 (a missing count is never a nil)
+        - no DocPropertyDesc data rows (a header-only table is still a nil)
+        - no visible #incCaptcha error
+        - not a daily-limit page
+        - and either the submitted surveys were echoed in #multiAddSurveyReadOnly,
+          or a DocPropertyDesc table is present (header-only empty table).
+
+        Confirmed 30 Nov 2026: a live search of 173/2H in K-Abishekapuram for
+        30-Jul-2019 to 20-May-2020 returned count 0, no DocPropertyDesc, and
+        multiAddSurveyReadOnly listing 173/2H. The user checked the same query
+        manually and found no registered documents. The 13 Nov HTML count of 98
+        was a different query (8396 MASTER, surveys 71/2+94/1+95/1, village
+        WARD -AJ / Piratiyur East, same dates).
+        """
+        ev = cls.nil_search_evidence(html)
+        if not ev["count_field_present"] or ev["portal_record_count"] != 0:
+            return False
+        if ev["has_results_table"]:
+            return False
+        if ev["visible_captcha"] or ev["daily_limit"]:
+            return False
+        return bool(ev["surveys_echoed"]) or ev["doc_property_desc_present"]
+
+    @classmethod
     def is_unrendered_search_response(cls, html: str) -> bool:
         """True when searchDocYearWise bounced back the blank EC form.
 
-        Official results pages also leave sroName/dates/survey inputs empty, but they
-        include a DocPropertyDesc table and a non-zero countNoRecords. A blank form
-        with the default count 0 and no results table is never a verified nil.
+        Official result pages and genuine nil pages both leave sroName/dates/survey
+        inputs empty, so blank form fields are not a failure signal. They differ
+        as follows:
+
+        - A real result page has a DocPropertyDesc table and a non-zero
+          countNoRecords (pagebanner may still say "No items found.").
+        - A genuine nil has countNoRecords present and equal to 0, no result
+          rows, and the portal echoes the submitted surveys in
+          #multiAddSurveyReadOnly (or returns a header-only DocPropertyDesc).
+        - A bounced / unrendered form has the default count 0 or a missing
+          count, no results table, and no echoed surveys. That is never a nil.
         """
+        if cls.is_verified_nil_search_response(html):
+            return False
         soup = BeautifulSoup(html or "", "html.parser")
         if soup.find("table", id="DocPropertyDesc"):
             return False
@@ -599,23 +684,8 @@ class ECPortalClient:
         rec_count = int(m.group(1) or m.group(2)) if m else None
         if rec_count not in (None, 0):
             return False
-
-        def _val(name: str) -> str:
-            el = soup.find(["input", "select"], attrs={"name": name}) or soup.find(id=name)
-            if not el:
-                return ""
-            if el.name == "select":
-                opt = el.find("option", selected=True)
-                return ((opt.get("value") if opt else "") or "").strip()
-            return (el.get("value") or "").strip()
-
-        sro = _val("sroName") or _val("cmb_SroName")
-        start = _val("txt_PeriodStartDt")
-        end = _val("txt_PeriodEndDt")
-        survey = _val("txt_SurveyNo") or _val("surveyNos") or _val("multi_SurveyNo")
-        form_looks_blank = (not sro) or (not start) or (not end) or (not survey)
-        # No results table + default/missing count + unfilled search fields: the POST did not execute.
-        return form_looks_blank or rec_count == 0
+        # No results table, count missing or 0, and no echoed surveys: the POST did not execute.
+        return True
 
     @classmethod
     def unrendered_search_result(cls) -> Dict[str, Any]:
@@ -642,8 +712,9 @@ class ECPortalClient:
 
         searchDocDtlsYearWise() appends the serialized form to the query string and
         calls updateContainer(url, "", 'searchComponentSection') — an empty body.
-        Since 30 Nov 2026 a POST that puts the fields only in the body is answered
-        with a fresh blank form (new appTransId, default countNoRecords=0, no table).
+        A 30 Nov 2026 validation search using this method on a known-positive
+        window (8396 MASTER, 71/2+94/1+95/1, WARD -AJ, 30-Jul-2019 to 20-May-2020)
+        returned countNoRecords=98 and a DocPropertyDesc table.
         """
         if is_ward_block:
             url = (
@@ -1054,7 +1125,7 @@ class ECPortalClient:
                     "session_rejected": True, "error": "SESSION_REJECTED: captcha/session not accepted",
                     "pdf_saved": None, "records": [], "pdf_status": "SESSION_REJECTED",
                     "portal_record_count": None, "count_field_present": False}
-        # 2d. Search bounced back the blank form (default count 0, no results table). Never a nil.
+        # 2d. Bounced / unrendered form (no results table, no echoed surveys). Never a nil.
         if cls.is_unrendered_search_response(resp.text or ""):
             log("      [!] Search POST returned a blank EC form (UNRENDERED_SEARCH); not a zero-record result.")
             return cls.unrendered_search_result()
@@ -1080,14 +1151,24 @@ class ECPortalClient:
                 "portal_record_count": rec_count,
                 "count_field_present": count_field_present
             }
+        nil_evidence = cls.nil_search_evidence(resp.text or "")
         if count_only:
+            is_nil = cls.is_verified_nil_search_response(resp.text or "") or (
+                count_field_present and rec_count == 0 and not has_results
+                and (nil_evidence["surveys_echoed"] or nil_evidence["doc_property_desc_present"])
+            )
             return {"success": count_field_present, "count_only": True, "overflow": False, "split_needed": False,
-                    "nil": count_field_present and rec_count == 0 and not has_results, "pdf_saved": None, "records": [],
+                    "nil": is_nil, "pdf_saved": None, "records": [],
                     "pdf_status": "COUNT_ONLY" if count_field_present else "COUNT_NOT_RENDERED",
                     "session_suspect": not count_field_present and not has_results,
                     "portal_record_count": rec_count if count_field_present else None,
-                    "count_field_present": count_field_present}
-        if not has_results and rec_count == 0:
+                    "count_field_present": count_field_present,
+                    "nil_evidence": nil_evidence}
+        if not has_results and count_field_present and rec_count == 0 and (
+            cls.is_verified_nil_search_response(resp.text or "")
+            or nil_evidence["surveys_echoed"]
+            or nil_evidence["doc_property_desc_present"]
+        ):
             log(f"      [i] Nil encumbrance: No documents registered during search period ({start_date} to {end_date}).")
             return {
                 "success": True,
@@ -1098,9 +1179,10 @@ class ECPortalClient:
                 "pdf_saved": None,
                 "records": [],
                 "pdf_status": "NIL",
-                "session_suspect": not count_field_present,
+                "session_suspect": False,
                 "portal_record_count": rec_count,
-                "count_field_present": count_field_present
+                "count_field_present": True,
+                "nil_evidence": nil_evidence,
             }
 
         # 3. Trigger official PDF generation on portal (directPrintDwnLoad screenId=700786)
