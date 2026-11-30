@@ -187,3 +187,21 @@ def test_final_output_ledger_includes_docless_counts(tmp_path, monkeypatch):
     assert rec["totals"]["doc_less_entries_kept"] == 1
     packed = json.loads((Path(result["output_dir"]) / "Final_EC_Ledger.json").read_text(encoding="utf-8"))
     assert packed["doc_less_entries_kept"] == 1
+
+
+def test_root_deed_copy_is_not_labelled_as_parent(tmp_path):
+    """A second copy of the target deed (official_encumbrance_certificate.pdf under
+    01_Root_Doc_<doc>_<year>/) must not be published as Parent_Deed_<same doc>."""
+    run = _8396_like_run(tmp_path, with_certified_ec=False)
+    # Remove the real parent so the only other PDF is a root-deed duplicate.
+    (run / "02_PR_Doc_3086_2007.pdf").unlink()
+    dup = run / "deeds" / "01_Root_Doc_8396_2022" / "official_encumbrance_certificate.pdf"
+    _min_pdf(dup, "Target deed duplicate, not a parent", pad=200)
+    result = write_final_output(str(run), ledger={
+        "transactions": [], "total_unique_transactions": 0,
+        "duplicates_removed": 0, "doc_less_entries_kept": 0,
+    }, log_callback=lambda m: None)
+    out = Path(result["output_dir"])
+    assert (out / "Target_Deed_8396_2022.pdf").is_file()
+    assert not (out / "Parent_Deed_8396_2022.pdf").exists()
+    assert not list(out.glob("Parent_Deed_*.pdf"))

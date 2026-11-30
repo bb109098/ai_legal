@@ -235,11 +235,19 @@ def _find_deeds(run_dir: str) -> List[Dict[str, str]]:
                     _add(path, "parent", *(m.group(1), m.group(2)) if m else ("", ""))
                 elif f == "official_encumbrance_certificate.pdf":
                     folder = os.path.basename(root)
+                    low = folder.lower()
+                    if "not_an_ec" in low or "deed_document_copy" in low:
+                        continue
                     m = DOC_YEAR_RE.search(folder) or re.search(r"(\d{1,7})[_/-](\d{4})", folder)
                     doc_no, year = (m.group(1), m.group(2)) if m else ("", "")
-                    # Heuristic: first remaining unknown is target only if we have none yet
-                    role = "parent"
-                    if not any(d["role"] == "target" for d in found):
+                    if "01_Root" in folder or "01_Target" in folder or "Target_Deed" in folder:
+                        role = "target"
+                    elif "02_PR" in folder or "02_Parent" in folder or "Parent_Deed" in folder or "PR_Doc" in folder:
+                        role = "parent"
+                    else:
+                        # Do not invent a parent from a second copy of the target deed.
+                        if any(d["role"] == "target" for d in found):
+                            continue
                         role = "target"
                     _add(path, role, doc_no, year)
 
@@ -519,6 +527,14 @@ def write_final_output(
     run_dir = os.path.abspath(run_dir)
     out_dir = os.path.join(run_dir, FINAL_DIRNAME)
     os.makedirs(out_dir, exist_ok=True)
+    # Drop stale copies of files we own so a renamed/removed deed is not left behind.
+    for f in os.listdir(out_dir):
+        if f in (LEDGER_JSON_NAME, RECON_JSON_NAME, RECON_TXT_NAME, README_NAME) or \
+           f.startswith("Master_Property_EC_") or f.startswith("Target_Deed_") or f.startswith("Parent_Deed_"):
+            try:
+                os.remove(os.path.join(out_dir, f))
+            except OSError:
+                pass
 
     plan = _load_json(os.path.join(run_dir, PLAN_FILENAME)) or {}
     portal = _load_json(os.path.join(run_dir, "01_portal_summary.json")) or {}
