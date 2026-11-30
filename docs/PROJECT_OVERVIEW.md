@@ -126,6 +126,12 @@ certificate* downloads as possible.
    fallback.
 5. If the count is **over 190**, bisect the date range and repeat (minimum
    span 31 days). Do not download a certificate for an overflowing window.
+   The next (child) window starts a **new** portal session — printing in the
+   same session as an overflow search leaves the portal's report buffer on
+   the overflowing count (live 1579/2021 run at 17:36 IST on 30 Nov 2026:
+   windows of 83 and 123 records still printed as "EC No Of Records:: 206").
+   A failed print also rotates the session before the next window; retries
+   of the *same* window stay in the current session.
 6. Combine downloaded certificates, dedupe records, and reconcile PDF /
    HTML counts against each window's `countNoRecords`. Any mismatch or
    undownloaded window is `NOT_CHECKED`, never "no encumbrance".
@@ -249,6 +255,7 @@ Do not force-push this branch.
 
 ## Dated logs
 
+- [2026-11-30 — 1579/2021 17:36 IST live test (section 15): print payload was correct; overflow session poisoned later prints](logs/2026-11-30_ec_portal_investigation.md#15-15792021-1736-ist-live-test--print-payload-correct-session-poisoned-after-overflow)
 - [2026-11-30 — Print request vs the browser, 190-record cap, production-grade fetch (section 14)](logs/2026-11-30_ec_portal_investigation.md)
 - [2026-11-30 — 1579/2021 16:50 run diagnosis (no certified EC PDF; print failed, budget burned on splits)](logs/2026-11-30_1579_run_165050_diagnosis.md)
 - [2026-11-30 — EC portal investigation, validation, guard correction, 8396 count-first run](logs/2026-11-30_ec_portal_investigation.md)

@@ -14,7 +14,7 @@ import ec_portal_client as portal_mod
 from ec_matrix_planner import ECMatrixPlanner
 from engine_a_core import EngineACore
 import ec_engine_orchestrator as orch_mod
-from ec_engine_orchestrator import ECEngineOrchestrator
+from ec_engine_orchestrator import should_rotate_session_after_result,  ECEngineOrchestrator
 import ec_property_tracer as T
 from title_scrutiny_engine import TitleScrutinyEngine, TitleRiskStatus
 
@@ -404,28 +404,51 @@ def test_orchestrator_count_first_union_and_session_reuse(monkeypatch, tmp_path)
     assert outc["JOB_01_MASTER"] == outc["JOB_02_PRIMARY_SF_173_2H"] == "COVERED_BY_UNION_QUERY"
     assert out["audit_status"] == "VERIFIED_EXHAUSTIVE"
     st = out["session_stats"]
-    # first count (overflow) reused the village-matching session; certificate windows got fresh ones
+    # first count (overflow) reused the village-matching session; every window after
+    # overflow or a certified print starts a fresh session (portal print buffer).
     assert st["reuse_ok"] >= 1 and st["captcha_sessions"] == len(inits) < len(portal.calls) + 1
+    cf_plan = json.load(open(run / CF.PLAN_FILENAME, encoding="utf-8"))
+    tree = next(iter(cf_plan["queries"].values()))["split_tree"]
+    # live overflow nodes record overflow via flags, not always pdf_status="OVERFLOW"
+    assert tree[0]["search_count"] and tree[0]["search_count"] > 190, tree
+    assert tree[1]["session"] == "new", tree
 
 
 def test_orchestrator_session_reuse_rejected_falls_back(monkeypatch, tmp_path):
-    portal = FakePortal(_dates(300))
+    # Overflow now rotates the session, so this test uses two village batches in
+    # one query: first batch is NIL (no rotate), second batch reuses and is rejected.
+    portal = FakePortal(_dates(26))
     state = {"n": 0}
 
     def fake_exec(**kw):
         state["n"] += 1
-        if state["n"] == 2:   # second search on a reused session: captcha rejected
+        if state["n"] == 1:
+            return {"success": True, "nil": True, "portal_record_count": 0, "count_field_present": True}
+        if state["n"] == 2:   # first search of the second village batch, reused session
             return {"success": False, "session_rejected": True, "pdf_status": "SESSION_REJECTED", "portal_record_count": None}
         return portal(kw["start_date"], kw["end_date"], kw["output_pdf_path"], kw["print_attempts"])
 
     monkeypatch.setattr(orch_mod, "ECCountFirstRunner", lambda **kw: ECCountFirstRunner(count_pdf_fn=lambda p: portal.pdf_counts.get(p), **kw))
     plan = json.loads(json.dumps(UNION_PLAN))
+    plan["union_queries"][0]["deed_villages"] = ["V1", "V2", "V3", "V4"]
     run, _ = _orch_env(monkeypatch, tmp_path, fake_exec, plan)
-    # force reuse on the 2nd search: make the first search an overflow at the root
-    ECEngineOrchestrator.run_for_engine_a_output(str(run), log_callback=lambda m: None, ec_max_records=100)
+    monkeypatch.setattr(orch_mod.ECPortalClient, "match_villages_with_dual_registry", classmethod(
+        lambda cls, **kw: {"matched_villages": [(str(i), f"V{i}") for i in range(1, 5)], "unresolved_villages": []}))
+    ECEngineOrchestrator.run_for_engine_a_output(str(run), log_callback=lambda m: None)
     out = json.load(open(next((p for p in (run / "_debug" / "ec_engine_full_trace" / "01_ec_search_matrix_plan.json", run / "ec_engine_full_trace" / "01_ec_search_matrix_plan.json") if p.is_file())), encoding="utf-8"))
     assert out["session_stats"]["reuse_rejected"] == 1
     assert out["audit_status"] == "VERIFIED_EXHAUSTIVE"
+
+
+def test_should_rotate_session_after_overflow_and_print_failure():
+    assert should_rotate_session_after_result({"split_needed": True, "overflow": True, "portal_record_count": 206}) is True
+    assert should_rotate_session_after_result({"pdf_status": "OVERFLOW", "portal_record_count": 206}) is True
+    assert should_rotate_session_after_result({"pdf_status": "PRINT_FAILED", "portal_record_count": 83}) is True
+    assert should_rotate_session_after_result({"pdf_status": "IDENTITY_MISMATCH"}) is True
+    assert should_rotate_session_after_result({"pdf_status": "CERTIFIED", "pdf_saved": "x.pdf"}) is True
+    assert should_rotate_session_after_result({"session_rejected": True}) is True
+    # a plain successful count that did not print (NIL) may keep the session
+    assert should_rotate_session_after_result({"success": True, "nil": True, "portal_record_count": 0, "pdf_status": "NIL"}) is False
 
 
 def test_orchestrator_daily_limit_marks_run(monkeypatch, tmp_path):

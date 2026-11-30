@@ -99,6 +99,46 @@ def relabel_misnamed_master_ec(
     return renamed
 
 
+
+_ROTATE_AFTER_STATUSES = frozenset({
+    "OVERFLOW",
+    "PRINT_FAILED",
+    "IDENTITY_MISMATCH",
+    "PORTAL_TRANSIENT_ERROR",
+    "ERROR_PAGE",
+})
+
+
+def should_rotate_session_after_result(res) -> bool:
+    """Whether the next window must start a new portal session.
+
+    Print retries for the *current* window stay inside execute_ec_search and
+    keep the same session (no extra captcha). We rotate before the *next*
+    window when:
+
+    - a certified PDF was printed (the portal report buffer is consumed);
+    - the captcha/session was rejected;
+    - the window overflowed — a >threshold search poisons printEC() for later
+      windows in the same session (live 2026-11-30 17:36 IST: after a 206-record
+      overflow, prints of later windows with counts 83 and 123 still returned
+      "EC No Of Records:: 206", even though the POST carried those windows'
+      own appTransId and countNoRecords);
+    - print failed or the PDF failed identity checks (the session may already
+      be poisoned).
+    """
+    if not res:
+        return False
+    if res.get("pdf_status") == "CERTIFIED" and res.get("pdf_saved"):
+        return True
+    if res.get("session_rejected"):
+        return True
+    if res.get("split_needed") or res.get("overflow") or res.get("pdf_status") == "OVERFLOW":
+        return True
+    if res.get("pdf_status") in _ROTATE_AFTER_STATUSES:
+        return True
+    return False
+
+
 class ECEngineOrchestrator:
     """Master controller orchestrating complete 1975-Present property EC discovery."""
 
@@ -549,13 +589,15 @@ class ECEngineOrchestrator:
                             used += 1
                     if res.get("daily_limit"):
                         EngineACore.mark_daily_limit()
-                    # Keep one captcha for a batch of counts. Rotate only after a *successful*
-                    # certificate print (the portal report buffer is tied to that session) or a
-                    # real session/captcha rejection. A failed print keeps the same session so
-                    # we can retry print without a new captcha.
-                    certified = res.get("pdf_status") == "CERTIFIED" and res.get("pdf_saved")
-                    rejected = bool(res.get("session_rejected"))
-                    cf_state["fresh_needed"] = bool(certified or rejected)
+                    # One captcha covers a batch of counts. Print retries for *this* window
+                    # stay in execute_ec_search (same session). Before the *next* window,
+                    # rotate after overflow / failed print / certified print / rejection —
+                    # the portal report buffer stays tied to an earlier search in this session.
+                    rotate = should_rotate_session_after_result(res)
+                    cf_state["fresh_needed"] = bool(rotate)
+                    if rotate and not (res.get("pdf_status") == "CERTIFIED" and res.get("pdf_saved")) and not res.get("session_rejected"):
+                        log(f"      [session] Will open a fresh session before the next window "
+                            f"(reason={res.get('pdf_status') or 'OVERFLOW'}).")
                     session_stats["searches"] += used
                     res["_searches_used"] = used
                     res["_session_mode"] = mode

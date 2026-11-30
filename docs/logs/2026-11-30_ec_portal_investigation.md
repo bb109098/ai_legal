@@ -946,3 +946,28 @@ query string must be exactly `getAjaxSecurityToken()` vs the form’s
 
 Tests: full suite **254 passed** (print payload, identity, ledger, HAR
 sanitizer, selectors, count-first no-split, 190 cap, app CLI).
+
+## 15. 1579/2021 17:36 IST live test — print payload correct; session poisoned after overflow
+
+Fresh run (no resume of the 16:50 folder), commit `879e6b8`, `--ec-max-searches 10 --fetch-mode direct`:
+
+`D:\ai_legal_clean\output\run_20261130_173653_Doc_1579_2021_Trichy_Joint_1`
+
+Engine A succeeded (deed PDFs `Deed_1579_2021.pdf` and `Deed_2776_1983.pdf` downloaded). Engine B:
+
+| Window | HTML count | appTransId | Print result |
+|---|---|---|---|
+| 01-Jan-1975 .. 30-Nov-2026 | 206 | 671844354 | OVERFLOW (no print, as designed) |
+| 01-Jan-1975 .. 15-Dec-2000 | 83 | 671845593 | five print attempts, all failed |
+| 16-Dec-2000 .. 30-Nov-2026 | 123 | 671859834 | first print failed; run stopped early |
+
+83 + 123 = 206. `print_meta` on the 83-record window recorded `app_trans_id=671845593` and `count_no_records=83` (the child search, not the overflow). The portal still returned a PDF whose text was:
+
+`Please try after sometime EC No Of Records:: 206`
+
+The later 123-record print in the same session said the same 206-record error. Subsequent retries of the 83-record window returned a shorter generic error PDF (`HTML_CONTENT`). One attempt was a `RemoteDisconnected`.
+
+This run's request ledger (started fresh; earlier 30 Nov runs were not back-filled): session 1, getVillageDetails 3, search 3, print 6, download 5, total 18. No certified EC PDF. No `FINAL_OUTPUT` (the pipeline was stopped after the first window's `PRINT_FAILED` so later searches would not burn the daily budget). HTML first-page extract for the 83-record window had **10** JSON rows (first result page only).
+
+**Fix (code, no further live call):** rotate the portal session after an overflow (and after a failed print) before the next window's search+print. Print retries of the same window still use the current session.
+
