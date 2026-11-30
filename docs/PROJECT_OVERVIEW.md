@@ -193,6 +193,7 @@ the dated log, section 11.
 | Hash | What |
 |------|------|
 | `1fbaf2a30e624ed7ec28a61a651500609e848c9c` | Planner harvests PR/parent **portal** villages, surveys and old SROs (3086/2007 → Piratiyur + Piratiyur(East) join WARD -AJ in the union; 3 villages can be one search). Resume adds those as **additional** count-first queries and does not redo WARD -AJ `NIL_VERIFIED` windows. Leftover TSLR shares `--ec-max-searches` and opens no session after the cap, and a prior NIL/CERTIFIED TSLR is skipped. A Master EC built only from the Engine A deed copy is relabelled `Deed_Document_Copy_NOT_an_EC.pdf`. Tests: 209 passed. |
+| `a90d46c017db76229ad95f85fd3542f8a5f5c322` | EC PDF→JSON: page-break row stitching locked on the real 1579 Job 02 certificate; remarks identity (8396 unit C-1319 / ward AJ; 1579 plot 26 / ward AG / block 14 / TS 13); party wrap repair; merger no longer defaults plot 26. Offline raw-source investigation (HTML 10×6 index only; certified PDF is the complete source). Tests: 222 passed. |
 
 The existing 8396 `ec_query_plan.json` is updated on `D:\ai_legal_clean` with the extra village query (status `PENDING`) before resume.
 
