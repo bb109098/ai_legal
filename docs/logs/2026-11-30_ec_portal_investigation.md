@@ -1,0 +1,548 @@
+# 2026-11-30 — TNREGINET EC portal investigation
+
+All times are **Asia/Calcutta (UTC+5:30)**. No tokens, captcha codes, CSRF
+values, cookies, or credentials are recorded here. Raw response bodies from
+live calls stay in the local Windows run folders and are not committed.
+
+This log is for a later detailed review. It covers: why a 13 Nov count of 98
+was first misread; what the user confirmed manually; the validation search on
+a known-positive window; the `UNRENDERED_SEARCH` guard correction; every
+portal finding today; every related commit; the budgeted 8396/2022
+count-first run; and open questions.
+
+## 1. Starting point
+
+- Repo: `https://github.com/bb109098/ai_legal`, branch
+  `fix/pr-lineage-citation-traversal-and-urban-tslr`.
+- Windows working tree: `D:\ai_legal_clean` on DESKTOP-CDU07D5. The shared
+  agent box cannot reach TNREGINET; live calls run on that PC.
+- Daily portal limit: on the order of 100 application requests ("Maximum
+  Limit of 100 request"). Standing instruction: stop before roughly 90
+  requests for the day; the query plan is saved so work can resume tomorrow.
+- The PC had been offline since the 13 Nov 8396/2022 and 1579 runs. It came
+  back today. Code was fast-forwarded to `836a92f`, then to the client
+  protocol commits below.
+
+## 2. Where the 13 Nov "count of 98" actually came from
+
+An untracked probe script (`_probe_ec_session.py`, never committed) used:
+
+- Village: **K-Abishekapuram**
+- Surveys: **173/2H** and **173/2** (defaults taken from the **1579** deed)
+- Dates: **30-Jul-2019 to 20-May-2020**
+- A comment that this window was a "known HTML count=98" live result
+
+That comment was **wrong**. The date window was copied from an 8396 job, not
+from a 173/2H result.
+
+The HTML file that actually has `countNoRecords=98` is:
+
+`D:\ai_legal_clean\output\run_20261113_113542_Doc_8396_2022_Trichy_Joint_1\ec_engine_full_trace\downloaded_ec_pdfs\EC_JOB_02_MASTER_SRO_PRIMARY_Trichy_Joint_1_B01_Trichy_Joint_1_30-Jul-2019_to_20-May-2020.pdf.search_resp.html`
+
+It is **JOB_02_MASTER_SRO_PRIMARY** from the 13 Nov **8396/2022** run:
+
+- SRO: Trichy Joint 1 (`20445:1`)
+- Village: **WARD -AJ (Piratiyur East)** (portal id later confirmed as `700546089`)
+- Surveys: **71/2, 94/1, 95/1**
+- Dates: 30-Jul-2019 to 20-May-2020
+- `countNoRecords=98`, `#DocPropertyDesc` present with 10 first-page rows
+  (first documents 4627/2019 …), `#multiAddSurveyReadOnly` listing 71/2,
+  94/1, 95/1
+- Pagebanner still says "No items found." (portal quirk)
+
+The 1579 deed (K-Abishekapuram, 173/2H and parent 173/2) is a different
+property. Today's probes searched that 1579 identity over the 8396 MASTER
+dates.
+
+## 3. User's manual confirmation (t49u)
+
+The user checked manually: **173/2H, K-Abishekapuram, 30-Jul-2019 to
+20-May-2020 has no registered documents.**
+
+So a live response of `countNoRecords=0` and no `#DocPropertyDesc` for that
+query may be the portal's genuine nil, not a failed search. That is what
+had to be proved (or disproved) with a known-positive window before
+changing the guard.
+
+## 4. Timeline of portal findings today
+
+### ~11:29 — TLS / connection resets
+
+The first probe folder `_probe_ec_session_20261130_112921` failed at session
+init with `ConnectionResetError` 10054. DNS and TCP 443 were fine; the TLS
+handshake was reset after about 19.6 seconds. PowerShell HTTPS to the
+homepage timed out. Python `requests` to the homepage and the EC search
+page were reset. This was a **portal / path outage**, not a client-code
+bug. No pipeline was started.
+
+### ~12:11–12:12 — Homepage recovered; first probe (body POST)
+
+After the user said the portal was working, a Python GET of the homepage
+returned **200** in about 10.9 seconds (301, then 302).
+
+Probe `_probe_ec_session_20261130_121226` established a session, solved
+captcha, and ran **three searches** on the 173/2H / K-Abishekapuram window
+(the mismatched query). All three returned HTTP 200, `countNoRecords=0`,
+no `#DocPropertyDesc`. A second and third search were flagged
+`captcha_required` — a **false positive**: a regex matched the JS source
+string `Please Enter Valid Captcha`, not a visible `#incCaptcha` message.
+
+At the time this was read as "search is broken / blank form." Two other
+facts later changed that reading: the query was the empty 173/2H window,
+and official result pages also leave SRO / date / survey **inputs empty**.
+They differ by having a results table and a non-zero count.
+
+Two accidental GETs to `/portal/scripts/` and `/portal/js/` (looking for
+`updateContainer`) returned the homepage HTML (~725 KB). Those count as
+application hits.
+
+### ~12:24 — Query-string POST probe (commit `ca95dc8` already applied)
+
+Offline comparison with the 13 Nov good HTML showed the official JS appends
+the serialized form to the **query string** and calls `updateContainer`
+with an **empty body**. The client was posting fields in the body.
+
+Commit **`ca95dc8`** (`fix(ec): post search fields on the query string; blank form is never a nil`):
+
+- `post_ec_search` / `build_ec_search_url`: fields on the query string,
+  empty body, `Referer` set, URL not logged (it contains the form).
+- `UNRENDERED_SEARCH` guard: a blank form with default count 0 and no
+  table was treated as a failed search, never a nil.
+- Visible `#incCaptcha` only.
+- Orchestrator session-reuse retry also fires on unrendered.
+- Tests: 191 passed (was 182 + 9).
+- Pushed `836a92f..ca95dc8`. PC pulled fast-forward.
+
+Live probe `_probe_ec_session_20261130_122448` (query-string POST) still
+returned count 0 / no table on the 173/2H window. The new guard stopped
+after one search (budget protection).
+
+**Why the query-string change was kept:** it matches official JS, and the
+later 12:58 validation on a known-positive window returned a real 98-row
+result page using this method. The "blank form is never a nil" half was
+later refined (`a3ae891`), not the transport.
+
+### ~12:27–12:35 — `CommonAjaxLib.js` 404 and `getVillageDetails`
+
+`updateContainer` is defined in `CommonAjaxLib.js`. On the live page that
+script tag is HTML-commented out, and `GET /portal/script/CommonAjaxLib.js`
+is **404**. The definition is therefore not fetched from the live site.
+Call sites still use an empty string body for search, or `serializeArray()`
+for other flows.
+
+Official sequence: `searchDocDtlsYearWise()` does `await getVillageDetails()`
+**before** the search POST.
+
+Commit **`31c6f31`** (`fix(ec): call getVillageDetails before each search, matching official JS`):
+
+- Prelude POST, `parse_village_details_response`, `validVillage` copied
+  into the search payload.
+- A prelude **rejection is never a nil**.
+- Tests: 194 passed (191 + 3).
+- Pushed `ca95dc8..31c6f31`. PC pulled fast-forward.
+
+Live probe `_probe_ec_session_20261130_123511`: prelude did not block;
+search still came back count 0 / no table on 173/2H; guard stopped after
+one search. Village K-Abishekapuram id 17908, SRO Trichy Joint 1
+`20445:1`. This probe did not yet save the raw `getVillageDetails` body
+(later validation does).
+
+**Why this commit was kept:** the official JS requires the prelude, and
+the 12:58 validation prelude returned HTTP 200, 215 bytes, `allowed=true`,
+`validVillage=2` ("Data Availability Period for Village …").
+
+### Hypotheses that were still open after 12:35 (before the user's nil confirmation)
+
+If a *known-positive* window had also come back count 0, the client would
+still have been broken. Remaining ideas at that point (several are now
+downgraded):
+
+- `getVillageDetails` body might be HTML without `<#>` (treated as allowed).
+- `updateContainer` might be GET, or POST with both body and query.
+- The live page comments out `jquery.js` and `CommonAjaxLib.js`; a browser
+  Search might also be broken unless a cached copy is used.
+- Captcha encoding, CSRF refresh, or `X-Requested-With` on a session GET.
+
+The user's manual nil, plus the 12:58 validation, made "the client never
+returns results" the wrong diagnosis for the 173/2H probes.
+
+### 12:58 — Validation search on the known-positive 8396 MASTER window
+
+Approved by the user (t51u). One count-only search, every raw response
+saved, including `getVillageDetails`.
+
+Output folder (local, contains session material, **not committed**):
+
+`D:\ai_legal_clean\output\_validate_positive_20261130_125833`
+
+Query (the real 13 Nov count-98 window):
+
+- SRO: Trichy Joint 1 (`20445:1`), zone Trichy, district 20034
+- Village requested: `WARD -AJ (Piratiyur East)` and `Piratiyur East`
+- Matched: **WARD -AJ (Piratiyur East)**, id **`700546089`**
+- Surveys: **71/2, 94/1, 95/1**
+- Dates: **30-Jul-2019 to 20-May-2020**
+- Expected count: 98
+
+Results:
+
+| Step | Outcome |
+|------|---------|
+| Session | Established; captcha verified on attempt 3 |
+| `getVillageDetails` | HTTP 200, 215 bytes, starts `<?xml …?><#>Data Availability Period for Village WARD -AJ (Piratiyur East)… From 30-Jul-2019 To 20-May-2020`. Parsed `allowed=true`, `validVillage=2`. |
+| Search | HTTP 200, **87,012 bytes**, **`countNoRecords=98`**, `#DocPropertyDesc` **present**, **10 data rows**, first documents 4627/2019 … 4946/2019 (survey field `71/2,94/1,95/1`, last row `95/1PART`). Matches the 13 Nov page. |
+| `#multiAddSurveyReadOnly` | Header + 71/2, 94/1, 95/1 |
+| Pagebanner | "No items found." (same quirk as 13 Nov) |
+| Pagelinks | "1" |
+| `btn_ApplyEC` | Present (not present on the genuine nil pages) |
+| Visible captcha | None |
+| Daily-limit page | No |
+| Client verdict | `success=true`, `nil=false`, `portal_record_count=98`, `pdf_status=COUNT_ONLY` |
+| Then-current unrendered guard | `false` (correct for a results page) |
+
+**The client works.** A real result page differs from a genuine nil as
+follows (both leave SRO / date / survey *inputs* empty):
+
+| Feature | Genuine nil (173/2H probes, ~81–82 KB) | Real results (validation, 87,012 bytes) |
+|---------|----------------------------------------|-----------------------------------------|
+| `countNoRecords` | present, **0** | present, **98** |
+| `#DocPropertyDesc` | absent | present, 10 data rows |
+| `#multiAddSurveyReadOnly` | **populated** with 173/2H (or 173/2, or both) | **populated** with 71/2, 94/1, 95/1 |
+| Pagebanner / pagelinks | empty | "No items found." / "1" |
+| `btn_ApplyEC` | absent | present |
+| `isECValid` | N | N |
+| `validVillage` in the form | 1 | 1 (even when the prelude returned 2) |
+
+The echoed `#multiAddSurveyReadOnly` rows are the evidence that the search
+**executed**. A bounced pre-search form has the default count 0, no
+results table, and **no** echoed surveys (it may have an empty
+`#multiAddSurvey` editor table, which is ignored).
+
+## 5. Guard correction (`a3ae891`)
+
+`is_unrendered_search_response` had treated "no `#DocPropertyDesc` and
+count 0 (or missing) and blank form fields" as `UNRENDERED_SEARCH`. Official
+result pages *and* genuine nil pages both have blank form fields, so the
+173/2H nil was misclassified as a failure. Downstream already knew how to
+record `NIL_VERIFIED` when a zero count passed the guard; the guard fired
+first.
+
+Correction (never treat a failure as nil):
+
+- New helpers: `echoed_search_surveys`, `nil_search_evidence`,
+  `is_verified_nil_search_response`.
+- **Verified nil** requires all of: `countNoRecords` present and 0; no
+  result data rows; no visible `#incCaptcha`; not a daily-limit page; and
+  either echoed surveys in `#multiAddSurveyReadOnly` **or** a header-only
+  `#DocPropertyDesc`.
+- A **missing count field is never a nil**, even if surveys were echoed.
+- A bounced blank form (count 0 or missing, no table, no echoed surveys)
+  stays `UNRENDERED_SEARCH`.
+- `execute_ec_search` returns `nil_evidence` on a nil. The non-count-only
+  path no longer treats a missing count as nil.
+
+Tests added in `tests/test_ec_search_guards.py`: genuine nil →
+`NIL_VERIFIED`; count-only nil; captcha on a nil-shaped page stays
+`SESSION_REJECTED`; missing count + echoed surveys stays unrendered / not
+nil; the live `getVillageDetails` "Data Availability Period" body allows
+the search (`validVillage=2`). Existing blank-form tests still require
+`UNRENDERED_SEARCH` and `FAILED`.
+
+**Full suite: 200 passed** (194 previous + 6 new).
+
+```text
+commit a3ae891a44f4c8b4a71499a1b9ae2cca77f14182
+fix(ec): recognise a genuine portal nil; keep failed searches failed
+```
+
+Pushed (no force) to `origin/fix/pr-lineage-citation-traversal-and-urban-tslr`.
+`D:\ai_legal_clean` fast-forwarded `31c6f31..a3ae891`.
+
+The untracked probe script was not committed. Its "known count=98" comment
+should be treated as incorrect if the file is reused.
+
+## 6. 8396/2022 count-first run (same day, after validation)
+
+### Why the command was not a naïve re-fetch
+
+The original brief command would have re-fetched Engine A (root deed + PR
+lineage) from the portal and then run Engine B with the default search
+budget of 60. That would have spent a large part of today's remaining
+limit before any new EC count, and could have overrun 90 requests.
+
+Instead, Engine A was **reused** from the 13 Nov run (already complete:
+8396/2022 and cited parent **3086/2007**, both at Trichy Joint 1). A clean
+folder was copied *without* the old Engine B traces:
+
+`D:\ai_legal_clean\output\run_20261130_Doc_8396_2022_Trichy_Joint_1_countfirst`
+
+Absolute paths in JSON were rewritten. `--ec-max-searches 12` was set so
+the day would stop cleanly inside the plan, not on the portal's 100-request
+page. `--ec-max-records 200 --no_browser` as in the original brief.
+
+Started **13:05:36** Asia/Calcutta, PID 24492. Plan `updated_at`
+**2026-11-30T13:06:47**. Pipeline then finished Engine C on the partial
+results and exited.
+
+Command actually used:
+
+```text
+python -u run_scrutiny_pipeline.py --doc 8396 --year 2022 --sro "Trichy Joint 1" --sro_id "20445:1" --ec-max-records 200 --ec-max-searches 12 --resume_run "D:\ai_legal_clean\output\run_20261130_Doc_8396_2022_Trichy_Joint_1_countfirst" --no_browser
+```
+
+### Engine A lineage (what the union should have covered)
+
+| Deed | Role | SRO | Villages in portal data | Surveys |
+|------|------|-----|-------------------------|---------|
+| 8396/2022 | Root sale, registered 05-Dec-2022, consideration Rs. 3,87,050, UDS 384 sqft | Trichy Joint 1 (`20445:1`) | WARD -AJ (Piratiyur East) | 19, 71/2, 94/1, 95/1. Remarks also give **new ward AJ, new block 2, new T.S. No. 19**. |
+| 3086/2007 | Cited parent, `CONCORDANCE_CONFIRMED` (score 150) | Trichy Joint 1 | **Piratiyur**, **Piratiyur(East)** (two schedules) | 71/2, 94/1, 95/1 |
+
+No other SRO appears. Depth 1, two verified deeds. **3086/2007 has no
+retained official PDF**: `pdf_data` is empty,
+`deeds/02_PR_Doc_3086_2007/02_pdf_detailed_extraction.json` is 2 bytes,
+`official_pdf_retained` is empty. Concordance used portal search
+metadata only.
+
+### What the planner actually emitted
+
+Offline (and again in the live run) `ECMatrixPlanner.plan_from_engine_a_run`
+produced:
+
+- **harvested_envelope villages:** only `WARD -AJ (Piratiyur East)`.
+  Parent names **Piratiyur** and **Piratiyur(East)** were **not**
+  harvested. Likely cause: the planner is driven by PDF schedules, and
+  3086 has no PDF extraction.
+- **primary surveys:** 71/2, 94/1, 95/1. Bare **19** correctly treated as
+  Town Survey (TSLR entry ward AJ, block 2, T.S. 19), not as a survey-wise
+  number.
+- **parent_surveys / layout_surveys:** empty.
+- **sros_by_era:** Trichy Joint 1 only, first/last seen 2022 (parent year
+  2007 not reflected in that era list).
+- **union_queries (the count-first query):** one query,
+  `UQ_01_Trichy_Joint_1`, village `WARD -AJ (Piratiyur East)`, surveys
+  71/2 + 94/1 + 95/1, dates **01-Jan-1975 to 30-Nov-2026**.
+- **Legacy jobs (5):** TSLR ward/block TS 19; MASTER batch; three
+  per-survey jobs. After count-first, the survey-wise jobs are marked
+  `COVERED_BY_UNION_QUERY`. The TSLR job still runs.
+
+This is a real coverage gap relative to the design ("union of … old
+villages … from the deed and PR deeds"). See open questions.
+
+### Count-first splits (12 searches, threshold 200)
+
+Plan file:
+`…/run_20261130_Doc_8396_2022_Trichy_Joint_1_countfirst\ec_query_plan.json`
+
+Signature `b7790051b2d936e6`. Settings: threshold 200, min span 31 days,
+max_searches 12. Status: **INCOMPLETE**. `searches_used_total=12`,
+`final_windows=9`, `ok_windows=4` (all nil). `resumed_windows=0`.
+
+Split tree (authoritative HTML `countNoRecords`):
+
+| Dates | Depth | Count | `pdf_status` |
+|-------|-------|-------|--------------|
+| 01-Jan-1975 .. 30-Nov-2026 | 0 | **1374** | OVERFLOW |
+| 01-Jan-1975 .. 15-Dec-2000 | 1 | **0** | NIL |
+| 16-Dec-2000 .. 30-Nov-2026 | 1 | **1374** | OVERFLOW |
+| 16-Dec-2000 .. 08-Dec-2013 | 2 | **0** | NIL |
+| 09-Dec-2013 .. 30-Nov-2026 | 2 | **1374** | OVERFLOW |
+| 09-Dec-2013 .. 04-Jun-2020 | 3 | **366** | OVERFLOW |
+| 09-Dec-2013 .. 07-Mar-2017 | 4 | **0** | NIL |
+| 08-Mar-2017 .. 04-Jun-2020 | 4 | **366** | OVERFLOW |
+| 08-Mar-2017 .. 21-Oct-2018 | 5 | **128** | PORTAL_TRANSIENT_ERROR (error-page PDF 2×; HTML count 128 used; then split) |
+| 08-Mar-2017 .. 29-Dec-2017 | 6 | **0** | NIL |
+| 30-Dec-2017 .. 21-Oct-2018 | 6 | **128** | PORTAL_TRANSIENT_ERROR (error-page PDF 2×; split again) |
+| 30-Dec-2017 .. 26-May-2018 | 7 | **23** | PORTAL_TRANSIENT_ERROR (error-page PDF 2× even at count 23; split queued, budget ended) |
+
+Final windows:
+
+| Dates | Status | Count |
+|-------|--------|-------|
+| 01-Jan-1975 .. 15-Dec-2000 | **NIL_VERIFIED** | 0 |
+| 16-Dec-2000 .. 08-Dec-2013 | **NIL_VERIFIED** | 0 |
+| 09-Dec-2013 .. 07-Mar-2017 | **NIL_VERIFIED** | 0 |
+| 08-Mar-2017 .. 29-Dec-2017 | **NIL_VERIFIED** | 0 |
+| 30-Dec-2017 .. 13-Mar-2018 | **BUDGET_EXHAUSTED** | not searched |
+| 14-Mar-2018 .. 26-May-2018 | **BUDGET_EXHAUSTED** | not searched |
+| 27-May-2018 .. 21-Oct-2018 | **BUDGET_EXHAUSTED** | not searched |
+| 22-Oct-2018 .. 04-Jun-2020 | **BUDGET_EXHAUSTED** | not searched |
+| 05-Jun-2020 .. 30-Nov-2026 | **BUDGET_EXHAUSTED** | not searched |
+
+The guard correction worked live: early windows were recorded as
+`NIL_VERIFIED` with `countNoRecords=0`, not as `UNRENDERED_SEARCH`.
+
+All **1374** survey-wise hits for this village + 71/2, 94/1, 95/1 sit
+**on or after 30-Dec-2017** in the portal's WARD -AJ index. That does
+**not** prove there are no earlier documents under the parent village
+names (Piratiyur / Piratiyur(East)). Parent **3086/2007** falls inside a
+`NIL_VERIFIED` WARD -AJ window — a contradiction unless the 2007 deed is
+indexed under a different village, a different survey writing, or a
+period the portal does not serve for WARD -AJ. Treat those early nils as
+nil **for the village that was searched**, not as "the parent deed does
+not exist."
+
+Implied remaining counts (unverified until children are searched):
+366 in 08-Mar-2017 .. 04-Jun-2020, of which 128 in 30-Dec-2017 ..
+21-Oct-2018 (23 of those in 30-Dec-2017 .. 26-May-2018); and
+1374 − 366 = **1008** in 05-Jun-2020 .. 30-Nov-2026. Several more
+halves will be needed tomorrow to get every leaf to 200 or below, then
+certificate downloads.
+
+Warnings recorded: three `ADAPTIVE_SPLIT_ON_ERROR_PAGE` (including one at
+count 23, well under 200) and four `SPLIT_COUNT_SUM_UNVERIFIED` (children
+not yet counted). The client correctly ignored the error-page PDF's fake
+"1374 records" text and used the HTML count.
+
+### PDF count vs search count
+
+- **Certified survey-wise EC PDFs saved today: 0.**
+- Three `*_records.json` files (10 HTML first-page rows each, same first
+  document 778/2018, village WARD -AJ, survey field
+  `19,71,71/2,94,94/1,95,95/1`, property type Flats) were saved from
+  windows that then failed certificate generation. They are **not** a
+  complete certificate and were **not** merged as certified coverage.
+- Log: "No multi-page survey EC PDFs downloaded during current live run."
+- The file named `Master_Property_EC_1975_2026.pdf` (2 pages, 134,605
+  bytes) was compiled by merging the Engine A root file
+  `official_encumbrance_certificate.pdf` (the 8396/2022 document copy,
+  misnamed as an EC during the 13 Nov deed fetch). The unified ledger's
+  **1 transaction** is that root sale, not a survey EC harvest.
+- Reconcile: portal says 1374 survey-wise records in 1975–today; we have
+  certified **0** of them. Remaining windows are `NOT_CHECKED`.
+
+### Leftover TSLR job (not capped by `--ec-max-searches`)
+
+After the 12 count-first searches, Engine B still ran
+`JOB_01_TSLR_WAJ_B2_TS19` (ward/block wise, Ward AJ, Block 2, T.S. 19,
+01-Jan-1975 to 30-Nov-2026). It opened **two further sessions** (the
+search-budget cap does not apply to this leftover job) and the search
+was recorded as **nil for the full 51-year span**. That nil is only for
+the ward/block/TS search, not for the survey-wise union (which already
+has 1374 hits after Dec 2017). Extra portal requests were consumed
+after the intended stop. This cap leak should be fixed or the leftover
+job should share the same budget.
+
+The portal daily-limit page was **not** seen.
+
+### Engine C verdict
+
+- **Coverage:** `INCOMPLETE` (Engine B `INCOMPLETE_UNRESOLVED_PARCEL`).
+- **5 blockers**, all `EC_WINDOW_NOT_CERTIFIED` / `BUDGET_EXHAUSTED`,
+  from 30-Dec-2017 to 30-Nov-2026 (inside the 35-year policy window).
+- `window_count` reported as 14 (plan windows plus related outcomes).
+- Policy block: 35-year rule, cited parent **3086/2007**,
+  `policy_exempt_windows` empty, `blocking_count_before_policy` 10.
+  The incomplete windows are **not** older than policy, so they stay
+  blocking. Correct.
+- **Chain:** 3086/2007 → 8396/2022, status **`UNVERIFIED_LINK`**
+  (parties not on record; parent extent not on record — consistent with
+  the missing parent PDF and the parent not appearing in the partial
+  ledger).
+- **Title risk / opinion:** `INCOMPLETE_EC_COVERAGE`. Title **cannot**
+  be certified clear. A missing search is not evidence of no
+  transaction. This is the required behaviour.
+- Target identity used: Doc 8396/2022, plot 26, SF 19, 71/2, 94/1, 95/1,
+  384 sqft UDS, class `LAYOUT_PLOT`, village WARD -AJ (Piratiyur East).
+  (`canonical_plot` 26 and fingerprint `ward: "esa"` look like parse
+  oddities to re-check; they did not drive the coverage verdict.)
+- Active mortgages: 0 (on the single ledger record only; unsearched
+  periods are unknown).
+
+Report paths (local):
+
+- `…/06_title_scrutiny_report.json`
+- `…/06_title_scrutiny_dossier.html`
+- `…/ec_query_plan.json`
+- `…/_pipeline.log` (may contain captcha codes and portal URLs; do not
+  commit)
+
+## 7. Request budget used on 30 Nov 2026
+
+Exact portal accounting is not published by TNREGINET. Below is a
+conservative reconstruction of **application** hits (homepage, EC page,
+captcha, village combo, `getVillageDetails`, search POST, certificate
+print / PDF). Static JS and 404s, and failed TLS handshakes, may or may
+not count toward the 100; they are listed separately.
+
+| Cluster (Asia/Calcutta) | What | Approx. application hits |
+|-------------------------|------|---------------------------|
+| ~11:29 | TLS resets (homepage, EC page, first probe). May not have counted. | several failed handshakes |
+| ~12:11–12:16 | Homepage GET 200; two accidental homepage-sized GETs to `/portal/scripts/` and `/portal/js/`; first probe: session + captcha attempts + village match + **3 searches** | ~15 |
+| ~12:24 | Second probe: new session + captcha + **1 search** (stopped by unrendered guard) | ~8 |
+| ~12:27–12:35 | Static JS GETs (~16 × 200) and ~10 404s including `CommonAjaxLib.js`; third probe: session + captcha + **1 getVillageDetails** + **1 search** | ~8 app + ~26 static/404 |
+| 12:58 | Validation: new session, captcha ×3, village match, **1 getVillageDetails**, **1 count-only search** (known-positive window) | ~10–12 |
+| 13:05–13:07 | 8396 count-first: first session (captcha ×5), village match, **12 searches** each preceded by `getVillageDetails`, several certificate print/PDF attempts (error pages), **two mid-run new sessions**, then leftover TSLR job with **two more sessions** and **1 ward/block search** (nil) | ~40–60 |
+
+**Order-of-magnitude total: about 80–100 application-side hits**, plus
+static/404 and morning resets. The portal **did not** return the
+"Maximum Limit of 100 request" page, so the stop at `--ec-max-searches 12`
+did what it was meant to do for count-first. The uncapped TSLR job
+afterwards was an extra, unplanned spend.
+
+Tomorrow: use `--resume_run` on the same folder, pick a search cap that
+fits the new day's budget, and expect many more count splits plus
+certificate downloads for the 1374 post-2017 records.
+
+## 8. Open questions
+
+1. **Old villages not in the union.** Parent 3086/2007 portal data has
+   villages Piratiyur and Piratiyur(East), but the planner harvested only
+   WARD -AJ (Piratiyur East) from the root PDF. Should the planner also
+   union `portal_data.villages` from every verified PR deed? Until that
+   is done, a `NIL_VERIFIED` on WARD -AJ for 2000–2013 must not be used
+   to explain away 3086/2007.
+2. **Missing parent PDF.** Engine A accepted 3086/2007 on portal metadata
+   but did not retain an official PDF. Engine C therefore has an
+   `UNVERIFIED_LINK`. Worth a targeted re-fetch of that one deed, on a
+   day with budget, rather than re-running all of Engine A.
+3. **`--ec-max-searches` does not cap leftover TSLR jobs.** The 12-search
+   stop still allowed a full-span ward/block search and two new sessions.
+   The leftover job should share the same budget (or be deferred to
+   resume).
+4. **Engine B still schedules 01-Jan-1975 even though Engine C applies a
+   35-year policy.** Today that cost four nil counts on pre-2017 halves
+   (useful information, but they spent budget). A future optimisation is
+   to start count-first at `today − 35 years` unless a cited parent is
+   older, while still allowing an explicit 1975 run when needed.
+5. **Certificate error pages at counts well below 200** (128 and even
+   23). The adaptive split is correct and must continue; certificate
+   generation may need a smaller practical download cap than 200, or a
+   different print template / retry, to actually obtain PDFs.
+6. **HTML first-page extracts (10 rows) vs certificate PDF.** For 128-
+   and 23-count windows the HTML extract was saved but the PDF was an
+   error page. Those 10 rows must not be treated as the full window.
+7. **Master PDF naming.** `official_encumbrance_certificate.pdf` in the
+   Engine A deed folder is the root *deed* copy. When no survey EC PDF
+   is downloaded, the merger still folds that file into
+   `Master_Property_EC_1975_2026.pdf`. That can look like an EC harvest
+   when it is not.
+8. **`validVillage` in the search form stayed 1** even when the prelude
+   returned 2. Did not block results today; confirm the client copies the
+   prelude value into the payload as intended.
+9. **Identity parse oddities** in Engine C for 8396/2022: `canonical_plot`
+   26, fingerprint `ward: "esa"`. Re-check against the Tamil remarks
+   (new ward AJ, block 2, T.S. 19, and the flat / plot wording).
+10. **Did the 13 Nov run already download certified survey ECs** for some
+    post-2017 slices (it had a 98-row certificate for 30-Jul-2019 ..
+    20-May-2020)? Those files were deliberately not mixed into today's
+    clean folder. Resume should obtain official PDFs under the new
+    count-first windows; a later audit may compare them to the 13 Nov
+    PDFs without silently merging the two plans.
+
+## 9. Resume recipe (for the next session)
+
+```text
+cd D:\ai_legal_clean
+git pull --ff-only origin fix/pr-lineage-citation-traversal-and-urban-tslr
+$env:PYTHONIOENCODING='utf-8'
+python -u run_scrutiny_pipeline.py --doc 8396 --year 2022 --sro "Trichy Joint 1" --sro_id "20445:1" --ec-max-records 200 --ec-max-searches <N> --resume_run "D:\ai_legal_clean\output\run_20261130_Doc_8396_2022_Trichy_Joint_1_countfirst" --no_browser
+```
+
+`<N>` should be chosen from that day's remaining request budget. Already
+verified nil windows will be skipped. The five `BUDGET_EXHAUSTED`
+windows, and any leftover TSLR behaviour, are the work. Consider fixing
+open questions 1 and 3 before a long resume if old-village coverage and
+budget accounting need to be exact.
+
+Validation evidence (known-positive 98) and 13 Nov raw HTML remain on the
+PC only. Do not commit them.
