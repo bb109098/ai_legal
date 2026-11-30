@@ -95,6 +95,174 @@ def save_plan(path: str, plan: Dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _norm_village(name: Any) -> str:
+    return str(name or "").strip()
+
+
+def _norm_village_key(name: Any) -> str:
+    return _norm_village(name).casefold()
+
+
+def _norm_survey_pair(pair: Any) -> Tuple[str, str]:
+    if isinstance(pair, (list, tuple)):
+        a = str(pair[0]).strip() if pair else ""
+        b = str(pair[1]).strip() if len(pair) > 1 else ""
+        return (a, b)
+    return (str(pair or "").strip(), "")
+
+
+def _survey_key(pair: Any) -> Tuple[str, str]:
+    a, b = _norm_survey_pair(pair)
+    return (a, b)
+
+
+def queries_for_resume(
+    planned_union_queries: List[Dict[str, Any]],
+    saved_plan: Optional[Dict[str, Any]] = None,
+    max_villages_per_query: int = 3,
+) -> List[Dict[str, Any]]:
+    """Return the count-first queries to run, preserving already-started ones.
+
+    A new planner run may add PR/parent villages (or surveys, or an old SRO) that
+    were not in the saved `ec_query_plan.json`. Those become *additional* queries.
+    Existing queries (e.g. WARD -AJ only) are returned unchanged so NIL_VERIFIED
+    windows are not searched again. A fresh plan (no saved queries) is returned
+    as-is, so a new run still puts up to `max_villages_per_query` villages in one
+    search.
+    """
+    planned = [dict(q) for q in (planned_union_queries or [])]
+    saved_qs = list(((saved_plan or {}).get("queries") or {}).values())
+    if not saved_qs:
+        return planned
+
+    def surveys_of(q: Dict[str, Any]) -> List[List[str]]:
+        return [list(_norm_survey_pair(p)) for p in (q.get("surveys") or [])]
+
+    covered = set()
+    out: List[Dict[str, Any]] = []
+    seen_sig = set()
+    for rec in saved_qs:
+        sro = rec.get("sro_name") or ""
+        villages = [_norm_village(v) for v in (rec.get("villages") or []) if _norm_village(v)]
+        surveys = surveys_of(rec)
+        sig = rec.get("signature") or query_signature(sro, villages, surveys)
+        if sig in seen_sig:
+            continue
+        seen_sig.add(sig)
+        q = {
+            "query_id": rec.get("query_id") or f"UQ_{sig}",
+            "track": rec.get("track") or "COUNT_FIRST_UNION",
+            "sro_name": sro,
+            "deed_villages": villages,
+            "villages": villages,
+            "surveys": surveys,
+            "date_start": rec.get("date_start") or "01-Jan-1975",
+            "date_end": rec.get("date_end") or "",
+            "search_mode": rec.get("search_mode") or "SURVEY_WISE",
+            "rationale": rec.get("rationale") or "Resumed count-first query; verified windows are reused.",
+            "signature": sig,
+            "resumed": True,
+        }
+        out.append(q)
+        sro_k = str(sro).strip().casefold()
+        for v in villages:
+            for s in surveys:
+                covered.add((sro_k, _norm_village_key(v), _survey_key(s)))
+
+    # Planned coverage that is not already in a saved query -> additional queries.
+    from collections import OrderedDict
+    missing_by_sro: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+    for uq in planned:
+        sro = uq.get("sro_name") or ""
+        sro_k = str(sro).strip().casefold()
+        dates = (uq.get("date_start") or "01-Jan-1975", uq.get("date_end") or "")
+        bucket = missing_by_sro.setdefault(sro_k, {"sro_name": sro, "dates": dates,
+                                                  "villages": OrderedDict(), "surveys": []})
+        if not bucket.get("sro_name") and sro:
+            bucket["sro_name"] = sro
+        for v in (uq.get("deed_villages") or uq.get("villages") or []):
+            name = _norm_village(v)
+            if not name:
+                continue
+            for s in surveys_of(uq):
+                if (sro_k, _norm_village_key(name), _survey_key(s)) not in covered:
+                    bucket["villages"].setdefault(name, None)
+                    pair = list(_norm_survey_pair(s))
+                    if pair not in bucket["surveys"]:
+                        bucket["surveys"].append(pair)
+
+    extra_idx = 1
+    for bucket in missing_by_sro.values():
+        names = [v for v in bucket["villages"].keys()]
+        surveys = bucket["surveys"]
+        if not names or not surveys:
+            continue
+        sro = bucket["sro_name"]
+        start, end = bucket["dates"]
+        for i in range(0, len(names), max(1, int(max_villages_per_query))):
+            batch = names[i:i + int(max_villages_per_query)]
+            slug = sro.replace(" ", "_") or "SRO"
+            qid = f"UQ_ADDED_{extra_idx:02d}_{slug}"
+            extra_idx += 1
+            out.append({
+                "query_id": qid,
+                "track": "COUNT_FIRST_UNION",
+                "sro_name": sro,
+                "deed_villages": batch,
+                "villages": batch,
+                "surveys": surveys,
+                "date_start": start,
+                "date_end": end,
+                "search_mode": "SURVEY_WISE",
+                "rationale": (
+                    "Additional count-first query for villages/surveys harvested after the "
+                    "saved plan (PR/parent portal data). Existing verified windows are not redone."
+                ),
+                "resumed": False,
+            })
+    return out
+
+
+def apply_uncovered_queries_to_saved_plan(
+    saved_plan: Dict[str, Any],
+    planned_union_queries: List[Dict[str, Any]],
+    max_villages_per_query: int = 3,
+) -> List[Dict[str, Any]]:
+    """Ensure additional queries exist in saved_plan['queries'] (empty windows, status PENDING).
+
+    Returns the new query records that were inserted. Already-saved queries are left untouched
+    (NIL_VERIFIED / split trees stay as they are).
+    """
+    saved_plan = saved_plan if isinstance(saved_plan, dict) else {"version": 1, "queries": {}}
+    saved_plan.setdefault("queries", {})
+    added = []
+    for q in queries_for_resume(planned_union_queries, saved_plan, max_villages_per_query):
+        if q.get("resumed"):
+            continue
+        sig = query_signature(q.get("sro_name", ""), q.get("villages") or q.get("deed_villages") or [], q.get("surveys") or [])
+        if sig in saved_plan["queries"]:
+            continue
+        rec = {
+            "query_id": q["query_id"],
+            "signature": sig,
+            "sro_name": q.get("sro_name", ""),
+            "villages": list(q.get("villages") or q.get("deed_villages") or []),
+            "surveys": [list(p) for p in (q.get("surveys") or [])],
+            "date_start": q.get("date_start"),
+            "date_end": q.get("date_end"),
+            "threshold": saved_plan.get("settings", {}).get("threshold"),
+            "windows": [],
+            "split_tree": [],
+            "warnings": [],
+            "resumed_windows": 0,
+            "status": "PENDING",
+            "rationale": q.get("rationale"),
+        }
+        saved_plan["queries"][sig] = rec
+        added.append(rec)
+    return added
+
+
 def count_pdf_records(pdf_path: str) -> Optional[Dict[str, int]]:
     """EC transactions extracted from a certificate PDF: {"unique": distinct document ids,
     "rows": extracted entries} (None if unreadable). Live-test open question: whether the portal's

@@ -125,8 +125,26 @@ $env:PYTHONIOENCODING='utf-8'
 python -u run_scrutiny_pipeline.py --doc 8396 --year 2022 --sro "Trichy Joint 1" --sro_id "20445:1" --ec-max-records 200 --ec-max-searches 20 --resume_run "D:\ai_legal_clean\output\run_20261130_Doc_8396_2022_Trichy_Joint_1_countfirst" --no_browser
 ```
 
-Adjust `--ec-max-searches` to the day's remaining budget. Details,
-numbers, and open questions: `docs/logs/2026-11-30_ec_portal_investigation.md`.
+Adjust `--ec-max-searches` to the day's remaining budget. A realistic
+finish estimate for 8396 is **about 45–75 searches** (see the dated log):
+the remaining WARD -AJ windows (1374 post-2017 records still uncertified)
+plus a new count-first query for Piratiyur + Piratiyur(East). That may
+need two days under the ~100-request limit. The leftover TSLR job (already
+NIL_VERIFIED) is skipped and shares the same cap. No portal calls were
+made after the 13:05 run on 30 Nov.
+
+Details, numbers, and open questions: `docs/logs/2026-11-30_ec_portal_investigation.md`.
+
+## Offline fixes later on 30 Nov 2026 (no portal calls)
+
+After the user's review of the 8396 gaps, four offline changes were made.
+Full narrative and reasons: the dated log, section 10.
+
+| Hash | What |
+|------|------|
+| `06fc83296a426a795b87260e7527f1fef6f38ec9` | Planner harvests PR/parent **portal** villages, surveys and old SROs (3086/2007 → Piratiyur + Piratiyur(East) join WARD -AJ in the union; 3 villages can be one search). Resume adds those as **additional** count-first queries and does not redo WARD -AJ `NIL_VERIFIED` windows. Leftover TSLR shares `--ec-max-searches` and opens no session after the cap, and a prior NIL/CERTIFIED TSLR is skipped. A Master EC built only from the Engine A deed copy is relabelled `Deed_Document_Copy_NOT_an_EC.pdf`. Tests: 209 passed. |
+
+The existing 8396 `ec_query_plan.json` is updated on `D:\ai_legal_clean` with the extra village query (status `PENDING`) before resume.
 
 ## Code commits that affect the portal client (Nov 2026)
 

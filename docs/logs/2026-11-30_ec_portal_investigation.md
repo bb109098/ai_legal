@@ -546,3 +546,110 @@ budget accounting need to be exact.
 
 Validation evidence (known-positive 98) and 13 Nov raw HTML remain on the
 PC only. Do not commit them.
+
+## 10. Offline fixes later on 30 Nov 2026 (no further portal calls)
+
+The user asked for four code fixes before tomorrow's resume, with no more
+TNREGINET calls today. All work below is offline. Commit `06fc83296a426a795b87260e7527f1fef6f38ec9`. Tests after the changes:
+**209 passed** (was 200 + 9 new).
+
+### (a) Planner harvests PR/parent portal data — why
+
+Open question 1 was real: `plan_from_engine_a_run` only accepted a portal
+summary when it had a `document_id` field, and then only if that deed was
+not already in the PDF list. Engine A's `01_portal_summary.json` uses
+`doc_no` / `year`, not `document_id`, so **3086/2007 was dropped**. Even a
+correct load would have been skipped whenever a PDF entry existed for the
+same id. The parent villages **Piratiyur** and **Piratiyur(East)** never
+reached the union.
+
+Change: always merge `01_portal_summary.json` and
+`master_lineage_graph.json` `portal_data` (villages, surveys, SRO / SRO
+id) into the harvest, including when a PDF already exists (the root may
+use a later name such as WARD -AJ while the parent is still indexed under
+the old village). An earlier first-seen year and an old SRO are kept.
+
+For a *fresh* 8396 plan the union is now one query, Trichy Joint 1, three
+villages (WARD -AJ + Piratiyur + Piratiyur(East) — at the 3-village cap),
+surveys 71/2, 94/1, 95/1 (T.S. 19 stays on the TSLR track). Trichy Joint 1
+`first_seen_year` is 2007.
+
+### (b) Leftover TSLR shares `--ec-max-searches` — why
+
+Open question 3: the cap applied only to `ECCountFirstRunner`. After 12
+searches the leftover ward/block job still opened two sessions. Now a
+shared `search_budget` is checked *before* `create_session` /
+`init_ec_session` in leftover jobs, each leftover search increments the
+same counter, and a leftover job whose previous `window_outcomes` already
+show `NIL_VERIFIED` or `CERTIFIED` is skipped with no session (so
+tomorrow will not redo today's TSLR nil).
+
+### (c) Misnamed Master EC — why
+
+Open question 7: with no survey EC PDFs, the merger concatenated the
+Engine A file `official_encumbrance_certificate.pdf` (the 8396/2022
+*deed* copy) and published it as `Master_Property_EC_1975_2026.pdf` and
+`03_Full_Raw_Encumbrance_Certificate_1975_2026.pdf`. The ledger's one
+transaction was that sale, not an EC harvest.
+
+Change: only authentic survey EC PDFs go into a Master EC. Deed copies
+are never merged into it. If a Master EC exists and there are no survey
+ECs, it is relabelled `Deed_Document_Copy_NOT_an_EC.pdf` (run root:
+`03_Deed_Document_Copy_NOT_an_EC.pdf`) with a short `.txt` explanation.
+The ledger merger ignores `Deed_Document_Copy*` / `NOT_an_EC` files.
+
+### (d) Existing 8396 plan: additional queries, WARD -AJ nils kept — why
+
+A new union of all three villages would have a new query signature and
+would re-search the WARD -AJ `NIL_VERIFIED` windows (and mix counts).
+`queries_for_resume` instead:
+
+- keeps the saved WARD -AJ query (same dates, same surveys) so the four
+  nil windows and the overflow split tree are reused;
+- adds a **second** count-first query for the missing villages only
+  (**Piratiyur** + **Piratiyur(East)**), same surveys, 01-Jan-1975 to
+  30-Nov-2026, status `PENDING`.
+
+`apply_uncovered_queries_to_saved_plan` writes that second query into
+`ec_query_plan.json` without touching existing windows. The 8396 plan on
+`D:\ai_legal_clean` is updated offline as part of this work.
+
+### Tomorrow's search-count estimate (to finish 8396)
+
+No new portal counts were taken. Figures use today's split tree.
+
+**WARD -AJ remaining (1374 records, all on or after 30-Dec-2017):**
+
+- Overflow nodes already counted above 200 (1374, 366) are reused and not
+  re-counted.
+- Error-page nodes at 128 and 23 are *below* the 200 threshold, so resume
+  may spend 2–4 counts re-reading them if they split again.
+- Still uncounted siblings: ~105 in 27-May-2018..21-Oct-2018 (1 count +
+  1 download if ≤200); ~238 in 22-Oct-2018..04-Jun-2020 (about 5 counts /
+  downloads after one split); ~1008 in 05-Jun-2020..30-Nov-2026 (about
+  6 certificate leaves, roughly 11–13 counts + downloads).
+- **Subtotal if PDFs generate at ≤200: about 20–30 searches.** If the
+  portal keeps returning error-page certificates at low counts (already
+  seen at 23 and 128), plan on **30–45**.
+
+**New query, Piratiyur + Piratiyur(East), same surveys, 1975–today:**
+
+- Unknown until the first count. If the index looks like WARD -AJ (~1374
+  dense modern records, plus possibly 3086/2007 and earlier hits the
+  WARD -AJ search missed), treat it as another **20–40** searches.
+- If the count is small (parent deed plus a few), it may be **2–8**.
+
+**TSLR:** already `NIL_VERIFIED` for 1975–2026; skipped, 0 new searches.
+
+**Combined planning figure: about 45–75 searches** in the similar-density
+case, or ~25–40 if the new villages are sparse. That can exceed one day's
+safe budget (~60–80 application hits once sessions, `getVillageDetails`,
+and certificate print/PDF are included). Use `--ec-max-searches` to stop
+cleanly and resume again. Suggested first resume cap: 25–35 if starting a
+fresh 100-request day, then another cap the following day if needed.
+
+Open questions 1, 3 and 7 from section 8 are addressed by this commit.
+Questions 2 (missing 3086 PDF), 4 (Engine B still schedules 1975), 5
+(error pages below 200), 6 (HTML 10-row extracts), 8 (`validVillage`), 9
+(identity parse) and 10 (comparing 13 Nov PDFs) remain.
+

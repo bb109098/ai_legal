@@ -27,9 +27,71 @@ from ec_matrix_planner import ECMatrixPlanner, SearchTrack
 from ec_date_splitter import ECDateSplitter
 from ec_master_merger import ECMasterMerger
 from ec_portal_client import ECPortalClient, PortalDailyLimitError
-from ec_count_first import ECCountFirstRunner, PLAN_FILENAME as EC_QUERY_PLAN_FILENAME, OK_STATUSES as CF_OK_STATUSES
+from ec_count_first import (
+    ECCountFirstRunner,
+    PLAN_FILENAME as EC_QUERY_PLAN_FILENAME,
+    OK_STATUSES as CF_OK_STATUSES,
+    queries_for_resume,
+    load_plan,
+    save_plan,
+    apply_uncovered_queries_to_saved_plan,
+    default_max_searches,
+    BUDGET_EXHAUSTED,
+)
 from engine_a_core import EngineACore
 from pdf_deterministic_extractor import PDFDeterministicExtractor
+
+
+
+DEED_COPY_NOT_AN_EC = "Deed_Document_Copy_NOT_an_EC.pdf"
+DEED_COPY_NOT_AN_EC_ROOT = "03_Deed_Document_Copy_NOT_an_EC.pdf"
+MASTER_EC_BASENAME = "Master_Property_EC_1975_2026.pdf"
+MISNAMED_ROOT_MASTER = "03_Full_Raw_Encumbrance_Certificate_1975_2026.pdf"
+
+
+def relabel_misnamed_master_ec(
+    run_dir: str,
+    ec_downloads_dir: str,
+    has_survey_ecs: bool = False,
+    log_callback=None,
+) -> list:
+    """Rename a 'Master EC' that was built only from Engine A deed-document copies.
+
+    If authentic survey EC PDFs exist, leave a real Master_Property_EC in place (or let
+    the caller overwrite it). Returns the list of paths that were renamed.
+    """
+    log = log_callback or (lambda m: None)
+    renamed = []
+    if has_survey_ecs:
+        return renamed
+    label = (
+        "This file is a copy of an Engine A registered-document PDF "
+        "(often saved as official_encumbrance_certificate.pdf). It is NOT a survey "
+        "encumbrance certificate and must not be treated as Master_Property_EC_1975_2026.pdf. "
+        "Renamed automatically because no authentic survey EC PDFs were present to merge."
+    )
+    candidates = [
+        (os.path.join(ec_downloads_dir, MASTER_EC_BASENAME), os.path.join(ec_downloads_dir, DEED_COPY_NOT_AN_EC)),
+        (os.path.join(run_dir, MISNAMED_ROOT_MASTER), os.path.join(run_dir, DEED_COPY_NOT_AN_EC_ROOT)),
+        (os.path.join(run_dir, MASTER_EC_BASENAME), os.path.join(run_dir, DEED_COPY_NOT_AN_EC)),
+    ]
+    for src, dest in candidates:
+        if not (src and os.path.isfile(src) and os.path.getsize(src) > 0):
+            continue
+        try:
+            if os.path.abspath(src) != os.path.abspath(dest):
+                if os.path.exists(dest):
+                    os.replace(src, dest)
+                else:
+                    os.rename(src, dest)
+                note = dest + ".txt"
+                with open(note, "w", encoding="utf-8") as fp:
+                    fp.write(label + "\n")
+                log(f"  [i] Relabelled misnamed Master EC {os.path.basename(src)} -> {os.path.basename(dest)} (deed copy, not an EC).")
+                renamed.append(dest)
+        except Exception as e:
+            log(f"  [!] Could not relabel {src}: {e}")
+    return renamed
 
 
 class ECEngineOrchestrator:
@@ -118,6 +180,13 @@ class ECEngineOrchestrator:
         log(f"  ==> Generated {plan['total_search_jobs']} Exhaustive Search Jobs.")
 
         plan_file = os.path.join(output_base_dir, "01_ec_search_matrix_plan.json")
+        prior_window_outcomes: List[Dict[str, Any]] = []
+        if os.path.isfile(plan_file):
+            try:
+                with open(plan_file, "r", encoding="utf-8") as fp:
+                    prior_window_outcomes = list((json.load(fp) or {}).get("window_outcomes") or [])
+            except Exception as e_prior:
+                log(f"  [!] Could not read previous window_outcomes: {e_prior}")
         with open(plan_file, "w", encoding="utf-8") as fp:
             json.dump(plan, fp, indent=2, ensure_ascii=False)
         log(f"  + Saved search plan to {plan_file}")
@@ -166,6 +235,11 @@ class ECEngineOrchestrator:
                 log(f"      [!] AUDIT BLOCKER: {job_id} {w_start}..{w_end} not certified ({outcome['reason']}).")
             return row
 
+        search_budget = {
+            "used": 0,
+            "max": int(ec_max_searches) if ec_max_searches is not None else default_max_searches(),
+        }
+
         def run_search_with_halving(
             cur_start: str,
             cur_end: str,
@@ -184,6 +258,12 @@ class ECEngineOrchestrator:
                 _record_window(base_job_id, cur_start, cur_end, fail)
                 return [fail]
             log(f"      [Step] Querying interval {cur_start} to {cur_end} (depth={depth})...")
+
+            if search_budget["used"] >= search_budget["max"]:
+                fail = {"success": False, "nil": False, "pdf_status": BUDGET_EXHAUSTED,
+                        "error": f"search budget {search_budget['max']} exhausted; not searched"}
+                _record_window(base_job_id, cur_start, cur_end, fail, reason=BUDGET_EXHAUSTED)
+                return [fail]
             
             clean_sro = sro_info['sro_name'].replace(' ', '_')
             out_pdf_name = f"EC_{base_job_id}_{clean_sro}_{cur_start}_to_{cur_end}.pdf"
@@ -242,7 +322,9 @@ class ECEngineOrchestrator:
                             log(f"      [!] Session re-init notice: {e_reinit}")
                     else:
                         res = {"success": False, "pdf_status": "SEARCH_FAILED", "error": str(e_exec)}
-            
+            if res is not None:
+                search_budget["used"] += int(res.get("_searches_used") or 1)
+
             # Transient portal error ("Please try after sometime"): retry the SAME window with a fresh
             # session and longer backoff. Never date-split on it; the error page's record count is stale.
             t_att = 0
@@ -273,6 +355,8 @@ class ECEngineOrchestrator:
                 except Exception as e_tr:
                     log(f"      [!] Transient-retry notice: {e_tr}")
                     res = {"success": False, "transient": True, "pdf_status": "PORTAL_TRANSIENT_ERROR", "error": str(e_tr)}
+                if res is not None:
+                    search_budget["used"] += int(res.get("_searches_used") or 1)
 
             results = []
             if res and res.get("daily_limit"):
@@ -436,8 +520,24 @@ class ECEngineOrchestrator:
             runner_threshold = runner.threshold
             log(f"  + Threshold: {runner.threshold} records/window | min span {runner.min_span_days}d | "
                 f"search budget {runner.max_searches} | session reuse {'ON' if session_reuse else 'OFF'} | plan: {cf_plan_path}")
+            search_budget["max"] = runner.max_searches
 
-            for uq in plan["union_queries"]:
+            saved_cf = load_plan(cf_plan_path)
+            added = apply_uncovered_queries_to_saved_plan(
+                saved_cf, plan.get("union_queries") or [],
+                max_villages_per_query=ECMatrixPlanner.MAX_VILLAGES_PER_QUERY)
+            if added:
+                save_plan(cf_plan_path, saved_cf)
+                log(f"  + Added {len(added)} count-first quer(y/ies) for villages/surveys not in the saved plan "
+                    f"(existing verified windows kept): {[r['query_id'] for r in added]}")
+            union_to_run = queries_for_resume(
+                plan.get("union_queries") or [], saved_cf,
+                max_villages_per_query=ECMatrixPlanner.MAX_VILLAGES_PER_QUERY)
+            if len(union_to_run) != len(plan.get("union_queries") or []):
+                log(f"  + Count-first queries this run: {len(union_to_run)} "
+                    f"(planner emitted {len(plan.get('union_queries') or [])}; extras are new villages/surveys/SROs)")
+
+            for uq in union_to_run:
                 sro_info_q, sro_score_q, sro_top_q = ECPortalClient.resolve_sro_hierarchy(uq["sro_name"], return_details=True)
                 if not sro_info_q:
                     log(f"  [!] Count-first: unresolved SRO '{uq['sro_name']}' (score {sro_score_q:.2f}); falling back to per-job plan.")
@@ -445,6 +545,16 @@ class ECEngineOrchestrator:
                 if EngineACore.DAILY_LIMIT_HIT:
                     _job_skipped({"job_id": uq["query_id"], "date_start": uq["date_start"], "date_end": uq["date_end"]}, "PORTAL_DAILY_LIMIT")
                     union_sros.add(uq["sro_name"])
+                    continue
+                if runner.searches_used >= runner.max_searches:
+                    log(f"  [!] Search budget {runner.max_searches} exhausted; not starting {uq.get('query_id')} (no new session).")
+                    rec = runner.run_query({"query_id": uq.get("query_id"), "sro_name": uq.get("sro_name"),
+                                            "villages": uq.get("deed_villages") or uq.get("villages") or [],
+                                            "surveys": uq.get("surveys") or [],
+                                            "date_start": uq["date_start"], "date_end": uq["date_end"]})
+                    union_sros.add(uq["sro_name"])
+                    cf_summary["queries"].append({"query_id": rec.get("query_id"), "status": rec.get("status"),
+                                                  "final_windows": len(rec.get("windows") or [])})
                     continue
                 why = _new_cf_session()
                 if why:
@@ -508,6 +618,17 @@ class ECEngineOrchestrator:
             cf_summary["searches_used"] = runner.searches_used
             cf_summary["threshold"] = runner.threshold
             cf_summary["plan_file"] = cf_plan_path
+            search_budget["used"] = runner.searches_used
+            search_budget["max"] = runner.max_searches
+
+        def _prior_verified_job(job: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+            for o in prior_window_outcomes:
+                if (o.get("job_id") == job.get("job_id")
+                        and o.get("date_start") == job.get("date_start")
+                        and o.get("date_end") == job.get("date_end")
+                        and o.get("outcome") in ("NIL_VERIFIED", "CERTIFIED")):
+                    return o
+            return None
 
         for job in plan["search_jobs"]:
             track = job.get("track", "")
@@ -516,6 +637,19 @@ class ECEngineOrchestrator:
                 window_outcomes.append({"job_id": job["job_id"], "date_start": job.get("date_start"), "date_end": job.get("date_end"),
                                         "outcome": "COVERED_BY_UNION_QUERY",
                                         "reason": "surveys searched in the count-first combined query (its windows carry the verdict)"})
+                continue
+            prior_ok = _prior_verified_job(job)
+            if prior_ok:
+                window_outcomes.append({
+                    "job_id": job["job_id"], "date_start": job.get("date_start"), "date_end": job.get("date_end"),
+                    "outcome": prior_ok.get("outcome"), "reason": "resumed: already verified in a previous run",
+                    "resumed": True,
+                })
+                log(f"      [↺] Skipping {job.get('job_id')} ({prior_ok.get('outcome')}); already verified — no new session.")
+                continue
+            if search_budget["used"] >= search_budget["max"]:
+                _job_skipped(job, BUDGET_EXHAUSTED)
+                log(f"      [!] Search budget {search_budget['max']} exhausted; not starting leftover job {job.get('job_id')} (no new session).")
                 continue
             if EngineACore.DAILY_LIMIT_HIT:
                 _job_skipped(job, "PORTAL_DAILY_LIMIT")
@@ -796,13 +930,9 @@ class ECEngineOrchestrator:
             if p not in all_official_ec_pdfs:
                 all_official_ec_pdfs.append(p)
 
-        # 2. Add any official deed EC PDFs from deeds directory
-        for root, dirs, files in os.walk(deeds_dir):
-            for f in files:
-                if f == "official_encumbrance_certificate.pdf":
-                    p = os.path.join(root, f)
-                    if p not in all_official_ec_pdfs:
-                        all_official_ec_pdfs.append(p)
+        # 2. Never merge Engine A deed copies (often saved as official_encumbrance_certificate.pdf)
+        # into the Master EC. Those are registered-document PDFs, not survey encumbrance certificates.
+        # If a previous run wrote Master_Property_EC_* from such a copy, relabel it.
 
         def _get_pdf_sort_key(p):
             fname = os.path.basename(p)
@@ -811,9 +941,13 @@ class ECEngineOrchestrator:
             return (0 if "EC_JOB" in fname else 1, yr)
 
         all_official_ec_pdfs.sort(key=_get_pdf_sort_key)
-        log(f"  + Merging {len(all_official_ec_pdfs)} freshly downloaded official EC PDF streams: {[os.path.basename(p) for p in all_official_ec_pdfs]}")
+        if all_official_ec_pdfs:
+            log(f"  + Merging {len(all_official_ec_pdfs)} authentic survey EC PDF stream(s): {[os.path.basename(p) for p in all_official_ec_pdfs]}")
+        else:
+            log("  + No authentic survey EC PDFs to merge; will not write a Master EC from deed-document copies.")
 
         canonical_master_path = os.path.join(ec_downloads_dir, "Master_Property_EC_1975_2026.pdf")
+        relabel_misnamed_master_ec(engine_a_run_dir, ec_downloads_dir, has_survey_ecs=bool(all_official_ec_pdfs), log_callback=log)
 
         if all_official_ec_pdfs:
             from pypdf import PdfWriter, PdfReader

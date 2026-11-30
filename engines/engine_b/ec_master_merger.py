@@ -102,10 +102,18 @@ class ECMasterMerger:
         if os.path.exists(master_pdf_path) and os.path.getsize(master_pdf_path) > 1000:
             target_pdfs = [master_pdf_path]
         else:
-            # Fallback to fresh downloaded individual PDFs if master PDF not present
-            for f in sorted(os.listdir(ec_downloads_dir)):
-                if f.endswith(".pdf") and os.path.getsize(os.path.join(ec_downloads_dir, f)) > 1000:
-                    target_pdfs.append(os.path.join(ec_downloads_dir, f))
+            # Fallback to survey EC PDFs only — never a relabelled Engine A deed copy.
+            for f in sorted(os.listdir(ec_downloads_dir) if os.path.isdir(ec_downloads_dir) else []):
+                low = f.lower()
+                if not f.endswith(".pdf"):
+                    continue
+                if "deed_document_copy" in low or "not_an_ec" in low:
+                    continue
+                if f.startswith("Master_"):
+                    continue
+                path = os.path.join(ec_downloads_dir, f)
+                if os.path.getsize(path) > 1000:
+                    target_pdfs.append(path)
 
         if not target_pdfs:
             log("  [!] No valid EC PDF found in current run downloads.")

@@ -69,6 +69,117 @@ class ECMatrixPlanner:
         return out
 
     @classmethod
+    def document_id_from_portal_summary(cls, data: Dict[str, Any]) -> str:
+        """Build document_id from either Engine A PDF fields or portal_summary fields (doc_no/year)."""
+        if not isinstance(data, dict):
+            return ""
+        doc_id = str(data.get("document_id") or "").strip()
+        if doc_id:
+            return doc_id
+        doc_no = str(data.get("doc_no") or data.get("document_number") or "").strip()
+        year = str(data.get("year") or data.get("registration_year") or "").strip()
+        if doc_no and year:
+            return f"{doc_no}/{year}"
+        return ""
+
+    @classmethod
+    def deed_entry_from_portal_summary(cls, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Normalise a 01_portal_summary.json / portal_data object into a planner deed entry."""
+        if not isinstance(data, dict) or data.get("success") is False:
+            return None
+        doc_id = cls.document_id_from_portal_summary(data)
+        doc_no = str(data.get("doc_no") or data.get("document_number") or "").strip()
+        year = str(data.get("year") or data.get("registration_year") or "").strip()
+        if not doc_id and doc_no and year:
+            doc_id = f"{doc_no}/{year}"
+        if "/" in doc_id and not doc_no:
+            doc_no = doc_id.split("/")[0]
+        if "/" in doc_id and not year:
+            year = doc_id.split("/")[-1]
+        if not doc_id and not (data.get("schedules") or data.get("villages") or data.get("sro_name")):
+            return None
+        schedules = [dict(s) for s in (data.get("schedules") or []) if isinstance(s, dict)]
+        survey_numbers = data.get("survey_numbers") or []
+        if isinstance(survey_numbers, str):
+            survey_raw = survey_numbers
+        else:
+            survey_raw = ", ".join(str(x) for x in survey_numbers if x)
+        have_villages = {(s.get("village") or "").strip() for s in schedules}
+        for v in (data.get("villages") or []):
+            name = str(v or "").strip()
+            if name and name not in have_villages:
+                schedules.append({"village": name, "survey_subdivision_raw": survey_raw})
+                have_villages.add(name)
+        # If there are no village rows but there are surveys, still keep a schedule so surveys harvest.
+        if not schedules and survey_raw:
+            schedules.append({"village": "", "survey_subdivision_raw": survey_raw})
+        return {
+            "registration_particulars": {
+                "document_number": doc_no,
+                "registration_year": year,
+                "document_id": doc_id or (f"{doc_no}/{year}" if doc_no and year else ""),
+                "sro_name": str(data.get("sro_name") or data.get("sro_office") or "").strip(),
+                "sro_id": str(data.get("sro_id") or "").strip(),
+                "dates": {"registration_date": data.get("registration_date") or data.get("timestamp") or ""},
+            },
+            "schedules": schedules,
+            "source": "PORTAL_SUMMARY",
+        }
+
+    @classmethod
+    def deed_entries_from_lineage_graph(cls, lineage: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Yield planner entries from master_lineage_graph.json master_deeds portal_data."""
+        if not isinstance(lineage, dict):
+            return []
+        deeds = lineage.get("master_deeds") or {}
+        items = deeds.items() if isinstance(deeds, dict) else enumerate(deeds or [])
+        out: List[Dict[str, Any]] = []
+        for key, deed in items:
+            if not isinstance(deed, dict):
+                continue
+            portal = dict(deed.get("portal_data") or {})
+            if not portal.get("sro_name"):
+                portal["sro_name"] = deed.get("sro_name") or ""
+            if not portal.get("sro_id"):
+                portal["sro_id"] = deed.get("sro_id") or ""
+            if not portal.get("doc_no"):
+                portal["doc_no"] = deed.get("doc_no") or deed.get("document_number") or ""
+            if not portal.get("year"):
+                portal["year"] = deed.get("year") or deed.get("registration_year") or ""
+            if not cls.document_id_from_portal_summary(portal):
+                if isinstance(key, str) and "/" in key:
+                    portal["document_id"] = key
+            entry = cls.deed_entry_from_portal_summary(portal)
+            if entry:
+                out.append(entry)
+        return out
+
+    @classmethod
+    def merge_portal_deed_entry(cls, extracted_deeds: List[Dict[str, Any]], entry: Dict[str, Any]) -> None:
+        """Union portal schedules / SRO into an existing PDF entry, or append a new deed."""
+        pid = (entry.get("registration_particulars") or {}).get("document_id") or ""
+        preg = entry.get("registration_particulars") or {}
+        for existing in extracted_deeds:
+            eid = (existing.get("registration_particulars") or {}).get("document_id") or ""
+            if pid and eid and pid == eid:
+                ereg = existing.setdefault("registration_particulars", {})
+                if preg.get("sro_name") and not ereg.get("sro_name"):
+                    ereg["sro_name"] = preg["sro_name"]
+                if preg.get("sro_id") and not ereg.get("sro_id"):
+                    ereg["sro_id"] = preg["sro_id"]
+                have = {(s.get("village") or "").strip() for s in (existing.get("schedules") or [])}
+                for sched in entry.get("schedules") or []:
+                    v = (sched.get("village") or "").strip()
+                    # Always add a village that the PDF did not list (old village names).
+                    if v and v not in have:
+                        existing.setdefault("schedules", []).append(dict(sched))
+                        have.add(v)
+                    elif not v:
+                        existing.setdefault("schedules", []).append(dict(sched))
+                return
+        extracted_deeds.append(entry)
+
+    @classmethod
     def plan_from_engine_a_run(cls, run_dir: str) -> Dict[str, Any]:
         """
         Reads an Engine A run directory (containing target deed and all PR deed folders)
@@ -97,33 +208,35 @@ class ECMatrixPlanner:
                     except Exception as e:
                         print(f"[!] Warning: failed reading {p}: {e}")
 
-        # If portal summaries exist without PDF extraction, load those too
+        # Portal summaries and Engine A lineage portal_data (PR/parent deeds included).
+        # Always merge villages, surveys and SROs from portal data — even when a PDF
+        # extraction already exists for the same document (the PDF may be missing, empty,
+        # or use a later village name such as WARD -AJ while the parent is indexed under
+        # Piratiyur / Piratiyur(East)).
         for root, dirs, files in os.walk(run_dir):
             if "ec_engine_full_trace" in root:
                 continue
             for f in files:
                 if f == "01_portal_summary.json":
-                    p = os.path.join(root, f)
+                    pth = os.path.join(root, f)
                     try:
-                        with open(p, "r", encoding="utf-8") as fp:
+                        with open(pth, "r", encoding="utf-8") as fp:
                             data = json.load(fp)
-                            # Check if already covered
-                            doc_id = data.get("document_id")
-                            if doc_id and not any(d.get("registration_particulars", {}).get("document_id") == doc_id for d in extracted_deeds):
-                                # Wrap into minimal entry
-                                minimal_entry = {
-                                    "registration_particulars": {
-                                        "document_number": data.get("document_number"),
-                                        "registration_year": data.get("registration_year"),
-                                        "document_id": doc_id,
-                                        "sro_name": data.get("sro_name"),
-                                        "dates": {"registration_date": data.get("registration_date")}
-                                    },
-                                    "schedules": data.get("schedules", [])
-                                }
-                                extracted_deeds.append(minimal_entry)
+                        entry = cls.deed_entry_from_portal_summary(data)
+                        if entry:
+                            cls.merge_portal_deed_entry(extracted_deeds, entry)
                     except Exception as e:
-                        print(f"[!] Warning: failed reading {p}: {e}")
+                        print(f"[!] Warning: failed reading {pth}: {e}")
+
+        lineage_path = os.path.join(run_dir, "master_lineage_graph.json")
+        if os.path.isfile(lineage_path):
+            try:
+                with open(lineage_path, "r", encoding="utf-8") as fp:
+                    lineage = json.load(fp)
+                for entry in cls.deed_entries_from_lineage_graph(lineage):
+                    cls.merge_portal_deed_entry(extracted_deeds, entry)
+            except Exception as e:
+                print(f"[!] Warning: failed reading {lineage_path}: {e}")
 
         # If master_dossier.json exists in run_dir, extract comprehensive property envelope as fallback
         if not extracted_deeds:
@@ -329,12 +442,23 @@ class ECMatrixPlanner:
             sro = item["sro_name"]
             is_root_deed = (yr == max_timeline_yr)
             
+            sro_id = (
+                (d.get("registration_particulars") or {}).get("sro_id")
+                or d.get("sro_id")
+                or ""
+            )
             if sro and not any(s["sro_name"] == sro for s in sros_by_era):
-                sros_by_era.append({"sro_name": sro, "first_seen_year": yr, "last_seen_year": yr})
+                rec_sro = {"sro_name": sro, "first_seen_year": yr, "last_seen_year": yr}
+                if sro_id:
+                    rec_sro["sro_id"] = sro_id
+                sros_by_era.append(rec_sro)
             else:
                 for s in sros_by_era:
                     if s["sro_name"] == sro:
                         s["last_seen_year"] = max(s["last_seen_year"], yr)
+                        s["first_seen_year"] = min(s.get("first_seen_year", yr), yr)
+                        if sro_id and not s.get("sro_id"):
+                            s["sro_id"] = sro_id
 
             sched_list = d.get("schedules", [])
             for sched in sched_list:
