@@ -98,17 +98,17 @@ def test_error_page_is_transient_retried_same_window_never_split(tmp_path, monke
     res = ECPortalClient.execute_ec_search(session=sess, output_pdf_path=str(out), **_SEARCH_KW)
     assert res["split_needed"] is False and res["overflow"] is False
     assert res["transient"] is True and res["success"] is False
-    assert res["pdf_status"] == "PORTAL_TRANSIENT_ERROR"
+    assert res["pdf_status"] == "PRINT_FAILED"
     assert res["portal_record_count"] == 3          # HTML count, never the 206 from the error page
     assert sess.gets == ECPortalClient.PRINT_MAX_ATTEMPTS
     assert not out.exists()
     v = ECEngineOrchestrator.classify_window_result(res)
-    assert v["outcome"] == "FAILED" and v["reason"] == "PORTAL_TRANSIENT_ERROR"
+    assert v["outcome"] == "FAILED" and "PRINT_FAILED" in v["reason"]
 
 
 def test_error_page_then_real_certificate_on_retry_is_saved(tmp_path, monkeypatch):
     monkeypatch.setattr(portal_mod.time, "sleep", lambda s: None)
-    good = _cert_pdf(tmp_path / "good.pdf", ["Certificate of Encumbrance on Property", "Number of Entries: 3"])
+    good = _cert_pdf(tmp_path / "good.pdf", ["Certificate of Encumbrance on Property","S.R.O /சா.ப.அ: Trichy Joint 1 Date / நாள்: 12-Nov-2026","Village /கிராமம்:K-Abishekapuram Survey Details /சர்ேவ விவரம்: 173/2","Search Period /தேடுதல் காலம்: 22-Aug-1975 To 22-Aug-1975","Number of Entries: 3"])
     with open(ERROR_PDF, "rb") as f:
         err = f.read()
     sess = _FakeSession(open(good, "rb").read(), html_count=3, error_bytes=err, bad_prints=0)
@@ -117,19 +117,19 @@ def test_error_page_then_real_certificate_on_retry_is_saved(tmp_path, monkeypatc
     seq = [err, err, open(good, "rb").read()]
     sess.get = lambda url, **kw: _Resp(content=seq.pop(0))
     out = tmp_path / "EC_ok.pdf"
-    res = ECPortalClient.execute_ec_search(session=sess, output_pdf_path=str(out), **_SEARCH_KW)
+    res = ECPortalClient.execute_ec_search(session=sess, output_pdf_path=str(out), identify=False, **_SEARCH_KW)
     assert res["success"] is True and res["pdf_status"] == "CERTIFIED" and out.exists()
     assert ECEngineOrchestrator.classify_window_result(res)["outcome"] == "CERTIFIED"
 
 
-def test_split_only_when_html_count_reaches_200(tmp_path, monkeypatch):
+def test_split_only_when_html_count_exceeds_190(tmp_path, monkeypatch):
     monkeypatch.setattr(portal_mod.time, "sleep", lambda s: None)
     with open(ERROR_PDF, "rb") as f:
         err = f.read()
-    res = ECPortalClient.execute_ec_search(session=_FakeSession(err, html_count=212),
+    res = ECPortalClient.execute_ec_search(session=_FakeSession(err, html_count=191),
                                            output_pdf_path=str(tmp_path / "x.pdf"), **_SEARCH_KW)
-    assert res["split_needed"] is True and res["portal_record_count"] == 212
-    res = ECPortalClient.execute_ec_search(session=_FakeSession(err, html_count=199),
+    assert res["split_needed"] is True and res["portal_record_count"] == 191
+    res = ECPortalClient.execute_ec_search(session=_FakeSession(err, html_count=190),
                                            output_pdf_path=str(tmp_path / "y.pdf"), **_SEARCH_KW)
     assert res["split_needed"] is False
 
@@ -207,7 +207,7 @@ def test_run_with_failed_parent_window_is_not_exhaustive(tmp_path, monkeypatch):
     monkeypatch.setattr(orch_mod.time, "sleep", lambda s: None)
 
     ECEngineOrchestrator.run_for_engine_a_output(str(run), log_callback=lambda m: None)
-    plan_out = json.load(open(run / "ec_engine_full_trace" / "01_ec_search_matrix_plan.json", encoding="utf-8"))
+    plan_out = json.load(open(next((p for p in (run / "_debug" / "ec_engine_full_trace" / "01_ec_search_matrix_plan.json", run / "ec_engine_full_trace" / "01_ec_search_matrix_plan.json") if p.is_file())), encoding="utf-8"))
     assert plan_out["audit_status"] == "INCOMPLETE_UNRESOLVED_PARCEL"
     outcomes = {(o["job_id"], o["outcome"]) for o in plan_out["window_outcomes"]}
     assert ("JOB_01_TSLR", "NIL_VERIFIED") in outcomes

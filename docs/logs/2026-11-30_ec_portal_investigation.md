@@ -852,3 +852,97 @@ Playwright only as a print fallback):
 
 This is the live instance of open question 5 (certificate error pages
 at counts already below 200).
+
+
+## 14. Print request vs the browser, 190-record cap, and production-grade fetch (no live portal)
+
+Approved after the 16:50 IST 1579/2021 diagnosis (section 13), with two
+changes from the user: the window cap is **190 records** (one constant,
+`EC_OVERFLOW_THRESHOLD` in `engines/engine_b/ec_constants.py`), and a
+manual browser download of the same EC “comes smooth and fine every
+time,” so the `directPrintDwnLoad` “try after sometime” page was treated
+as **our request differing from the browser**, not as a down printer.
+
+No portal calls were made for this work. A first live test still needs
+the user’s approval.
+
+### 14.1 What the saved JS and result HTML show
+
+`printEC()` (inline in every saved search page; `generatePdf()` just
+calls it) does **not** navigate a full form POST. It:
+
+1. Sets `tmpltMstID=8400004`, `backUrl` back to the year-wise EC search,
+   `requestType=ApplicationRH`, `actionVal=directPrintDwnLoad`,
+   `screenId=700786` on `#EncumbranceCertificateForm`.
+2. Calls `updateContainer(url, $("#EncumbranceCertificateForm").serializeArray(), "pageContent")`
+   where the URL is `webHP?requestType=ApplicationRH&actionVal=directPrintDwnLoad&screenId=700786&_csrf=…`.
+   Fields go in the **POST body** (unlike a search, whose official JS puts
+   fields on the **query string** and sends an empty body).
+
+The search response is an **AJAX fragment**, not a full page. It does not
+contain `#EncumbranceCertificateForm` (that form stays on the parent
+page). It does inject hidden fields, especially a new **`appTransId`**
+(e.g. `671749366` on the 83-count 1579 window, `651894481` on the
+count-98 validation page, a different id on every search). Visible date
+and survey inputs in the fragment are **empty** and must not overwrite
+the filled parent-form values.
+
+The Print control a human clicks is
+`#divGeneratePdf a[onclick*="generatePdf"]`
+(“Click here to generate Encumbrance Certificate”).
+
+`updateContainer` itself is in an unsaved shared JS file, so its exact
+XHR headers were inferred from the official search XHR (which we already
+matched): `X-Requested-With: XMLHttpRequest`,
+`Content-Type: application/x-www-form-urlencoded; charset=UTF-8`,
+`Referer` = the EC search page, `Origin` = `https://tnreginet.gov.in`.
+A sanitized HAR of one manual search+print will confirm this.
+
+### 14.2 Differences found (our print vs the browser) and what we changed
+
+| # | Browser (printEC / saved HTML) | What we used to send | Fix |
+|---|-------------------------------|----------------------|-----|
+| 1 | `appTransId` is the **new id on the result page** (never `0`) | The original search payload, usually `appTransId=0` | Overlay result-state hidden fields (`appTransId`, `countNoRecords`, `loggedInGuest`, `validVillage`, …) onto the search payload before print. This is the most likely reason a browser print always worked and ours returned the error page. |
+| 2 | Empty date/survey fields in the fragment are **not** used; the parent form still holds the search values | We did not harvest the result, so this particular wipe did not happen — but a naive “serialize the fragment” would have wiped them | Allowlist: only overlay non-empty result-state hidden fields; never copy empty `txt_*` / `cmb_*` from the fragment. |
+| 3 | AJAX headers + `Referer` = EC search page | Print POST used the session default and **no Referer** | `print_ajax_headers()` now sets the same AJAX/Referer/Origin headers as a search. |
+| 4 | Template **8400004 only** (`8400003` is `previewPdfFun`, a different GET preview) | We retried the same window with template 8400003 when no `dwnLoadPdf` link appeared | Stopped the 8400003 fallback. |
+| 5 | Same session, immediately after the search, no new captcha | Print was in-session, but **any** print attempt (including a failure) forced a fresh captcha for the next search | Rotate the captcha only after a **successful** print or a real session rejection. Failed prints keep the session so we can retry. |
+| 6 | User waits, then clicks Print once | On a print error we **date-split** a window already ≤ the cap, burning the budget (the 16:50 run) | No date-split on print failure when count ≤ 190. Retry the same window with backoff 30s / 2m / 5m / 10m (5 attempts), then `PRINT_FAILED`. Resume retries that same window. |
+| 7 | One click, one download | Rejected print bytes were discarded | Saved under `_debug/rejected_prints/`. |
+| 8 | The human can see it is the right certificate | We accepted any authentic-looking PDF | After every save, `identify_ec_pdf` checks SRO, village(s), survey numbers and (when the header has a Search Period) the date range, and compares serials to `countNoRecords`. A mismatch is rejected and logged. Some genuine certificates have a blank Search Period (`- - -`); that is not treated as a date mismatch. |
+
+Still unknown without a HAR (see §14.5): whether `updateContainer` adds
+any extra header we did not infer, and whether the CSRF token in the
+query string must be exactly `getAjaxSecurityToken()` vs the form’s
+`_csrf` (they have been the same on every saved page we have).
+
+### 14.3 Production-grade behaviour now in the code
+
+- **Cap = 190** (`EC_OVERFLOW_THRESHOLD`; env `AI_LEGAL_EC_MAX_RECORDS`).
+  Download when count ≤ 190; split when count > 190.
+- **Fetch mode** `--fetch-mode direct|browser|auto` (desktop app control
+  too). `auto` = HTTP print first, Playwright fallback after print
+  failures. The browser path selects zone / district / SRO / village
+  **from the portal’s loaded option lists by value/code, never by
+  free-typing**; waits for AJAX/page load before the next click; types
+  survey numbers only into `#txt_SurveyNo` and clicks `#btn_AddSurvey`
+  (that control is not a dropdown); clicks the portal’s own generate
+  link; captcha stays as today (headed window if a human must type it).
+  **No live Playwright run was started.**
+- **Quiet `user.log`** (one line per window + end summary) at the run
+  root; **`_debug/debug.log`** for the full trace; the GUI buffer is
+  saved to `_debug/gui.log`.
+- **Layout:** `FINAL_OUTPUT/` on top; traces, downloads, rejected prints
+  under `_debug/`. Deeds are saved as `Deed_<doc>_<year>.pdf`, never as
+  `official_encumbrance_certificate.pdf`. Resume still reads the legacy
+  `ec_engine_full_trace/` folder.
+- **Request ledger** `output/ec_request_ledger.json`, Asia/Calcutta days,
+  counts session / getVillageDetails / search / print / download
+  separately, stops before 100.
+- **HAR sanitizer** `engines/engine_b/ec_har_sanitize.py` strips
+  cookies, CSRF, captcha and auth before anything is stored or
+  committed. Drop a manual capture in `D:\ai_legal_clean\_capture\`
+  (gitignored). See `_capture/README.md`.
+
+Tests: full suite **254 passed** (print payload, identity, ledger, HAR
+sanitizer, selectors, count-first no-split, 190 cap, app CLI).

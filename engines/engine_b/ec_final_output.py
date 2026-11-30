@@ -233,7 +233,7 @@ def _find_deeds(run_dir: str) -> List[Dict[str, str]]:
                 elif f.startswith("02_Parent_Deed") or "Parent_Deed" in f or f.startswith("02_PR"):
                     m = PR_DEED_RE.search(f) or DOC_YEAR_RE.search(f)
                     _add(path, "parent", *(m.group(1), m.group(2)) if m else ("", ""))
-                elif f == "official_encumbrance_certificate.pdf":
+                elif f == "official_encumbrance_certificate.pdf" or f.startswith("Deed_"):
                     folder = os.path.basename(root)
                     low = folder.lower()
                     if "not_an_ec" in low or "deed_document_copy" in low:

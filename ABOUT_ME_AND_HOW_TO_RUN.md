@@ -97,4 +97,4 @@ The production entry point is `run_scrutiny_pipeline.py` (Engines A, B and C und
 
 CLI flags the desktop form uses (do not invent others):
 
-`--doc` `--year` `--sro` `--sro_id` `--plot` `--ec-max-searches` `--resume_run` `--no_browser`
+`--doc` `--year` `--sro` `--sro_id` `--plot` `--ec-max-searches` `--ec-max-records` (default 190) `--fetch-mode direct|browser|auto` `--resume_run` `--no_browser`

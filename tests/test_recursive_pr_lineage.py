@@ -157,7 +157,9 @@ def test_retained_candidate_pdf_and_provenance(tmp_path, monkeypatch):
     # deterministic tie-break = cascade order; the choice is flagged, not hidden
     assert d["verification_status"] == "CITED_PR_GEOGRAPHY_UNCONFIRMED"
     folder = d["folder"]
-    with open(os.path.join(folder, "official_encumbrance_certificate.pdf"), "rb") as fh:
+    from ec_run_layout import find_deed_pdf
+    deed = find_deed_pdf(folder, "3086", "2007") or os.path.join(folder, "Deed_3086_2007.pdf")
+    with open(deed, "rb") as fh:
         assert d["sro_id"].encode() in fh.read(200)  # canonical PDF == retained candidate's PDF
     prov = json.load(open(os.path.join(folder, "03_lineage_resolution.json"), encoding="utf-8"))
     assert {e["sro_name"] for e in prov["candidate_evaluations"]} == {"Manachanallur", "Srirangam"}
@@ -165,7 +167,9 @@ def test_retained_candidate_pdf_and_provenance(tmp_path, monkeypatch):
     assert not glob.glob(os.path.join(folder, "_sro_candidates", "*.pdf"))
     assert glob.glob(os.path.join(folder, "_sro_candidates", "*.pdf.candidate"))
     baseline_pdfs = glob.glob(os.path.join(str(tmp_path), "deeds", "**", "*.pdf"), recursive=True)
-    assert all(os.path.basename(p) == "official_encumbrance_certificate.pdf" for p in baseline_pdfs)
+    assert all(os.path.basename(p).startswith("Deed_") or os.path.basename(p) == "official_encumbrance_certificate.pdf"
+               for p in baseline_pdfs)
+    assert any(os.path.basename(p) == "Deed_3086_2007.pdf" for p in baseline_pdfs)
 
 
 def test_same_sro_benchmark_behaviour_unchanged(tmp_path, monkeypatch):

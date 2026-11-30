@@ -28,6 +28,10 @@ from ec_date_splitter import ECDateSplitter
 from ec_master_merger import ECMasterMerger
 from ec_final_output import write_final_output
 from ec_portal_client import ECPortalClient, PortalDailyLimitError
+from ec_constants import overflow_threshold, normalize_fetch_mode, FETCH_MODE_DIRECT, FETCH_MODE_AUTO, FETCH_MODE_BROWSER
+from ec_run_layout import ensure_run_layout, existing_downloads_dir, rejected_prints_dir, debug_dir, user_log_path, debug_log_path, LEGACY_DEED_PDF_NAME
+from ec_request_ledger import RequestLedger, default_ledger_path
+from ec_user_log import RunLogger
 from ec_count_first import (
     ECCountFirstRunner,
     PLAN_FILENAME as EC_QUERY_PLAN_FILENAME,
@@ -135,13 +139,14 @@ class ECEngineOrchestrator:
         ec_max_searches: Optional[int] = None,
         ec_session_reuse: Optional[bool] = None,
         ec_count_first: Optional[bool] = None,
+        fetch_mode: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Runs the full EC Engine workflow using an Engine A PR lineage directory as input.
 
         Count-first mode (default; disable with ec_count_first=False or AI_LEGAL_EC_COUNT_FIRST=0):
         the planner's `union_queries` (ONE combined query per SRO with every deed survey + village)
-        are counted first and date-halved only while count > ec_max_records (default 200,
+        are counted first and date-halved only while count > ec_max_records (default 190,
         AI_LEGAL_EC_MAX_RECORDS). Final windows are saved to <run>/ec_query_plan.json and reused on
         rerun. Survey-wise jobs of an SRO covered by a union query are not searched again.
         """
@@ -159,12 +164,33 @@ class ECEngineOrchestrator:
         if not os.path.exists(engine_a_run_dir):
             raise FileNotFoundError(f"Run directory not found: {engine_a_run_dir}")
 
-        # Set up output directory
+        # Set up output directory: traces and downloads live under _debug/
+        layout = ensure_run_layout(engine_a_run_dir)
         if not output_base_dir:
-            output_base_dir = os.path.join(engine_a_run_dir, "ec_engine_full_trace")
+            output_base_dir = layout["trace"]
         os.makedirs(output_base_dir, exist_ok=True)
-        ec_downloads_dir = os.path.join(output_base_dir, "downloaded_ec_pdfs")
+        ec_downloads_dir = layout["downloads"]
+        # Resume of a pre-layout run still reads any leftover PDFs in the legacy folder.
+        legacy_dl = os.path.join(engine_a_run_dir, "ec_engine_full_trace", "downloaded_ec_pdfs")
+        if os.path.isdir(legacy_dl) and not os.listdir(ec_downloads_dir):
+            ec_downloads_dir = legacy_dl
         os.makedirs(ec_downloads_dir, exist_ok=True)
+        rejected_dir = layout["rejected_prints"]
+        try:
+            mode = normalize_fetch_mode(fetch_mode)
+        except ValueError as e_mode:
+            log(f"      [!] {e_mode}; falling back to auto.")
+            mode = FETCH_MODE_AUTO
+        repo_output = os.path.abspath(os.path.join(engine_a_run_dir, os.pardir))
+        ledger = RequestLedger(default_ledger_path(repo_output))
+        snap0 = ledger.snapshot()
+        log(f"  + Request ledger {snap0['day']}: used {snap0['total']}/{snap0['budget']} "
+            f"(session={snap0['session']} village={snap0['getVillageDetails']} search={snap0['search']} print={snap0['print']})")
+        run_logger = RunLogger(user_log_path(engine_a_run_dir), debug_log_path(engine_a_run_dir), also=log_callback)
+        def log(msg: str):
+            run_logger.debug(msg if isinstance(msg, str) else str(msg))
+        def user_log(msg: str):
+            run_logger.user(msg)
 
         # STAGE 1: PLAN SEARCH MATRIX
         log("\n[STAGE 1] Building Search Envelope & Multi-SRO Matrix...")
@@ -181,10 +207,12 @@ class ECEngineOrchestrator:
         log(f"  ==> Generated {plan['total_search_jobs']} Exhaustive Search Jobs.")
 
         plan_file = os.path.join(output_base_dir, "01_ec_search_matrix_plan.json")
+        legacy_plan_file = os.path.join(engine_a_run_dir, "ec_engine_full_trace", "01_ec_search_matrix_plan.json")
         prior_window_outcomes: List[Dict[str, Any]] = []
-        if os.path.isfile(plan_file):
+        prior_src = plan_file if os.path.isfile(plan_file) else (legacy_plan_file if os.path.isfile(legacy_plan_file) else "")
+        if prior_src:
             try:
-                with open(plan_file, "r", encoding="utf-8") as fp:
+                with open(prior_src, "r", encoding="utf-8") as fp:
                     prior_window_outcomes = list((json.load(fp) or {}).get("window_outcomes") or [])
             except Exception as e_prior:
                 log(f"  [!] Could not read previous window_outcomes: {e_prior}")
@@ -442,9 +470,16 @@ class ECEngineOrchestrator:
                 """Returns None on success, else a failure reason."""
                 for att in range(1, 4):
                     try:
+                        if not ledger.can_afford(1):
+                            EngineACore.mark_daily_limit()
+                            return "PORTAL_DAILY_LIMIT"
                         cf_state["session"] = ECPortalClient.create_session()
                         cf_state["ss"] = ECPortalClient.init_ec_session(cf_state["session"], log_callback=log)
                         session_stats["captcha_sessions"] += 1
+                        try:
+                            ledger.record("session")
+                        except Exception:
+                            pass
                         cf_state["fresh_needed"] = False
                         return None
                     except PortalDailyLimitError:
@@ -460,13 +495,24 @@ class ECEngineOrchestrator:
             def _make_search_fn(sro_info_q: Dict[str, str], items: List[Dict[str, str]]):
                 def _exec(start, end, out_pdf_path, print_attempts):
                     ss = cf_state["ss"]
+                    if not ledger.can_afford(1):
+                        EngineACore.mark_daily_limit()
+                        return ECPortalClient.daily_limit_result("request ledger budget")
+                    def _hook(cat, n=1, _led=ledger):
+                        try:
+                            snap = _led.record(cat, n)
+                            if snap["total"] >= snap["budget"]:
+                                EngineACore.mark_daily_limit()
+                        except Exception:
+                            pass
                     try:
                         return ECPortalClient.execute_ec_search(
                             session=cf_state["session"], auth_token=ss["auth_token"], csrf_token=ss["csrf_token"],
                             captcha_code=ss["captcha_code"], sro_info=sro_info_q, survey_items=items,
                             start_date=start, end_date=end, output_pdf_path=out_pdf_path,
                             base_form_fields=ss.get("base_form_fields"), log_callback=log,
-                            max_records=runner_threshold, print_attempts=print_attempts)
+                            max_records=runner_threshold, print_attempts=print_attempts,
+                            rejected_pdf_dir=rejected_dir, request_hook=_hook)
                     except Exception as e_x:
                         return {"success": False, "pdf_status": "SEARCH_FAILED", "error": str(e_x), "transient": False}
 
@@ -503,9 +549,13 @@ class ECEngineOrchestrator:
                             used += 1
                     if res.get("daily_limit"):
                         EngineACore.mark_daily_limit()
-                    # A certificate print ties the server-side report buffer to this session: next search
-                    # gets a fresh session. Pure count searches (overflow / nil) keep the session.
-                    cf_state["fresh_needed"] = not (res.get("split_needed") or res.get("overflow") or res.get("nil"))
+                    # Keep one captcha for a batch of counts. Rotate only after a *successful*
+                    # certificate print (the portal report buffer is tied to that session) or a
+                    # real session/captcha rejection. A failed print keeps the same session so
+                    # we can retry print without a new captcha.
+                    certified = res.get("pdf_status") == "CERTIFIED" and res.get("pdf_saved")
+                    rejected = bool(res.get("session_rejected"))
+                    cf_state["fresh_needed"] = bool(certified or rejected)
                     session_stats["searches"] += used
                     res["_searches_used"] = used
                     res["_session_mode"] = mode
@@ -516,8 +566,10 @@ class ECEngineOrchestrator:
             runner = ECCountFirstRunner(
                 search_fn=lambda **kw: None,  # replaced per batch below
                 threshold=runner_threshold, max_searches=ec_max_searches, plan_path=cf_plan_path,
-                pdf_dir=ec_downloads_dir, log_callback=log,
+                pdf_dir=ec_downloads_dir, log_callback=log, user_log=user_log,
                 is_daily_limited=lambda: EngineACore.DAILY_LIMIT_HIT, on_daily_limit=EngineACore.mark_daily_limit)
+            user_log(f"Count-first start  threshold={runner.threshold}  fetch_mode={mode}  budget_searches={runner.max_searches}  "
+                     f"requests_left_today={ledger.remaining()}")
             runner_threshold = runner.threshold
             log(f"  + Threshold: {runner.threshold} records/window | min span {runner.min_span_days}d | "
                 f"search budget {runner.max_searches} | session reuse {'ON' if session_reuse else 'OFF'} | plan: {cf_plan_path}")
@@ -1086,6 +1138,17 @@ class ECEngineOrchestrator:
             log(f"    [!] FINAL_OUTPUT could not be written: {e_fo}")
 
         log("========================================================================")
+        try:
+            snap = ledger.snapshot()
+            user_log("======= RUN SUMMARY =======")
+            user_log(f"Audit: {master_ledger.get('audit_status', 'UNKNOWN')}")
+            user_log(f"Windows: {len(window_outcomes)}  blockers: {len(master_ledger.get('audit_blockers') or [])}")
+            user_log(f"Unique transactions: {master_ledger.get('total_unique_transactions', 0)}")
+            user_log(f"Requests today: {snap['total']}/{snap['budget']} remaining={snap['remaining']}")
+            user_log(f"FINAL_OUTPUT: {os.path.join(engine_a_run_dir, 'FINAL_OUTPUT')}")
+            user_log("======= END SUMMARY =======")
+        except Exception:
+            pass
 
         return {
             "success": True,

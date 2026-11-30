@@ -169,8 +169,12 @@ def test_portal_client_max_records_and_count_only():
     s = _CountSession(150)
     res = ECPortalClient.execute_ec_search(session=s, count_only=True, **_KW)
     assert res["count_only"] and res["portal_record_count"] == 150 and not res["split_needed"] and s.posts == 2
-    res = ECPortalClient.execute_ec_search(session=_CountSession(212), **_KW)   # legacy default: >= 200
+    res = ECPortalClient.execute_ec_search(session=_CountSession(212), **_KW)   # default cap 190
     assert res["split_needed"] is True
+    res = ECPortalClient.execute_ec_search(session=_CountSession(190), count_only=True, **_KW)
+    assert res["count_only"] and res["portal_record_count"] == 190 and not res["split_needed"]
+    res = ECPortalClient.execute_ec_search(session=_CountSession(191), **_KW)
+    assert res["split_needed"] is True and res["portal_record_count"] == 191
 
 
 def test_min_span_overflow_is_marked(tmp_path):
@@ -211,11 +215,20 @@ def test_pdf_count_mismatch_makes_window_incomplete(tmp_path):
 
 
 # ------------------------------------------------------------------ 5. adaptive split + budget
-def test_error_page_below_threshold_splits_adaptively(tmp_path):
+def test_error_page_below_threshold_is_print_failed_no_split(tmp_path):
     portal = FakePortal(_dates(98), error_windows={("01-Jan-1975", "14-Nov-2026")})
     rec = _runner(tmp_path, portal).run_query(Q)
-    assert any(w["type"] == "ADAPTIVE_SPLIT_ON_ERROR_PAGE" and w["failed_at_count"] == 98 for w in rec["warnings"])
-    assert rec["status"] == "COMPLETE" and len(rec["windows"]) == 2
+    assert any(w["type"] == "PRINT_FAILED_NO_SPLIT" and w["failed_at_count"] == 98 for w in rec["warnings"])
+    assert not any(w.get("type") == "ADAPTIVE_SPLIT_ON_ERROR_PAGE" for w in rec["warnings"])
+    assert len(rec["windows"]) == 1
+    assert rec["windows"][0]["status"] == CF.PRINT_FAILED
+    assert rec["windows"][0]["search_count"] == 98
+    assert rec["status"] == "INCOMPLETE"
+    # A second run retries the same window (print-only resume: not treated as verified).
+    p2 = FakePortal(_dates(98))  # print now succeeds
+    rec2 = _runner(tmp_path, p2).run_query(Q)
+    assert rec2["windows"][0]["status"] == CF.CERTIFIED
+    assert rec2["windows"][0]["search_count"] == 98
 
 
 def test_search_budget_is_bounded(tmp_path):
@@ -378,13 +391,13 @@ def test_orchestrator_count_first_union_and_session_reuse(monkeypatch, tmp_path)
 
     def fake_exec(**kw):
         seen_items.append(len(kw["survey_items"]))
-        assert kw["max_records"] == 200
+        assert kw["max_records"] == 190
         return portal(kw["start_date"], kw["end_date"], kw["output_pdf_path"], kw["print_attempts"])
 
     monkeypatch.setattr(orch_mod, "ECCountFirstRunner", lambda **kw: ECCountFirstRunner(count_pdf_fn=lambda p: portal.pdf_counts.get(p), **kw))
     run, inits = _orch_env(monkeypatch, tmp_path, fake_exec, UNION_PLAN)
     ECEngineOrchestrator.run_for_engine_a_output(str(run), log_callback=lambda m: None)
-    out = json.load(open(run / "ec_engine_full_trace" / "01_ec_search_matrix_plan.json", encoding="utf-8"))
+    out = json.load(open(next((p for p in (run / "_debug" / "ec_engine_full_trace" / "01_ec_search_matrix_plan.json", run / "ec_engine_full_trace" / "01_ec_search_matrix_plan.json") if p.is_file())), encoding="utf-8"))
     assert os.path.exists(run / CF.PLAN_FILENAME)
     assert set(seen_items) == {2}                    # ONE query with both surveys
     outc = {o["job_id"]: o["outcome"] for o in out["window_outcomes"]}
@@ -410,7 +423,7 @@ def test_orchestrator_session_reuse_rejected_falls_back(monkeypatch, tmp_path):
     run, _ = _orch_env(monkeypatch, tmp_path, fake_exec, plan)
     # force reuse on the 2nd search: make the first search an overflow at the root
     ECEngineOrchestrator.run_for_engine_a_output(str(run), log_callback=lambda m: None, ec_max_records=100)
-    out = json.load(open(run / "ec_engine_full_trace" / "01_ec_search_matrix_plan.json", encoding="utf-8"))
+    out = json.load(open(next((p for p in (run / "_debug" / "ec_engine_full_trace" / "01_ec_search_matrix_plan.json", run / "ec_engine_full_trace" / "01_ec_search_matrix_plan.json") if p.is_file())), encoding="utf-8"))
     assert out["session_stats"]["reuse_rejected"] == 1
     assert out["audit_status"] == "VERIFIED_EXHAUSTIVE"
 
@@ -420,7 +433,12 @@ def test_orchestrator_daily_limit_marks_run(monkeypatch, tmp_path):
         return ECPortalClient.daily_limit_result("test")
     run, _ = _orch_env(monkeypatch, tmp_path, fake_exec, UNION_PLAN)
     res = ECEngineOrchestrator.run_for_engine_a_output(str(run), log_callback=lambda m: None)
-    out = json.load(open(run / "ec_engine_full_trace" / "01_ec_search_matrix_plan.json", encoding="utf-8"))
+    out = json.load(open(next((p for p in (run / "_debug" / "ec_engine_full_trace" / "01_ec_search_matrix_plan.json", run / "ec_engine_full_trace" / "01_ec_search_matrix_plan.json") if p.is_file())), encoding="utf-8"))
     assert out["audit_status"] == "PORTAL_DAILY_LIMIT" and out["portal_daily_limit"] is True
     assert not any(o["outcome"] == "NIL_VERIFIED" for o in out["window_outcomes"])
     assert EngineACore.DAILY_LIMIT_HIT is True
+
+
+def test_default_threshold_is_190():
+    assert CF.default_threshold() == 190
+    assert CF.ECCountFirstRunner(search_fn=lambda **k: {}).threshold == 190

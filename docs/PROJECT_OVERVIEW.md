@@ -114,17 +114,28 @@ certificate* downloads as possible.
    unlimited). **At most 3 villages per search**; extra villages are batched.
 3. **Count first**: POST the official search (`searchDocYearWise`) *without*
    generating a certificate PDF, and read `countNoRecords`.
-4. If the count is **200 or fewer**, download the official EC PDF for that
-   window, parse it, and keep the HTML first-page extract as supporting
-   evidence.
-5. If the count is **over 200**, bisect the date range and repeat (minimum
+4. If the count is **190 or fewer** (`EC_OVERFLOW_THRESHOLD`; override with
+   `--ec-max-records` / `AI_LEGAL_EC_MAX_RECORDS`), download the official
+   EC PDF for that window, identify it (SRO, villages, surveys, dates,
+   serials vs count), and keep the HTML first-page extract as supporting
+   evidence. The print POST now mirrors `printEC()`: it sends the result
+   page's `appTransId` in the body with AJAX headers. A print failure
+   retries the **same** window (backoff 30s / 2m / 5m / 10m) and is
+   never date-split. `--fetch-mode auto|direct|browser` selects HTTP
+   print, a Playwright click of the portal's own Print link, or auto
+   fallback.
+5. If the count is **over 190**, bisect the date range and repeat (minimum
    span 31 days). Do not download a certificate for an overflowing window.
 6. Combine downloaded certificates, dedupe records, and reconcile PDF /
    HTML counts against each window's `countNoRecords`. Any mismatch or
    undownloaded window is `NOT_CHECKED`, never "no encumbrance".
 7. Persist the split tree and every final window in `ec_query_plan.json`.
    A later `--resume_run` reuses Engine A output and already-verified
-   windows (`CERTIFIED` / `NIL_VERIFIED`) and continues the rest.
+   windows (`CERTIFIED` / `NIL_VERIFIED`) and retries `PRINT_FAILED`
+   windows without splitting them again. New runs write traces under
+   `_debug/`, `user.log` at the run root, and `FINAL_OUTPUT/` on top.
+   Deeds are saved as `Deed_<doc>_<year>.pdf`. Portal hits are counted
+   in a per-day request ledger (stop before 100).
 
 Legacy per-survey jobs (`MASTER_SRO_BATCH`, `PRIMARY_SURVEY`,
 `PARENT_SURVEY`, `LAYOUT_AUXILIARY`) are marked `COVERED_BY_UNION_QUERY`
@@ -238,5 +249,6 @@ Do not force-push this branch.
 
 ## Dated logs
 
+- [2026-11-30 — Print request vs the browser, 190-record cap, production-grade fetch (section 14)](logs/2026-11-30_ec_portal_investigation.md)
 - [2026-11-30 — 1579/2021 16:50 run diagnosis (no certified EC PDF; print failed, budget burned on splits)](logs/2026-11-30_1579_run_165050_diagnosis.md)
 - [2026-11-30 — EC portal investigation, validation, guard correction, 8396 count-first run](logs/2026-11-30_ec_portal_investigation.md)

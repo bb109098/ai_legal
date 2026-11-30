@@ -296,7 +296,7 @@ def test_leftover_tslr_shares_search_budget_and_opens_no_session(monkeypatch, tm
     monkeypatch.setattr(orch_mod.ECPortalClient, "execute_ec_search", classmethod(lambda cls, **kw: fake_exec(**kw)))
 
     ECEngineOrchestrator.run_for_engine_a_output(str(run), log_callback=lambda m: None, ec_max_searches=2, ec_max_records=200)
-    out = json.load(open(run / "ec_engine_full_trace" / "01_ec_search_matrix_plan.json", encoding="utf-8"))
+    out = json.load(open(next((p for p in (run / "_debug" / "ec_engine_full_trace" / "01_ec_search_matrix_plan.json", run / "ec_engine_full_trace" / "01_ec_search_matrix_plan.json") if p.is_file())), encoding="utf-8"))
     tslr = [o for o in out["window_outcomes"] if o.get("job_id") == "JOB_01_TSLR_WAJ_B2_TS19"]
     assert tslr, out["window_outcomes"]
     assert all(o.get("outcome") in ("NOT_EXECUTED", "FAILED") for o in tslr)
@@ -321,17 +321,19 @@ def test_leftover_tslr_already_verified_is_skipped_without_session(monkeypatch, 
         "union_queries": [],
     }
     run = tmp_path / "run"
-    trace = run / "ec_engine_full_trace"
+    trace = run / "_debug" / "ec_engine_full_trace"
+    # also leave a copy in the legacy location (resume of a pre-layout run)
+    (run / "ec_engine_full_trace").mkdir(parents=True)
     trace.mkdir(parents=True)
     (run / "deeds" / "01_Root").mkdir(parents=True)
     (run / "deeds" / "01_Root" / "02_pdf_detailed_extraction.json").write_text(json.dumps({"entries": []}))
-    (trace / "01_ec_search_matrix_plan.json").write_text(json.dumps({
-        "window_outcomes": [{
+    seed = {"window_outcomes": [{
             "job_id": "JOB_01_TSLR_WAJ_B2_TS19",
             "date_start": "01-Jan-1975", "date_end": "30-Nov-2026",
             "outcome": "NIL_VERIFIED",
-        }]
-    }), encoding="utf-8")
+        }]}
+    (trace / "01_ec_search_matrix_plan.json").write_text(json.dumps(seed), encoding="utf-8")
+    (run / "ec_engine_full_trace" / "01_ec_search_matrix_plan.json").write_text(json.dumps(seed), encoding="utf-8")
     inits = []
     monkeypatch.setattr(EngineACore, "DAILY_LIMIT_HIT", False)
     monkeypatch.setattr(orch_mod.time, "sleep", lambda s: None)

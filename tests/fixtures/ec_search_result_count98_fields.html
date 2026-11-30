@@ -1,0 +1,28 @@
+<input type="hidden" name="closed_office_flag" id="closed_office_flag" value="1">
+<input type="hidden" name="tmpltMstID" id="tmpltMstID" value="">
+<input type="hidden" name="previewFlagFrmCnfg" id="previewFlagFrmCnfg" value="true">
+<input type="hidden" name="landDocIndexId" id="landDocIndexId" value="">
+<input type="hidden" name="jsonString" id="jsonString" value= "">
+<input type="hidden" name="docCreateAppId" id="docCreateAppId" value="8400001">
+<input type="hidden" name="appTransId" id="appTransId" value='651894481'>
+<input type="hidden" name="isECValid" id="isECValid" value="N">
+<input type="hidden" name="backUrl" id="backUrl" value="">
+<input type="hidden" name="loggedInGuest" id="loggedInGuest" value="true">
+<input type="hidden" name="validVillage" id="validVillage" value="1">
+<input type="hidden" name="countNoRecords" id="countNoRecords" value="98"/>
+<input type="text" name="txt_PeriodStartDt" id="txt_PeriodStartDt" value="">
+<input type="text" name="txt_PeriodEndDt" id="txt_PeriodEndDt" value="">
+<input type="text" name="txt_SurveyNo" id="txt_SurveyNo" value="">
+<input type="text" name="txt_Captcha" id="txt_Captcha" value="">
+<select name="cmb_SroName" id="cmb_SroName"></select>
+<div id="divGeneratePdf">
+  <h3><a href="" onclick="generatePdf();"><b>Click here to generate Encumbrance Certificate</b></a></h3>
+</div>
+<form id="EncumbranceCertificateForm" name="EncumbranceCertificateForm" method="post" action="webHP?">
+  <select id="cmb_Zone" name="cmb_Zone"><option value="-1">Select</option><option value="20001">Trichy</option></select>
+  <select id="cmb_District" name="cmb_District"><option value="-1">Select</option><option value="20034">Trichy</option></select>
+  <select id="cmb_SroName" name="cmb_SroName"><option value="-1">Select</option><option value="20445:1">Trichy Joint 1</option></select>
+  <select id="cmb_Village" name="cmb_Village"><option value="-1">Select</option><option value="33045">K-Abishekapuram</option></select>
+  <input type="button" id="btn_AddSurvey" name="btn_AddSurvey" value="Add">
+  <input type="button" id="btn_SearchDoc" name="btn_SearchDoc" value="Search" onclick="searchDocDtlsYearWise()">
+</form>

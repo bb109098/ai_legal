@@ -74,6 +74,8 @@ def test_validate_and_build_command_for_8396_resume(sros, tmp_path):
     assert cmd[cmd.index("--resume_run") + 1] == str(resume.resolve())
     assert "--no_browser" in cmd
     assert "--plot" not in cmd  # omitted when blank
+    assert cmd[cmd.index("--fetch-mode") + 1] == "auto"
+    assert spec.fetch_mode == "auto"
 
 
 def test_plot_is_passed_only_when_set(sros):

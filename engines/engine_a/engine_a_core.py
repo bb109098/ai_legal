@@ -389,10 +389,21 @@ class EngineACore:
 
             if pdf_bytes:
                 os.makedirs(run_folder, exist_ok=True)
-                pdf_save_path = os.path.join(run_folder, "official_encumbrance_certificate.pdf")
+                # Never name a deed "official_encumbrance_certificate.pdf" — that label is reserved
+                # for a certified survey EC and confused every run folder (the 1579 deed was saved
+                # under that name five times).
+                doc_no = str(f_inputs.get("documentNo") or f_inputs.get("docNo") or "").strip()
+                year = str(f_inputs.get("year") or f_inputs.get("documentYear") or "").strip()
+                folder = os.path.basename(run_folder.rstrip("\\/"))
+                import re as _re
+                m = _re.search(r"Doc_(\d+)_(\d{4})", folder) or _re.search(r"(\d{1,7})[_/-](\d{4})", folder)
+                if not (doc_no and year) and m:
+                    doc_no, year = m.group(1), m.group(2)
+                name = f"Deed_{doc_no}_{year}.pdf" if doc_no and year else "deed.pdf"
+                pdf_save_path = os.path.join(run_folder, name)
                 with open(pdf_save_path, "wb") as f:
                     f.write(pdf_bytes)
-                _log(f"[+] Official Government EC PDF downloaded successfully: {pdf_save_path} ({len(pdf_bytes)} bytes)")
+                _log(f"[+] Deed PDF downloaded successfully: {pdf_save_path} ({len(pdf_bytes)} bytes)")
                 return pdf_save_path
             else:
                 _log("[-] Government portal did not return a valid PDF binary.")

@@ -2,6 +2,8 @@
 run_scrutiny_pipeline.py does, and provide a loader for the pre-fix (baseline) modules so
 regression tests can prove benchmark behaviour is unchanged."""
 import os
+# Tests must never wait for the live print backoff (30s / 2m / 5m / 10m).
+os.environ.setdefault("AI_LEGAL_EC_PRINT_BACKOFF_S", "0")
 import sys
 import subprocess
 import importlib.util

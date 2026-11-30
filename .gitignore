@@ -35,3 +35,9 @@ tests_and_sample_inputs/
 Thumbs.db
 Desktop.ini
 *.log
+
+# Manual HAR captures (may contain cookies / CSRF / captcha). Never commit raw files.
+_capture/*.har
+_capture/raw/
+_capture/**/*.har
+!_capture/README.md

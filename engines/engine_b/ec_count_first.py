@@ -6,15 +6,15 @@ Agreed design (user, Nov 2026):
      root deed + all PR deeds (+ layout / bare surveys). Villages go 3 per query (portal limit);
      survey rows per query are unlimited.
   2. Count first: search 01-Jan-1975 .. today WITHOUT a PDF and read countNoRecords.
-  3. While a window's count > threshold (default 200) halve the period and count each half.
+  3. While a window's count > threshold (default 190) halve the period and count each half.
      Only parts still > threshold recurse. Child counts must sum to the parent count (else a
      coverage warning). A window that cannot be halved below the minimum span is marked.
   4. Every final window is saved in ec_query_plan.json (villages, surveys, dates, count, status)
      and reused on rerun: verified windows are not searched again.
-  5. Per final window the certificate PDF is downloaded and its record count is checked against the
-     search count; a mismatch makes the window INCOMPLETE (never clear). A window <= threshold
-     whose certificate keeps coming back as the portal error page is split anyway (adaptive), with
-     the failing count logged. Total searches are bounded by a budget.
+  5. Per final window the certificate PDF is downloaded and identified (header + serial count).
+     A mismatch makes the window INCOMPLETE (never clear). A window already at or below the
+     threshold whose print fails is retried on the SAME window, then marked PRINT_FAILED —
+     it is never date-split. Total searches are bounded by a budget.
   6. 'Maximum Limit of 100 request' stops everything: PORTAL_DAILY_LIMIT, never "no records".
 
 The runner is transport-agnostic: `search_fn(start, end, out_pdf_path, print_attempts)` performs
@@ -29,6 +29,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ec_date_splitter import ECDateSplitter
+from ec_constants import overflow_threshold, PRINT_MAX_ATTEMPTS
 
 PLAN_FILENAME = "ec_query_plan.json"
 
@@ -39,6 +40,8 @@ SPLIT = "SPLIT"                              # internal node (count > threshold 
 INCOMPLETE_COUNT_MISMATCH = "INCOMPLETE_PDF_COUNT_MISMATCH"
 OVERFLOW_AT_MIN_SPAN = "OVERFLOW_AT_MIN_SPAN"
 PORTAL_ERROR = "PORTAL_ERROR_PAGE"
+PRINT_FAILED = "PRINT_FAILED"
+IDENTITY_MISMATCH = "IDENTITY_MISMATCH"
 PORTAL_DAILY_LIMIT = "PORTAL_DAILY_LIMIT"
 BUDGET_EXHAUSTED = "BUDGET_EXHAUSTED"
 FAILED = "FAILED"
@@ -53,7 +56,7 @@ def _env_int(name: str, default: int) -> int:
 
 
 def default_threshold() -> int:
-    return _env_int("AI_LEGAL_EC_MAX_RECORDS", 200)
+    return overflow_threshold()
 
 
 def default_max_searches() -> int:
@@ -294,9 +297,10 @@ class ECCountFirstRunner:
         pdf_dir: str = "",
         count_pdf_fn: Callable[[str], Optional[int]] = count_pdf_records,
         log_callback: Optional[Callable[[str], None]] = None,
-        error_print_attempts: int = 2,
+        error_print_attempts: int = PRINT_MAX_ATTEMPTS,
         is_daily_limited: Optional[Callable[[], bool]] = None,
         on_daily_limit: Optional[Callable[[], None]] = None,
+        user_log: Optional[Callable[[str], None]] = None,
     ):
         self.search_fn = search_fn
         self.threshold = int(threshold if threshold is not None else default_threshold())
@@ -306,6 +310,7 @@ class ECCountFirstRunner:
         self.pdf_dir = pdf_dir
         self.count_pdf_fn = count_pdf_fn
         self.log = log_callback or print
+        self.user_log = user_log or (lambda m: None)
         self.error_print_attempts = int(error_print_attempts)
         self._is_daily_limited = is_daily_limited or (lambda: False)
         self._on_daily_limit = on_daily_limit or (lambda: None)
@@ -432,6 +437,7 @@ class ECCountFirstRunner:
             self._leaf(rec, start, end, PORTAL_DAILY_LIMIT, reason="daily limit reached earlier in this run; not searched")
             return None
         if self.searches_used >= self.max_searches:
+            self.user_log(f"BUDGET_EXHAUSTED  {qid}  {start} .. {end}  (not searched)")
             self._leaf(rec, start, end, BUDGET_EXHAUSTED, reason=f"search budget {self.max_searches} exhausted; not searched")
             return None
 
@@ -459,10 +465,12 @@ class ECCountFirstRunner:
                 self._leaf(rec, start, end, OVERFLOW_AT_MIN_SPAN, count,
                            reason=f"count {count} > threshold {self.threshold} at minimum span {span} days")
                 return count
+            self.user_log(f"OVERFLOW  {qid}  {start} .. {end}  count={count}  — split")
             return self._split(rec, qid, start, end, done, depth, count, reason=f"count {count} > threshold {self.threshold}")
 
         if res.get("nil"):
             if res.get("count_field_present") and (count or 0) == 0:
+                self.user_log(f"NIL  {qid}  {start} .. {end}  count=0")
                 self._leaf(rec, start, end, NIL_VERIFIED, 0, reason="countNoRecords=0")
                 return 0
             self._leaf(rec, start, end, FAILED, count, reason="NIL_UNVERIFIED (count field not rendered)")
@@ -479,22 +487,33 @@ class ECCountFirstRunner:
             else:
                 n_pdf = n_raw
             if count is not None and n_pdf is not None and n_pdf == count:
-                self._leaf(rec, start, end, CERTIFIED, count, pdf_saved=pdf, pdf_record_count=n_pdf, reason="OK")
+                self.user_log(f"CERTIFIED  {qid}  {start} .. {end}  count={count}  {os.path.basename(pdf)}")
+                self._leaf(rec, start, end, CERTIFIED, count, pdf_saved=pdf, pdf_record_count=n_pdf,
+                           reason="OK", identity=res.get("identity") or {})
             else:
                 self.log(f"      [!] PDF record count {n_pdf} != search count {count} for {start}..{end}: window INCOMPLETE.")
+                self.user_log(f"COUNT_MISMATCH  {qid}  {start} .. {end}  pdf={n_pdf} search={count}")
                 self._leaf(rec, start, end, INCOMPLETE_COUNT_MISMATCH, count, pdf_saved=pdf, pdf_record_count=n_pdf,
                            reason=f"PDF has {n_pdf} record(s), search count {count}")
             return count
 
-        if res.get("transient") or res.get("pdf_status") in ("PORTAL_TRANSIENT_ERROR", "ERROR_PAGE"):
-            if span > self.min_span_days and count is not None and count > 0:
-                self.log(f"      [⇄] Certificate error page {self.error_print_attempts}x at count {count} (<= {self.threshold}); "
-                         f"adaptive split of {start}..{end}.")
-                rec["warnings"].append({"type": "ADAPTIVE_SPLIT_ON_ERROR_PAGE", "date_start": start, "date_end": end,
-                                        "failed_at_count": count, "threshold": self.threshold})
-                return self._split(rec, qid, start, end, done, depth, count, reason=f"error page at count {count}")
-            self._leaf(rec, start, end, PORTAL_ERROR, count,
-                       reason=f"certificate error page persisted (count {count}, span {span}d)")
+        if res.get("transient") or res.get("pdf_status") in (
+            "PORTAL_TRANSIENT_ERROR", "ERROR_PAGE", "PRINT_FAILED", "IDENTITY_MISMATCH"
+        ):
+            # Never date-split a window whose count is already within the cap: the print
+            # failed, the count did not overflow. Resume may retry print on this same window.
+            status = IDENTITY_MISMATCH if res.get("pdf_status") == "IDENTITY_MISMATCH" else PRINT_FAILED
+            reason = str(res.get("error") or res.get("pdf_status") or "print failed")
+            ident = res.get("identity") or {}
+            if ident.get("mismatches"):
+                reason = f"{reason}; identity {ident.get('reason')}"
+            self.log(f"      [!] Print failed for {start}..{end} at count {count} (<= {self.threshold}); "
+                     f"not splitting. Marking {status}.")
+            self.user_log(f"{status}  {qid}  {start} .. {end}  count={count}  {reason}")
+            rec["warnings"].append({"type": "PRINT_FAILED_NO_SPLIT", "date_start": start, "date_end": end,
+                                    "failed_at_count": count, "threshold": self.threshold, "status": status})
+            self._leaf(rec, start, end, status, count, reason=reason, identity=ident,
+                       print_meta=res.get("print_meta") or {})
             return count
 
         self._leaf(rec, start, end, FAILED, count, reason=str(res.get("pdf_status") or res.get("error") or "SEARCH_FAILED"))

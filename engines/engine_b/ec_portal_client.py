@@ -16,6 +16,11 @@ import re
 import json
 import time
 from datetime import datetime
+from ec_constants import (
+    overflow_threshold, print_backoffs, PRINT_MAX_ATTEMPTS as CONST_PRINT_MAX,
+    PRINT_TEMPLATE_ID,
+)
+from ec_print_payload import build_print_payload, build_print_url, print_ajax_headers, app_trans_id_is_usable
 from typing import Dict, List, Any, Optional, Tuple
 from urllib.parse import urlencode, quote
 import requests
@@ -557,8 +562,8 @@ class ECPortalClient:
 
     # Portal "busy" pages that are delivered as a (valid-looking) PDF instead of a certificate.
     # Certificate print/download retries for transient portal errors ("Please try after sometime").
-    PRINT_MAX_ATTEMPTS = 4
-    TRANSIENT_BACKOFF_S = (3, 6, 12)
+    PRINT_MAX_ATTEMPTS = CONST_PRINT_MAX
+    TRANSIENT_BACKOFF_S = print_backoffs() or (0,)
     EC_TRANSIENT_HTML_RE = re.compile(r'(?:Please\s*try\s*after\s*some\s*time|try\s*again\s*later)', re.I)
     EC_ERROR_PAGE_RE = re.compile(r'(?:Please\s*try\s*after\s*some\s*time|HTML_CONTENT|try\s*again\s*later)', re.I)
     EC_ERROR_COUNT_RE = re.compile(r'No\.?\s*Of\s*Records\s*:+\s*([0-9]+)', re.I)
@@ -572,7 +577,7 @@ class ECPortalClient:
     COUNT_VALUE_RE = re.compile(
         r'name=["\']countNoRecords["\'][^>]*value=["\'](\d+)["\']'
         r'|value=["\'](\d+)["\'][^>]*name=["\']countNoRecords["\']', re.I)
-    DEFAULT_MAX_RECORDS = 200
+    DEFAULT_MAX_RECORDS = overflow_threshold()  # 190
 
     @staticmethod
     def visible_captcha_error(html: str) -> Optional[str]:
@@ -919,11 +924,13 @@ class ECPortalClient:
         log_callback=None,
         max_records: Optional[int] = None,
         count_only: bool = False,
-        print_attempts: Optional[int] = None
+        print_attempts: Optional[int] = None,
+        rejected_pdf_dir: str = "",
+        request_hook=None,
+        identify: bool = True,
     ) -> Dict[str, Any]:
         """
-        max_records: overflow threshold (count > max_records => split_needed, no PDF). Default 200
-          (legacy rule: count >= 200 overflows). count_only=True returns right after the count is read.
+        max_records: overflow threshold (count > max_records => split_needed, no PDF). Default 190. count_only=True returns right after the count is read.
         print_attempts: certificate print/download attempts (default PRINT_MAX_ATTEMPTS).
         Submits searchDocYearWise to TNREGINET for the given SRO, villages, and survey numbers.
         Detects if email submission prompt appears (triggering binary date halving),
@@ -1055,6 +1062,11 @@ class ECPortalClient:
                 session, csrf_token, sro_info.get("sro_id") or "", village_ids, start_date, end_date,
                 is_revenue_village=False, timeout=20,
             )
+            if request_hook:
+                try:
+                    request_hook("getVillageDetails")
+                except Exception:
+                    pass
         except (ConnectionResetError, requests.exceptions.RequestException, Exception) as e_vd:
             log(f"      [!] getVillageDetails network error (not treated as nil): {e_vd}")
             return cls.village_details_rejected_result(str(e_vd))
@@ -1083,6 +1095,11 @@ class ECPortalClient:
                 else:
                     raise
 
+        if request_hook:
+            try:
+                request_hook("search")
+            except Exception:
+                pass
         if output_pdf_path:
             with open(output_pdf_path + ".search_resp.html", "w", encoding="utf-8") as f:
                 f.write(resp.text)
@@ -1132,7 +1149,7 @@ class ECPortalClient:
         # 3. Universal Overflow Evaluation (HTML countNoRecords / explicit overflow prompt only)
         is_overflow = False
         if max_records is None:
-            if rec_count >= cls.DEFAULT_MAX_RECORDS:
+            if rec_count > cls.DEFAULT_MAX_RECORDS:
                 is_overflow = True
         elif rec_count > int(max_records):
             is_overflow = True
@@ -1185,74 +1202,142 @@ class ECPortalClient:
                 "nil_evidence": nil_evidence,
             }
 
-        # 3. Trigger official PDF generation on portal (directPrintDwnLoad screenId=700786)
+        # 3. Trigger official PDF generation (mirror printEC(): serialize search
+        #    payload + result-state fields, POST body, AJAX headers, template 8400004).
         pdf_downloaded_path = None
         pdf_status = "NOT_GENERATED"
         pdf_inspection: Dict[str, Any] = {}
+        identity_info: Dict[str, Any] = {}
         n_print = int(print_attempts) if print_attempts else cls.PRINT_MAX_ATTEMPTS
+        backoffs = print_backoffs()
+        print_payload, print_meta = build_print_payload(payload, resp.text or "", is_ward_block=is_ward_block)
+        if print_meta.get("missing_app_trans_id"):
+            log("      [!] Search result had no usable appTransId; a browser print would have sent the id assigned on the result page.")
         for p_attempt in range(1, n_print + 1):
             try:
-                print_payload = list(payload)
-                update_or_add(print_payload, 'requestType', 'ApplicationRH')
-                update_or_add(print_payload, 'actionVal', 'directPrintDwnLoad')
-                update_or_add(print_payload, 'screenId', '700786')
-                # Primary Government portal template: 8400004 (770.91 pt width, fits cleanly in A4 Landscape)
-                update_or_add(print_payload, 'tmpltMstID', '8400004')
-                if is_ward_block:
-                    update_or_add(print_payload, 'backUrl', 'webHP?requestType=ApplicationRH&actionVal=openEncumbranceCertSearch&screenId=8400001&scenarioId=2&ECSrcJSP=searchWardBlockWise')
-                else:
-                    update_or_add(print_payload, 'backUrl', 'webHP?requestType=ApplicationRH&actionVal=openEncumbranceCertSearch&screenId=8400001&scenarioId=2&ECSrcJSP=SearchDocYearWise')
-                update_or_add(print_payload, '_csrf', csrf_token)
-
-                print_url = f"{cls.BASE_URL}?requestType=ApplicationRH&actionVal=directPrintDwnLoad&screenId=700786&_csrf={csrf_token}"
-                p_resp = session.post(print_url, data=print_payload, verify=False, timeout=45)
+                headers = print_ajax_headers(cls.EC_SEARCH_URL)
+                print_url = build_print_url(cls.BASE_URL, csrf_token)
+                if request_hook:
+                    try:
+                        request_hook("print")
+                    except Exception:
+                        pass
+                p_resp = session.post(print_url, data=print_payload, headers=headers, verify=False, timeout=120)
                 if cls.is_daily_limit_page(getattr(p_resp, "text", "")):
                     log("      [!] PORTAL DAILY LIMIT page on certificate print step. Stopping portal calls.")
                     out = cls.daily_limit_result("directPrintDwnLoad")
                     out["portal_record_count"] = rec_count
                     out["count_field_present"] = count_field_present
+                    out["print_meta"] = print_meta
                     return out
 
                 m_pdf = re.search(r'href=[\'"]([^\'"]*actionVal=dwnLoadPdf[^\'"]*)[\'"]', p_resp.text)
-                if not m_pdf:
-                    # Fallback to tmpltMstID 8400003 only if 8400004 is unavailable
-                    update_or_add(print_payload, 'tmpltMstID', '8400003')
-                    p_resp2 = session.post(print_url, data=print_payload, verify=False, timeout=45)
-                    m_pdf = re.search(r'href=[\'"]([^\'"]*actionVal=dwnLoadPdf[^\'"]*)[\'"]', p_resp2.text)
-                if not m_pdf:
-                    # Check original search response just in case
-                    m_pdf = re.search(r'href=[\'"]([^\'"]*actionVal=dwnLoadPdf[^\'"]*)[\'"]', resp.text)
+                # Do not fall back to template 8400003: printEC() never does (that id is previewPdfFun only).
 
                 if m_pdf:
                     pdf_rel = m_pdf.group(1).replace('&amp;', '&')
                     pdf_url = f"https://tnreginet.gov.in/portal/{pdf_rel}" if not pdf_rel.startswith('http') else pdf_rel
-                    log(f"      [✓] Acknowledgement received from TNREGINET: Official Government EC PDF ready at {pdf_url}")
-                    dl_resp = session.get(pdf_url, verify=False, timeout=60)
-                    if not bytes(getattr(dl_resp, "content", b"") or b"").startswith(b"%PDF") and cls.is_daily_limit_page(getattr(dl_resp, "content", b"")):
+                    log(f"      [✓] Acknowledgement received from TNREGINET: Official Government EC PDF ready.")
+                    if request_hook:
+                        try:
+                            request_hook("download")
+                        except Exception:
+                            pass
+                    dl_resp = session.get(pdf_url, headers={"Referer": cls.EC_SEARCH_URL}, verify=False, timeout=120)
+                    content = bytes(getattr(dl_resp, "content", b"") or b"")
+                    if not content.startswith(b"%PDF") and cls.is_daily_limit_page(content):
                         log("      [!] PORTAL DAILY LIMIT page on PDF download step. Stopping portal calls.")
                         out = cls.daily_limit_result("dwnLoadPdf")
                         out["portal_record_count"] = rec_count
                         out["count_field_present"] = count_field_present
                         return out
-                    pdf_inspection = cls.inspect_ec_pdf(dl_resp.content)
+                    pdf_inspection = cls.inspect_ec_pdf(content)
                     if pdf_inspection.get("authentic") and output_pdf_path:
                         with open(output_pdf_path, 'wb') as pf:
-                            pf.write(dl_resp.content)
+                            pf.write(content)
+                        if identify:
+                            try:
+                                from ec_pdf_identity import identify_ec_pdf
+                                villages = []
+                                surveys = []
+                                if survey_items:
+                                    villages = [str(s.get("village_name") or s.get("village_id") or "") for s in survey_items]
+                                    surveys = [
+                                        f"{s.get('survey_no','')}/{s.get('subdivision_no','')}".rstrip("/")
+                                        for s in survey_items
+                                    ]
+                                identity_info = identify_ec_pdf(
+                                    output_pdf_path,
+                                    sro_name=sro_info.get("sro_name") or "",
+                                    villages=villages,
+                                    surveys=surveys,
+                                    date_start=start_date,
+                                    date_end=end_date,
+                                    portal_count=rec_count,
+                                )
+                            except Exception as e_id:
+                                identity_info = {"ok": False, "reason": f"IDENTITY_CHECK_FAILED: {e_id}", "mismatches": ["CHECK_FAILED"]}
+                            if not identity_info.get("ok"):
+                                log(f"      [!] Downloaded PDF failed identity check ({identity_info.get('reason')}). Not kept as certified.")
+                                rej_dir = rejected_pdf_dir or (os.path.dirname(output_pdf_path) if output_pdf_path else "")
+                                if rej_dir:
+                                    os.makedirs(rej_dir, exist_ok=True)
+                                    rej = os.path.join(rej_dir, os.path.basename(output_pdf_path) + ".identity_fail.pdf")
+                                    try:
+                                        os.replace(output_pdf_path, rej)
+                                    except OSError:
+                                        with open(rej, "wb") as rf:
+                                            rf.write(content)
+                                pdf_status = "IDENTITY_MISMATCH"
+                                pdf_downloaded_path = None
+                                if p_attempt < n_print:
+                                    if backoffs:
+                                        time.sleep(backoffs[min(p_attempt - 1, len(backoffs) - 1)])
+                                    continue
+                                break
                         pdf_downloaded_path = output_pdf_path
                         pdf_status = "CERTIFIED"
-                        log(f"      [✓] Successfully downloaded raw government EC PDF ({len(dl_resp.content)} bytes, {pdf_inspection.get('pages')} pages) -> {output_pdf_path}")
+                        log(f"      [✓] Successfully downloaded raw government EC PDF ({len(content)} bytes, {pdf_inspection.get('pages')} pages) -> {output_pdf_path}")
                         break
                     err_cnt = pdf_inspection.get("error_record_count")
-                    # The "Please try after sometime ... No Of Records:: N" page is a TRANSIENT certificate
-                    # generator error. Its N is a stale template value (it reads 206 even for a single day),
-                    # so it is never used as a window count and never triggers date halving. The search
-                    # HTML countNoRecords above is the only authoritative count.
                     pdf_status = "PORTAL_TRANSIENT_ERROR" if pdf_inspection.get("reason") == "PORTAL_ERROR_PAGE" else "ERROR_PAGE"
-                    log(f"      [!] Portal returned a non-certificate PDF ({pdf_inspection.get('reason')}, {len(dl_resp.content)} bytes"
+                    # Save rejected print bytes for diagnosis (never as the Master EC).
+                    rej_dir = rejected_pdf_dir or (os.path.dirname(output_pdf_path) if output_pdf_path else "")
+                    if rej_dir and content:
+                        os.makedirs(rej_dir, exist_ok=True)
+                        rej = os.path.join(rej_dir, os.path.basename(output_pdf_path or "print") + f".reject_{p_attempt}.pdf")
+                        with open(rej, "wb") as rf:
+                            rf.write(content)
+                        log(f"      [i] Rejected print bytes saved under _debug ({len(content)} bytes).")
+                    log(f"      [!] Portal returned a non-certificate PDF ({pdf_inspection.get('reason')}, {len(content)} bytes"
                         f"{', error-page text says ' + str(err_cnt) + ' records (ignored; HTML count=' + str(rec_count) + ')' if err_cnt is not None else ''}). "
                         f"Not saved as an EC. Retrying same window (attempt {p_attempt}/{n_print}).")
                     if p_attempt < n_print:
-                        time.sleep(cls.TRANSIENT_BACKOFF_S[min(p_attempt - 1, len(cls.TRANSIENT_BACKOFF_S) - 1)])
+                        if backoffs:
+                            time.sleep(backoffs[min(p_attempt - 1, len(backoffs) - 1)])
+                        continue
+                else:
+                    # Maybe the POST itself returned a PDF body (unusual, but keep).
+                    content = bytes(getattr(p_resp, "content", b"") or b"")
+                    if content.startswith(b"%PDF"):
+                        pdf_inspection = cls.inspect_ec_pdf(content)
+                        if pdf_inspection.get("authentic") and output_pdf_path:
+                            with open(output_pdf_path, "wb") as pf:
+                                pf.write(content)
+                            pdf_downloaded_path = output_pdf_path
+                            pdf_status = "CERTIFIED"
+                            break
+                    pdf_status = "PORTAL_TRANSIENT_ERROR"
+                    log(f"      [!] directPrintDwnLoad returned no dwnLoadPdf link (attempt {p_attempt}/{n_print}).")
+                    rej_dir = rejected_pdf_dir or (os.path.dirname(output_pdf_path) if output_pdf_path else "")
+                    if rej_dir:
+                        os.makedirs(rej_dir, exist_ok=True)
+                        rej = os.path.join(rej_dir, os.path.basename(output_pdf_path or "print") + f".reject_{p_attempt}.html")
+                        with open(rej, "w", encoding="utf-8") as rf:
+                            rf.write(p_resp.text or "")
+                    if p_attempt < n_print:
+                        if backoffs:
+                            time.sleep(backoffs[min(p_attempt - 1, len(backoffs) - 1)])
                         continue
                 break
             except (ConnectionResetError, requests.exceptions.RequestException, Exception) as e_print:
@@ -1261,6 +1346,9 @@ class ECPortalClient:
                     time.sleep(2 * p_attempt)
                 else:
                     log(f"      [!] directPrintDwnLoad ended: {e_print}")
+
+        if pdf_status in ("PORTAL_TRANSIENT_ERROR", "ERROR_PAGE") and not pdf_downloaded_path:
+            pdf_status = "PRINT_FAILED" if pdf_status else "PRINT_FAILED"
 
         # 4. Helper to parse records from HTML soup
         def _extract_page_records(soup_obj):
@@ -1323,20 +1411,24 @@ class ECPortalClient:
             with open(records_json_path, 'w', encoding='utf-8') as f:
                 json.dump(all_records, f, indent=2, ensure_ascii=False)
 
-        if pdf_status == "PORTAL_TRANSIENT_ERROR":
+        if pdf_status in ("PORTAL_TRANSIENT_ERROR", "ERROR_PAGE", "PRINT_FAILED", "IDENTITY_MISMATCH"):
+            if pdf_status in ("PORTAL_TRANSIENT_ERROR", "ERROR_PAGE"):
+                pdf_status = "PRINT_FAILED"
             return {
                 "success": False,
                 "overflow": False,
                 "split_needed": False,
                 "nil": False,
                 "transient": True,
-                "error": f"Portal transient error ('Please try after sometime') persisted after {n_print} certificate attempts",
+                "error": f"Certificate print failed after {n_print} attempt(s) ({pdf_status})",
                 "entries_found": len(all_records),
                 "records": all_records,
                 "records_json": records_json_path,
                 "pdf_saved": None,
                 "pdf_status": pdf_status,
                 "pdf_inspection": pdf_inspection,
+                "identity": identity_info,
+                "print_meta": print_meta,
                 "portal_record_count": rec_count,
                 "count_field_present": count_field_present
             }
@@ -1351,6 +1443,8 @@ class ECPortalClient:
             "pdf_saved": pdf_downloaded_path,
             "pdf_status": pdf_status,
             "pdf_inspection": pdf_inspection,
+            "identity": identity_info,
+            "print_meta": print_meta,
             "portal_record_count": rec_count,
             "count_field_present": count_field_present
         }

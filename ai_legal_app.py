@@ -61,6 +61,7 @@ class RunSpec:
     resume_run: str = ""
     no_browser: bool = True
     repo_root: str = ""
+    fetch_mode: str = "auto"
 
 
 def load_sro_directory(root: Optional[Path] = None) -> List[SroEntry]:
@@ -167,6 +168,7 @@ def validate_inputs(
     max_searches: Any = DEFAULT_MAX_SEARCHES,
     resume_run: str = "",
     directory: Optional[Sequence[SroEntry]] = None,
+    fetch_mode: str = "auto",
 ) -> Tuple[List[str], Optional[RunSpec]]:
     """Return (errors, spec). spec is None when validation fails."""
     errors: List[str] = []
@@ -198,6 +200,11 @@ def validate_inputs(
         errors.append("Max EC searches must be a whole number of 1 or more (default 30).")
         ms_int = DEFAULT_MAX_SEARCHES
 
+    mode = (fetch_mode or "auto").strip().lower()
+    if mode not in ("direct", "browser", "auto"):
+        errors.append("Fetch mode must be direct, browser, or auto.")
+        mode = "auto"
+
     if resume_run and not Path(resume_run).is_dir():
         errors.append(f"Resume folder does not exist: {resume_run}")
 
@@ -214,6 +221,7 @@ def validate_inputs(
         resume_run=str(Path(resume_run).resolve()) if resume_run else "",
         no_browser=True,
         repo_root=str(REPO_ROOT),
+        fetch_mode=mode,
     )
 
 
@@ -248,6 +256,10 @@ def build_command(spec: RunSpec, python_exe: Optional[str] = None, repo_root: Op
         cmd.extend(["--resume_run", spec.resume_run])
     if spec.no_browser:
         cmd.append("--no_browser")
+    if spec.fetch_mode and spec.fetch_mode != "auto":
+        cmd.extend(["--fetch-mode", spec.fetch_mode])
+    elif spec.fetch_mode:
+        cmd.extend(["--fetch-mode", "auto"])
     return cmd
 
 
@@ -346,6 +358,11 @@ def _build_window() -> "AiLegalApp":
             ttk.Label(frm, text="Max EC searches").grid(row=5, column=0, sticky="e", **pad)
             self.max_var = tk.StringVar(value=str(DEFAULT_MAX_SEARCHES))
             ttk.Entry(frm, textvariable=self.max_var, width=10).grid(row=5, column=1, sticky="w", **pad)
+            ttk.Label(frm, text="Fetch mode").grid(row=5, column=2, sticky="e", **pad)
+            self.fetch_var = tk.StringVar(value="auto")
+            self.fetch_combo = ttk.Combobox(frm, textvariable=self.fetch_var, width=12, state="readonly",
+                                            values=("auto", "direct", "browser"))
+            self.fetch_combo.grid(row=5, column=3, sticky="w", **pad)
             ttk.Label(frm, text="daily portal budget cap (default 30)").grid(row=5, column=2, columnspan=2, sticky="w", **pad)
 
             ttk.Label(frm, text="Resume existing run").grid(row=6, column=0, sticky="e", **pad)
@@ -449,6 +466,7 @@ def _build_window() -> "AiLegalApp":
                 self.max_var.get(),
                 self.resume_var.get(),
                 directory=self.sros,
+                fetch_mode=self.fetch_var.get(),
             )
             if errors or spec is None:
                 messagebox.showerror("Check the form", "\n".join(errors))
@@ -520,10 +538,28 @@ def _build_window() -> "AiLegalApp":
             self._append_log(f"\n--- exit {code} ---\n")
             if opened:
                 self._append_log(f"Output: {opened}\n")
+            self._persist_gui_log()
             self.run_btn.configure(state="normal")
             self.stop_btn.configure(state="disabled")
             self.open_btn.configure(state="normal" if self.run_dir else "disabled")
             self.proc = None
+
+        def _persist_gui_log(self) -> None:
+            """Save the GUI buffer into the run folder so the live log is not lost."""
+            if not self.run_dir or not self._log_lines:
+                return
+            try:
+                debug = os.path.join(self.run_dir, "_debug")
+                os.makedirs(debug, exist_ok=True)
+                gui_path = os.path.join(debug, "gui.log")
+                with open(gui_path, "w", encoding="utf-8") as fh:
+                    fh.write("".join(self._log_lines))
+                user_path = os.path.join(self.run_dir, "user.log")
+                if not os.path.isfile(user_path):
+                    with open(user_path, "w", encoding="utf-8") as fh:
+                        fh.write("".join(self._log_lines))
+            except OSError:
+                pass
 
         def _on_stop(self) -> None:
             proc = self.proc
@@ -593,8 +629,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         p.add_argument("--plot", default="")
         p.add_argument("--ec-max-searches", default=str(DEFAULT_MAX_SEARCHES))
         p.add_argument("--resume_run", "--resume-run", dest="resume_run", default="")
+        p.add_argument("--fetch-mode", dest="fetch_mode", default="auto")
         ns, _rest = p.parse_known_args(args[1:])
-        errors, spec = validate_inputs(ns.doc, ns.year, ns.sro, ns.plot, ns.ec_max_searches, ns.resume_run)
+        errors, spec = validate_inputs(ns.doc, ns.year, ns.sro, ns.plot, ns.ec_max_searches, ns.resume_run,
+                                       fetch_mode=ns.fetch_mode)
         if errors or spec is None:
             print("VALIDATION_FAILED", file=sys.stderr)
             for e in errors:

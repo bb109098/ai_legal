@@ -95,7 +95,11 @@ Example:
     parser.add_argument("--no_browser", action="store_true", help="Do not auto-open HTML dossier in browser")
     # Engine B count-first EC fetch
     parser.add_argument("--ec-max-records", "--ec_max_records", dest="ec_max_records", type=int, default=None,
-                        help="Max records per EC window before the period is halved (default 200; env AI_LEGAL_EC_MAX_RECORDS)")
+                        help="Max records per EC window before the period is halved (default 190; env AI_LEGAL_EC_MAX_RECORDS)")
+    parser.add_argument("--fetch-mode", dest="fetch_mode", default="auto",
+                        choices=["direct", "browser", "auto"],
+                        help="EC fetch transport: direct (HTTP printEC), browser (Playwright clicks the portal Print link), "
+                             "or auto (direct, then browser fallback after print failures). Default auto.")
     parser.add_argument("--ec-max-searches", "--ec_max_searches", dest="ec_max_searches", type=int, default=None,
                         help="Hard budget of EC searches for the count-first queries (default 60; env AI_LEGAL_EC_MAX_SEARCHES)")
     parser.add_argument("--ec-no-session-reuse", "--ec_no_session_reuse", dest="ec_no_session_reuse", action="store_true",
@@ -292,6 +296,7 @@ Example:
         ec_max_searches=args.ec_max_searches,
         ec_session_reuse=False if args.ec_no_session_reuse else None,
         ec_count_first=False if args.ec_legacy else None,
+        fetch_mode=args.fetch_mode,
     )
 
     # =========================================================================

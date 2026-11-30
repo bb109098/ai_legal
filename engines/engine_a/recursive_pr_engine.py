@@ -219,7 +219,7 @@ class RecursivePREngine:
             curr_deed_folder = os.path.join(deeds_dir, deed_folder_name) if deeds_dir else ""
             if curr_deed_folder:
                 os.makedirs(curr_deed_folder, exist_ok=True)
-            canonical_pdf = os.path.join(curr_deed_folder, "official_encumbrance_certificate.pdf") if curr_deed_folder else ""
+            canonical_pdf = os.path.join(curr_deed_folder, f"Deed_{curr_doc}_{curr_year}.pdf") if curr_deed_folder else ""
 
             for cand_idx, sro_cand in enumerate(candidate_sros):
                 c_sid = sro_cand.get("sro_id")
@@ -342,6 +342,12 @@ class RecursivePREngine:
                         shutil.copyfile(best["pdf_copy"], canonical_pdf)
                         resolved_deed_data["official_pdf_saved"] = canonical_pdf
                         canonical_pdf_owner = best["cascade_index"]
+                        legacy = os.path.join(curr_deed_folder, "official_encumbrance_certificate.pdf")
+                        if os.path.isfile(legacy) and os.path.abspath(legacy) != os.path.abspath(canonical_pdf):
+                            try:
+                                os.remove(legacy)
+                            except OSError:
+                                pass
                     except OSError as e_cp:
                         _log(f"  [!] Could not restore retained candidate PDF: {e_cp}")
                 elif canonical_pdf_owner != best["cascade_index"]:
