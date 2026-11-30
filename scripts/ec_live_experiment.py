@@ -91,17 +91,27 @@ def expected_outcomes(window_a: dict, window_b: dict) -> Dict[str, Any]:
             "0_control": {
                 "budget": STEP_BUDGETS[0],
                 "action": (
-                    "Fresh session. One search of window A (known count "
-                    f"{window_a['count']}, {window_a['start']} .. {window_a['end']}), "
-                    "then print immediately (optimistic first-contact path)."
+                    "Health probe first (portal GET; 'try after sometime' is "
+                    "INCONCLUSIVE_PORTAL_BUSY — stop, do not treat as session evidence). "
+                    "Then a fresh session: one search of window A (1579, "
+                    f"{window_a['start']} .. {window_a['end']}, known count "
+                    f"{window_a['count']} of 206 in the full period), "
+                    "then print immediately (optimistic first-contact path). "
+                    "Record the PDF header Search Period / Data Availability Period "
+                    "and the min/max registration dates of all entries."
                 ),
                 "expect": (
-                    "Authentic EC PDF whose identity matches window A and whose "
-                    f"unique serials equal the known count {window_a['count']}. "
-                    "A PDF with *more* entries than the known count is "
-                    "PDF_EXCEEDS_COUNT (anomaly). Any print failure, error-page "
-                    "PDF, daily-limit page, or budget overrun is an anomaly. "
-                    "If this step fails, stop — later steps cannot be interpreted."
+                    f"If the PDF has only the {window_a['count']} in-window entries "
+                    "and no extras, the print respected the window "
+                    "(WINDOW_RESPECTED; Job 05 was likely a payload issue of that era). "
+                    "If it has later extras, the print ignores the window "
+                    "(PRINT_IGNORES_WINDOW): run steps 1-2 but SKIP the full 1579 run. "
+                    f"Certify the control on in-window unique == {window_a['count']}; "
+                    "out-of-window extras are a scoping finding, not PDF_EXCEEDS_COUNT. "
+                    "In-window unique > known count is PDF_EXCEEDS_COUNT (anomaly). "
+                    "'Try after sometime' is INCONCLUSIVE_PORTAL_BUSY (reschedule; "
+                    "not session evidence). Daily-limit, error-page, or budget overrun "
+                    "is an anomaly. If the control cannot be interpreted, stop."
                 ),
             },
             "1_session": {
@@ -140,17 +150,22 @@ def expected_outcomes(window_a: dict, window_b: dict) -> Dict[str, Any]:
             "3_full_1579": {
                 "budget": STEP_BUDGETS[3],
                 "action": (
-                    "Only if steps 1 and 2 behaved sensibly: a fresh end-to-end "
-                    "1579/2021 Trichy Joint 1 count-first run "
-                    "(--fetch-mode direct). Do not resume the 16:50 or 17:36 folders."
+                    "Only if step 0 found WINDOW_RESPECTED and steps 1 and 2 "
+                    "behaved sensibly: a fresh end-to-end 1579/2021 Trichy Joint 1 "
+                    "count-first run (--fetch-mode direct). Do not resume the "
+                    "16:50 or 17:36 folders. Skip this step if step 0 found "
+                    "PRINT_IGNORES_WINDOW (the two-phase design would not shrink "
+                    "certificates)."
                 ),
                 "expect": (
                     "Expected hits: 3 count searches + 2 download searches + 2 "
                     "prints (first contact overflows at 206 and is reused as the "
                     "Phase 1 root), plus 1 count session and 2 download sessions. "
                     "Known-deed recall must find 1579/2021 and 2776/1983. "
-                    "A PDF_EXCEEDS_COUNT or CONTRADICTED_NIL is an anomaly. "
-                    "Do not start this step if 1 or 2 failed or were inconclusive."
+                    "A PDF_EXCEEDS_COUNT (in-window unique > count) or "
+                    "CONTRADICTED_NIL is an anomaly. Do not start this step if "
+                    "step 0 showed the print ignoring the window, or if 1 or 2 "
+                    "failed or were inconclusive."
                 ),
             },
         },
@@ -301,6 +316,25 @@ class Experiment:
         self.write_summary()
         return 2
 
+    def inconclusive(self, step: int, name: str, reason: str, detail: Optional[dict] = None, sanitised: Optional[str] = None) -> int:
+        """Portal busy / 'try after sometime' — not session evidence. Reschedule."""
+        detail = dict(detail or {})
+        detail["inconclusive"] = reason
+        self.record_step(step, name, "INCONCLUSIVE_PORTAL_BUSY", detail, sanitised)
+        self.stopped_at = f"step {step} ({name}): INCONCLUSIVE_PORTAL_BUSY: {reason}"
+        print(f"INCONCLUSIVE_PORTAL_BUSY at step {step} ({name}): {reason}", file=sys.stderr)
+        self.write_summary()
+        return 3
+
+    @staticmethod
+    def _is_portal_busy(res: Optional[dict]) -> bool:
+        if not res:
+            return False
+        if res.get("transient"):
+            return True
+        blob = " ".join(str(res.get(k) or "") for k in ("pdf_status", "error", "reason", "message"))
+        return "try after sometime" in blob.lower() or res.get("pdf_status") == "PORTAL_TRANSIENT_ERROR"
+
     def write_summary(self) -> None:
         summary = {
             "generated_at": now_iso(),
@@ -348,6 +382,8 @@ class Experiment:
         self.sleep_jitter()
         session = Client.create_session()
         health = Client.health_get(session, log_callback=log)
+        if health.get("transient") or self._is_portal_busy(health):
+            raise RuntimeError(f"try after sometime (portal busy): {health}")
         if not health.get("ok"):
             raise RuntimeError(f"Portal health GET failed: {health}")
         ss = Client.init_ec_session(session, log_callback=log, max_attempts=3)
@@ -447,18 +483,64 @@ class Experiment:
         return {"success": True, "pdf_saved": out_pdf, "pdf_status": "PRINTED",
                 "print_meta": print_meta, "inspection": insp}
 
+    def health_probe(self, log=None) -> int:
+        """Cheap portal GET before step 0. Busy => INCONCLUSIVE_PORTAL_BUSY."""
+        log = log or (lambda m: print(m))
+        Client = self.ECPortalClient
+        try:
+            session = Client.create_session()
+            health = Client.health_get(session, log_callback=log)
+        except Exception as e:
+            return self.inconclusive(0, "control", f"health probe failed: {e}", {"trace": traceback.format_exc()})
+        if self._is_portal_busy(health) or health.get("transient"):
+            return self.inconclusive(0, "control", "health probe: try after sometime (portal busy)", {"health": health})
+        if not health.get("ok"):
+            return self.inconclusive(0, "control", f"health probe failed: {health}", {"health": health})
+        self._health = health
+        log(f"Health probe ok: {health}")
+        return 0
+
     def _identify(self, pdf, start, end, expected_count):
-        from ec_pdf_identity import identify_ec_pdf
-        from ec_count_first import count_pdf_records, PDF_EXCEEDS_COUNT
+        from ec_pdf_identity import identify_ec_pdf, parse_ec_header, extract_header_text
+        from ec_count_first import count_pdf_records
+        from ec_pdf_guards import classify_pdf_window
         ident = identify_ec_pdf(
             pdf, sro_name=SRO_NAME, villages=VILLAGES, surveys=SURVEYS,
             date_start=start, date_end=end, portal_count=expected_count,
         )
         counts = count_pdf_records(pdf) or {}
+        window = {}
+        try:
+            window = classify_pdf_window(pdf, start, end) or {}
+        except Exception:
+            window = ident.get("window_counts") or {}
+        header = ident.get("header") or {}
+        try:
+            raw = extract_header_text(pdf)
+            header = parse_ec_header(raw) or header
+            header_raw_period = None
+            if raw:
+                import re as _re
+                m = _re.search(r"Search Period\s*/[^\n:：]*[:：]\s*([^\n]+)", raw, _re.I)
+                header_raw_period = m.group(1).strip() if m else None
+                header["search_period_raw"] = header.get("search_period_raw") or header_raw_period
+        except Exception:
+            header_raw_period = None
+        in_win = window.get("in_window_unique")
+        out_win = window.get("out_window_unique") or 0
         unique = counts.get("unique")
-        reported = max(x for x in (unique, counts.get("property_rows"), counts.get("rows"), counts.get("entries")) if isinstance(x, int)) if counts else None
-        exceeds = isinstance(reported, int) and isinstance(expected_count, int) and reported > expected_count
-        return ident, counts, reported, exceeds
+        compare = in_win if isinstance(in_win, int) else unique
+        exceeds = isinstance(compare, int) and isinstance(expected_count, int) and compare > expected_count
+        scope = {
+            "header_search_period": header.get("search_period"),
+            "header_search_period_raw": header.get("search_period_raw"),
+            "min_reg_date": window.get("min_reg_date"),
+            "max_reg_date": window.get("max_reg_date"),
+            "in_window_unique": in_win,
+            "out_window_unique": out_win,
+            "date_sorted": window.get("date_sorted"),
+        }
+        return ident, counts, compare, exceeds, scope, window
 
     # ----- steps --------------------------------------------------------------
     def step0(self) -> int:
@@ -470,6 +552,9 @@ class Experiment:
             return 0
         log = lambda m: print(m)
         self._mark_step_start(0)
+        rc = self.health_probe(log)
+        if rc:
+            return rc
         try:
             session, ss = self._new_session(log)
             sro_info, items, matched = self._survey_items(session, ss, log)
@@ -477,36 +562,59 @@ class Experiment:
             res = self._search(session, ss, sro_info, items, a["start"], a["end"], out_pdf, log,
                                count_only=False, print_attempts=1)
         except Exception as e:
+            if "try after sometime" in str(e).lower() or "transient" in str(e).lower():
+                return self.inconclusive(0, name, f"try after sometime: {e}", {"trace": traceback.format_exc()})
             return self.fail(0, name, f"control search/print raised: {e}", {"trace": traceback.format_exc()})
+        if self._is_portal_busy(res):
+            return self.inconclusive(0, name, "try after sometime during control search/print",
+                                     {"res_status": res.get("pdf_status"), "error": res.get("error")})
         if res.get("daily_limit"):
             return self.fail(0, name, "daily-limit page on control", {"res_status": res.get("pdf_status")})
         pdf = res.get("pdf_saved")
         if not res.get("success") or not pdf or not os.path.exists(pdf):
             return self.fail(0, name, f"control print failed: {res.get('pdf_status') or res.get('error')}",
                              {"portal_record_count": res.get("portal_record_count"), "pdf_status": res.get("pdf_status")})
-        ident, counts, reported, exceeds = self._identify(pdf, a["start"], a["end"], a["count"])
+        ident, counts, compare, exceeds, scope, window = self._identify(pdf, a["start"], a["end"], a["count"])
         portal_c = res.get("portal_record_count")
+        print_meta = res.get("print_meta") or {}
+        detail = {
+            "portal_record_count": portal_c, "pdf": pdf, "identity": ident, "counts": counts,
+            "scope": scope, "window_counts": window, "print_meta": {
+                k: print_meta.get(k) for k in ("txt_PeriodStartDt", "txt_PeriodEndDt", "app_trans_id", "count_no_records")
+            },
+            "step_hits": self._step_hits(),
+        }
         if portal_c is not None and int(portal_c) != int(a["count"]):
             return self.fail(0, name,
                              f"portal count {portal_c} != known saved count {a['count']}",
-                             {"ident": ident, "counts": counts, "portal": portal_c})
+                             detail)
         if exceeds:
             return self.fail(0, name,
-                             f"PDF_EXCEEDS_COUNT: PDF reported {reported}, known/portal count {a['count']}",
-                             {"ident": ident, "counts": counts})
-        if ident.get("mismatches") and "COUNT" in (ident.get("mismatches") or []) and not ident.get("ok"):
-            # COUNT mismatch against known 83 is an anomaly for the control.
-            if ident.get("serials", {}).get("unique") != a["count"]:
-                return self.fail(0, name, f"identity COUNT mismatch: {ident.get('reason')}",
-                                 {"ident": ident, "counts": counts})
+                             f"PDF_EXCEEDS_COUNT: {compare} in-window > known/portal count {a['count']}",
+                             detail)
+        in_win = scope.get("in_window_unique")
+        out_win = int(scope.get("out_window_unique") or 0)
+        if isinstance(in_win, int) and in_win != int(a["count"]):
+            return self.fail(0, name, f"in-window unique {in_win} != known count {a['count']}", detail)
+        # Scoping decision (the point of this control window).
+        if out_win == 0 and (in_win == a["count"] or (in_win is None and (counts.get("unique") == a["count"]))):
+            finding = "WINDOW_RESPECTED"
+        elif out_win > 0 and (in_win == a["count"] or in_win is None):
+            finding = "PRINT_IGNORES_WINDOW"
+        else:
+            finding = "INCONCLUSIVE_SCOPE"
+        detail["finding"] = finding
         over = self._over_step_budget(0)
         if over:
-            return self.fail(0, name, over, {"portal_record_count": portal_c, "pdf": pdf, "identity": ident, "counts": counts})
-        self.record_step(0, name, "PASS", {
-            "portal_record_count": portal_c, "pdf": pdf, "identity": ident, "counts": counts,
-            "step_hits": self._step_hits(),
-        })
+            return self.fail(0, name, over, detail)
+        if finding == "INCONCLUSIVE_SCOPE":
+            return self.fail(0, name, "could not tell whether the print respected the window", detail)
+        self.record_step(0, name, "PASS", detail)
         self._control_session = (session, ss, sro_info, items)
+        self._step0_finding = finding
+        print(f"Step 0 scoping finding: {finding}  header={scope.get('header_search_period_raw')!r}  "
+              f"entries {scope.get('min_reg_date')} .. {scope.get('max_reg_date')}  "
+              f"in={in_win} extra={out_win}")
         return 0
 
     def step1(self) -> int:
@@ -555,8 +663,8 @@ class Experiment:
             return self.fail(1, name, f"print failed: {res_p.get('pdf_status') or res_p.get('error')}",
                              {"portal_a": res_a.get("portal_record_count"), "portal_b": res_b.get("portal_record_count"),
                               "pdf_status": res_p.get("pdf_status")})
-        ident_a, counts, reported, _ = self._identify(pdf, a["start"], a["end"], a["count"])
-        ident_b, _, _, _ = self._identify(pdf, b["start"], b["end"], b["count"])
+        ident_a, counts, reported, _, scope_a, _ = self._identify(pdf, a["start"], a["end"], a["count"])
+        ident_b, _, _, _, scope_b, _ = self._identify(pdf, b["start"], b["end"], b["count"])
         unique = (counts or {}).get("unique")
         finding = "INCONCLUSIVE"
         if unique == a["count"] and ident_a.get("ok"):
@@ -634,7 +742,7 @@ class Experiment:
         pdf = res.get("pdf_saved")
         if not res.get("success") or not pdf or not os.path.exists(pdf):
             return self.fail(2, name, f"reload print failed: {res.get('pdf_status') or res.get('error')}")
-        ident, counts, reported, exceeds = self._identify(pdf, a["start"], a["end"], a["count"])
+        ident, counts, reported, exceeds, scope, window = self._identify(pdf, a["start"], a["end"], a["count"])
         if exceeds or (counts.get("unique") != a["count"] and ident.get("serials", {}).get("unique") != a["count"]):
             return self.fail(2, name, f"reload PDF does not match known count {a['count']}: {counts}",
                              {"ident": ident, "counts": counts})
@@ -654,12 +762,18 @@ class Experiment:
         return 0
 
     def step3_sensible(self) -> bool:
-        """Steps 1 and 2 'behaved sensibly' — unambiguous finding, no anomaly."""
+        """Step 0 respected the window, and steps 1 and 2 were unambiguous."""
         if self.stopped_at:
             return False
+        s0 = next((s for s in self.steps if s["step"] == 0), None)
         s1 = next((s for s in self.steps if s["step"] == 1), None)
         s2 = next((s for s in self.steps if s["step"] == 2), None)
-        if not s1 or not s2 or s1["status"] != "PASS" or s2["status"] != "PASS":
+        if not s0 or not s1 or not s2:
+            return False
+        if s0["status"] != "PASS" or s1["status"] != "PASS" or s2["status"] != "PASS":
+            return False
+        f0 = (s0.get("detail") or {}).get("finding")
+        if f0 != "WINDOW_RESPECTED":
             return False
         f1 = (s1.get("detail") or {}).get("finding")
         f2 = (s2.get("detail") or {}).get("finding")
@@ -675,8 +789,16 @@ class Experiment:
                                                    "would_run": "only if steps 1 and 2 behaved sensibly"})
             return 0
         if not self.step3_sensible():
+            s0 = next((s for s in self.steps if s["step"] == 0), None)
+            f0 = (s0.get("detail") or {}).get("finding") if s0 else None
+            if f0 == "PRINT_IGNORES_WINDOW":
+                reason = ("step 0 found PRINT_IGNORES_WINDOW; skipping the full 1579 run "
+                          "(splitting would not shrink a print that ignores the date window)")
+            else:
+                reason = "step 0 did not report WINDOW_RESPECTED, or steps 1 and 2 did not both behave sensibly; full 1579 run not started"
             self.record_step(3, name, "SKIPPED", {
-                "reason": "steps 1 and 2 did not both behave sensibly; full 1579 run not started",
+                "reason": reason,
+                "step0_finding": f0,
                 "stopped_at": self.stopped_at,
             })
             return 0

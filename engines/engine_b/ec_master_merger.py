@@ -173,7 +173,48 @@ class ECMasterMerger:
             if s.get("schedule_id") not in existing_sched_ids:
                 existing.setdefault("schedules", []).append(s)
                 existing_sched_ids.add(s.get("schedule_id"))
+        # Both provenance tags survive a merge. from_deed / direct-survey wins
+        # when the report says the deed was recorded directly on the subject survey.
+        tags = list(existing.get("provenance_tags") or [])
+        for tag in incoming.get("provenance_tags") or []:
+            if tag and tag not in tags:
+                tags.append(tag)
+        existing["provenance_tags"] = tags
+        from_deed = "from_deed" in tags or bool(existing.get("recorded_directly_on_subject_survey")) or bool(incoming.get("recorded_directly_on_subject_survey"))
+        existing["recorded_directly_on_subject_survey"] = bool(from_deed)
 
+
+    @classmethod
+    def tag_entry_provenance(cls, entry: Dict[str, Any], survey_meta: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+        """Attach provenance_tags from survey_meta (and any tags already on the entry).
+
+        A schedule survey whose meta provenance is from_deed is recorded directly
+        on the subject survey. A broader-parent-only hit is tagged
+        hierarchy_expansion and must not be presented as direct unless a
+        from_deed tag is also present (the narrow tag wins on merge).
+        """
+        tags = [t for t in (entry.get("provenance_tags") or []) if t]
+        meta = list(survey_meta or [])
+        by_label = {}
+        for m in meta:
+            surv = str(m.get("survey") or "").strip()
+            sub = str(m.get("subdivision") or "").strip()
+            prov = m.get("provenance") or ""
+            if not surv or not prov:
+                continue
+            label = f"{surv}/{sub}".rstrip("/")
+            by_label[label.lower()] = prov
+        for s in entry.get("schedules") or []:
+            raw = ((s.get("survey_number") or {}).get("raw") or s.get("survey_no") or "")
+            for tok in [p.strip() for p in str(raw).replace(" ", "").split(",") if p.strip()]:
+                prov = by_label.get(tok.lower())
+                if prov and prov not in tags:
+                    tags.append(prov)
+        if not tags and entry.get("provenance"):
+            tags.append(entry["provenance"])
+        entry["provenance_tags"] = tags
+        entry["recorded_directly_on_subject_survey"] = "from_deed" in tags
+        return entry
 
     @classmethod
     def compile_from_run_directory(
@@ -574,6 +615,11 @@ class ECMasterMerger:
                 else:
                     risk_reasons.append(f"Historical transaction on parent revenue survey / auxiliary layout parcel. Harmless background history to Plot {target_plot}.")
 
+            if entry.get("recorded_directly_on_subject_survey") or "from_deed" in (entry.get("provenance_tags") or []):
+                risk_reasons.append("Recorded directly on the subject survey.")
+            elif "hierarchy_expansion" in (entry.get("provenance_tags") or []):
+                risk_reasons.append("Found only on a broader parent-survey search; not recorded directly on the subject survey.")
+
             classified_entries.append({
                 "timeline_seq": idx,
                 "ledger_index": idx,
@@ -596,6 +642,8 @@ class ECMasterMerger:
                 "_source_pdf": entry.get("_source_pdf", ""),
                 "ledger_flags": list(entry.get("ledger_flags") or []),
                 "dedup_notes": list(entry.get("dedup_notes") or []),
+                "provenance_tags": list(entry.get("provenance_tags") or []),
+                "recorded_directly_on_subject_survey": bool(entry.get("recorded_directly_on_subject_survey")),
             })
 
         # Second pass: Check unsatisfied mortgages

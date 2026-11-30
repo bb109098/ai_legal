@@ -57,6 +57,8 @@ def test_print_payload_overlays_app_trans_id_and_keeps_search_dates():
     assert "SearchDocYearWise" in got["backUrl"]
     assert meta["missing_app_trans_id"] is False
     assert "appTransId" in meta["overlaid_fields"]
+    assert meta["txt_PeriodStartDt"] == "01-Jan-1975"
+    assert meta["txt_PeriodEndDt"] == "15-Dec-2000"
 
 
 def test_print_url_and_headers_match_printEC():

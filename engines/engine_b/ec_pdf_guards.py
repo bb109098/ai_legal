@@ -117,3 +117,84 @@ def extra_entries_after(
             all_after = False
             break
     return extras, all_after
+
+
+def _doc_id(entry: Dict[str, Any]) -> str:
+    reg = entry.get("registration_particulars") or {}
+    return str(reg.get("document_id") or f"{reg.get('document_number') or ''}/{reg.get('registration_year') or ''}".strip("/"))
+
+
+def classify_window_entries(
+    entries: Iterable[Dict[str, Any]],
+    date_start: str,
+    date_end: str,
+) -> Dict[str, Any]:
+    """Split extracted EC entries into in-window vs out-of-window by registration date.
+
+    Unique document ids are counted. Undated entries are listed separately and
+    are not treated as out-of-window extras. Also reports whether registration
+    dates are non-decreasing in serial/entry order (truncation would drop a tail).
+    """
+    start, end = _parse_date(date_start), _parse_date(date_end)
+    in_ids: List[str] = []
+    out_ids: List[str] = []
+    undated: List[Dict[str, Any]] = []
+    dated: List[Tuple[Any, Optional[datetime], str]] = []
+    for e in entries or []:
+        when = _entry_reg_date(e)
+        doc = _doc_id(e)
+        raw = ((e.get("registration_particulars") or {}).get("dates") or {}).get("registration_date") or ""
+        serial = e.get("entry_index")
+        if when is None:
+            undated.append({"doc_id": doc, "entry_index": serial, "registration_date": raw})
+            continue
+        dated.append((serial, when, raw))
+        if start and end and (when < start or when > end):
+            out_ids.append(doc)
+        else:
+            # Unparsed window: treat dated entries as in-window (cannot prove extra).
+            in_ids.append(doc)
+    inversions = 0
+    for i in range(1, len(dated)):
+        if dated[i][1] and dated[i - 1][1] and dated[i][1] < dated[i - 1][1]:
+            inversions += 1
+    min_d = dated[0][2] if dated else None
+    max_d = dated[-1][2] if dated else None
+    # min/max by actual date, not list order
+    if dated:
+        min_d = min(dated, key=lambda x: x[1])[2]
+        max_d = max(dated, key=lambda x: x[1])[2]
+    return {
+        "in_window_unique": len(set(in_ids)),
+        "out_window_unique": len(set(out_ids)),
+        "undated": undated,
+        "in_window_docs": sorted(set(in_ids)),
+        "out_window_docs": sorted(set(out_ids)),
+        "min_reg_date": min_d,
+        "max_reg_date": max_d,
+        "date_sorted": inversions == 0 and bool(dated),
+        "inversions": inversions,
+        "dated": len(dated),
+        "window_unparsed": not (start and end),
+    }
+
+
+def classify_pdf_window(pdf_path: str, date_start: str, date_end: str) -> Dict[str, Any]:
+    """Classify a certificate PDF's entries against a requested window. {} on failure."""
+    try:
+        from pdf_deterministic_extractor import PDFDeterministicExtractor
+        res = PDFDeterministicExtractor.extract_from_pdf(pdf_path)
+        entries = (res or {}).get("entries") or []
+    except Exception:
+        return {}
+    if not entries:
+        # survey-EC path
+        try:
+            from pdf_deterministic_extractor import PDFDeterministicExtractor
+            entries = PDFDeterministicExtractor._extract_survey_ec_entries(pdf_path) or []
+        except Exception:
+            entries = []
+    if not entries:
+        return {}
+    return classify_window_entries(entries, date_start, date_end)
+

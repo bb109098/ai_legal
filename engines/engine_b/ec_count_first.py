@@ -66,7 +66,9 @@ BUDGET_EXHAUSTED = "BUDGET_EXHAUSTED"
 FAILED = "FAILED"
 PORTAL_UNHEALTHY = "PORTAL_UNHEALTHY"
 TAIL_GREW = "TAIL_GREW"
-PDF_EXCEEDS_COUNT = "PDF_EXCEEDS_COUNT"      # PDF has more entries than the Phase-1/portal count
+PDF_EXCEEDS_COUNT = "PDF_EXCEEDS_COUNT"      # in-window entries exceed the Phase-1/portal count
+OUT_OF_WINDOW_EXTRA = "OUT_OF_WINDOW_EXTRA"  # extras dated outside the requested window (kept, not counted)
+MAX_EXCEED_SPLITS = 2                        # cap split-and-refetch when in-window still exceeds
 OK_STATUSES = (CERTIFIED, NIL_VERIFIED, TAIL_GREW)
 COUNTED_REUSE_STATUSES = (
     CERTIFIED, NIL_VERIFIED, COUNTED, PRINT_FAILED, IDENTITY_MISMATCH,
@@ -827,36 +829,72 @@ class ECCountFirstRunner:
             return
         unique, rows, n_entries, reported = self._pdf_size_metrics(n_raw, n_pdf)
         w["pdf_record_count"] = unique if unique is not None else n_pdf
-        w["pdf_size_metrics"] = {"unique": unique, "property_rows": rows, "entries": n_entries, "reported": reported}
+        in_win, out_win, classified = self._window_entry_metrics(
+            n_raw, unique if unique is not None else n_pdf, pdf,
+            w.get("date_start") or "", w.get("date_end") or "",
+        )
+        w["pdf_size_metrics"] = {
+            "unique": unique, "property_rows": rows, "entries": n_entries, "reported": reported,
+            "in_window_unique": in_win, "out_window_unique": out_win,
+        }
+        if classified:
+            w["window_counts"] = classified
+        if out_win:
+            w["out_of_window_extra"] = {
+                "count": out_win,
+                "docs": (classified or {}).get("out_window_docs") or [],
+                "min_reg_date": (classified or {}).get("min_reg_date"),
+                "max_reg_date": (classified or {}).get("max_reg_date"),
+                "date_sorted": (classified or {}).get("date_sorted"),
+            }
+            rec["warnings"].append({
+                "type": OUT_OF_WINDOW_EXTRA,
+                "date_start": w["date_start"], "date_end": w["date_end"],
+                "phase1_count": count, "in_window_unique": in_win,
+                "out_window_unique": out_win,
+                "date_sorted": (classified or {}).get("date_sorted"),
+            })
+            self.user_log(
+                f"OUT_OF_WINDOW_EXTRA  {qid}  {w['date_start']} .. {w['date_end']}  "
+                f"in={in_win} extra={out_win} search={count}"
+            )
 
-        # If the PDF has *more* entries than the Phase-1/portal count, the count
-        # is not a safe upper bound (Job 05: portal 23, PDF 42). Do not certify;
-        # treat as possible truncation or wrong-scope print (PDF_EXCEEDS_COUNT).
-        exceeds = (
-            count is not None
-            and any(isinstance(x, int) and x > count for x in (unique, rows, n_entries, reported))
-        )
-        too_big = any(
-            isinstance(x, int) and x >= self.threshold
-            for x in (unique, rows, n_entries, reported)
-        )
+        # Certify on in-window unique == Phase-1 count. Extras outside the window
+        # are flagged (kept for dedupe) and do not block CERTIFIED.
+        # PDF_EXCEEDS_COUNT only when the *in-window* set is larger than the count.
+        # Split only when in-window >= the overflow threshold, and cap retries so
+        # a print that ignores the window (same long tail every time) cannot loop.
+        exceeds = count is not None and isinstance(in_win, int) and in_win > count
+        too_big = isinstance(in_win, int) and in_win >= self.threshold
+        already = int(rec.get("exceed_splits") or 0)
+        will_split = bool(exceeds and too_big and already < MAX_EXCEED_SPLITS)
         if exceeds:
             w["status"] = PDF_EXCEEDS_COUNT
             w["reason"] = (
-                f"PDF_EXCEEDS_COUNT: PDF has {reported} record(s), Phase-1/portal count {count}; "
-                "possible truncation or wrong-scope print (count is not an upper bound)"
+                f"PDF_EXCEEDS_COUNT: {in_win} in-window record(s) > Phase-1/portal count {count}"
+                + (f" ({out_win} out-of-window extra)" if out_win else "")
             )
             rec["warnings"].append({
                 "type": PDF_EXCEEDS_COUNT,
                 "date_start": w["date_start"], "date_end": w["date_end"],
                 "phase1_count": count, "pdf_reported": reported,
+                "in_window_unique": in_win, "out_window_unique": out_win,
                 "metrics": w["pdf_size_metrics"],
-                "will_split": bool(too_big),
+                "will_split": will_split,
+                "exceed_splits": already,
             })
             self.log(f"      [!] {w['reason']} for {w['date_start']}..{w['date_end']}.")
-            self.user_log(f"PDF_EXCEEDS_COUNT  {qid}  {w['date_start']} .. {w['date_end']}  pdf={reported} search={count}")
-            if too_big:
-                self._split_exceeded_window(rec, qid, w, reported if isinstance(reported, int) else count)
+            self.user_log(f"PDF_EXCEEDS_COUNT  {qid}  {w['date_start']} .. {w['date_end']}  in={in_win} search={count}")
+            if will_split:
+                rec["exceed_splits"] = already + 1
+                self._split_exceeded_window(rec, qid, w, in_win)
+            elif too_big and already >= MAX_EXCEED_SPLITS:
+                rec["warnings"].append({
+                    "type": "PDF_EXCEEDS_COUNT_SPLIT_CAPPED",
+                    "date_start": w["date_start"], "date_end": w["date_end"],
+                    "in_window_unique": in_win, "cap": MAX_EXCEED_SPLITS,
+                })
+                self.user_log(f"PDF_EXCEEDS_COUNT  {qid}  split cap {MAX_EXCEED_SPLITS} reached; not splitting")
             self._save()
             return
 
@@ -875,18 +913,25 @@ class ECCountFirstRunner:
             self._note_sp_success()
             self._save()
             return
-        if count is not None and n_pdf is not None and n_pdf == count:
+        compare = in_win if isinstance(in_win, int) else n_pdf
+        if count is not None and compare is not None and compare == count:
             w["status"] = CERTIFIED
             w["reason"] = "OK"
+            if out_win:
+                w["reason"] = f"OK with {out_win} OUT_OF_WINDOW_EXTRA"
             if guards.get("flags"):
-                w["reason"] = "OK with flags: " + ",".join(guards["flags"])
-            self.user_log(f"CERTIFIED  {qid}  {w['date_start']} .. {w['date_end']}  count={count}  {os.path.basename(pdf)}")
+                extra = ("; " if out_win else " with flags: ") + ",".join(guards["flags"])
+                w["reason"] = ("OK" if not out_win else w["reason"]) + extra
+            self.user_log(
+                f"CERTIFIED  {qid}  {w['date_start']} .. {w['date_end']}  "
+                f"in={compare} search={count}  {os.path.basename(pdf)}"
+            )
             self._note_sp_success()
         else:
             w["status"] = INCOMPLETE_COUNT_MISMATCH
-            w["reason"] = f"PDF has {n_pdf} record(s), Phase-1 count {count}"
-            self.log(f"      [!] PDF record count {n_pdf} != Phase-1 count {count} for {w['date_start']}..{w['date_end']}: window INCOMPLETE.")
-            self.user_log(f"COUNT_MISMATCH  {qid}  {w['date_start']} .. {w['date_end']}  pdf={n_pdf} search={count}")
+            w["reason"] = f"PDF in-window {compare} != Phase-1 count {count} (pdf unique={n_pdf})"
+            self.log(f"      [!] {w['reason']} for {w['date_start']}..{w['date_end']}: window INCOMPLETE.")
+            self.user_log(f"COUNT_MISMATCH  {qid}  {w['date_start']} .. {w['date_end']}  in={compare} pdf={n_pdf} search={count}")
         self._save()
 
 
@@ -908,12 +953,41 @@ class ECCountFirstRunner:
         reported = max(reported_vals) if reported_vals else unique
         return unique, rows, n_entries, reported
 
-    def _split_exceeded_window(self, rec, qid, w, reported) -> None:
-        """PDF >= 190 (or the overflow threshold) and larger than the Phase-1 count: split and re-fetch.
+    def _window_entry_metrics(self, n_raw, unique, pdf, start, end):
+        """Return (in_window_unique, out_window_unique, classified).
 
-        The portal count understated the certificate, so children are re-counted
-        rather than trusted. A window already at the 1-day / one-survey floor
-        stays PDF_EXCEEDS_COUNT (visible hole).
+        If the count function already classified the PDF, use that. Otherwise
+        try to extract dates from the file. If neither is possible (stub PDFs
+        in tests), treat the reported unique count as in-window (no extras).
+        """
+        classified = {}
+        in_w = out_w = None
+        if isinstance(n_raw, dict):
+            if isinstance(n_raw.get("in_window_unique"), int):
+                in_w = n_raw["in_window_unique"]
+            if isinstance(n_raw.get("out_window_unique"), int):
+                out_w = n_raw["out_window_unique"]
+        if in_w is None and pdf:
+            try:
+                from ec_pdf_guards import classify_pdf_window
+                classified = classify_pdf_window(pdf, start, end) or {}
+                if isinstance(classified.get("in_window_unique"), int):
+                    in_w = classified["in_window_unique"]
+                    out_w = classified.get("out_window_unique") or 0
+            except Exception:
+                classified = {}
+        if in_w is None:
+            in_w = unique if isinstance(unique, int) else None
+            out_w = out_w if isinstance(out_w, int) else 0
+        return in_w, (out_w or 0), classified
+
+    def _split_exceeded_window(self, rec, qid, w, reported) -> None:
+        """In-window unique >= 190 (or the overflow threshold) and larger than the Phase-1 count: split and re-fetch.
+
+        Children are re-counted rather than trusted. A window already at the
+        1-day / one-survey floor stays PDF_EXCEEDS_COUNT (visible hole).
+        Split attempts are capped (MAX_EXCEED_SPLITS) so a print that ignores
+        the date window cannot loop.
         """
         start, end = w["date_start"], w["date_end"]
         surveys = [list(p) for p in (w.get("surveys") or rec.get("surveys") or [])]
@@ -962,7 +1036,7 @@ class ECCountFirstRunner:
         except Exception:
             pass
         entries = None
-        if isinstance(extracted, dict) and extracted.get("entries"):
+        if isinstance(extracted, dict) and isinstance(extracted.get("entries"), list):
             entries = extracted["entries"]
         if entries:
             mono = serial_monotonicity(entries)

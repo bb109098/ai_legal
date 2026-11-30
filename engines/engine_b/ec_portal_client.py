@@ -875,10 +875,14 @@ class ECPortalClient:
             sess = requests.Session()
         try:
             r = sess.get(PORTAL_ORIGIN + "/", timeout=timeout, verify=False)
-            ok = 200 <= int(r.status_code) < 400
-            if not ok:
+            text = getattr(r, "text", "") or ""
+            transient = "try after sometime" in text.lower()
+            ok = 200 <= int(r.status_code) < 400 and not transient
+            if transient:
+                log("      [!] Portal health GET: 'try after sometime' (portal busy)")
+            elif not ok:
                 log(f"      [!] Portal health GET returned HTTP {r.status_code}")
-            return {"ok": ok, "status_code": int(r.status_code)}
+            return {"ok": ok, "status_code": int(r.status_code), "transient": transient}
         except Exception as e:
             log(f"      [!] Portal health GET failed: {e}")
             return {"ok": False, "status_code": None, "error": str(e)}

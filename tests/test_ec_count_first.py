@@ -42,18 +42,26 @@ def _dates(n, start="01-Jan-1975", end="14-Nov-2026", dense=None):
 class FakePortal:
     """Phase-aware fake: count_only=True never writes a PDF; downloads write one.
     error_windows apply only to the download phase (Phase 1 must still obtain the count)."""
-    def __init__(self, docs, threshold=200, error_windows=(), pdf_count_delta=None, daily_limit_after=None, count_bias=None):
+    def __init__(self, docs, threshold=200, error_windows=(), pdf_count_delta=None, daily_limit_after=None, count_bias=None, pdf_out_of_window=None):
         self.docs = docs
         self.threshold = threshold
         self.error_windows = set(error_windows)
         self.pdf_count_delta = pdf_count_delta or {}
         self.daily_limit_after = daily_limit_after
         self.count_bias = count_bias or {}
+        self.pdf_out_of_window = pdf_out_of_window or {}
         self.calls = []
         self.count_calls = []
         self.download_calls = []
         self.download_sessions = []
         self.pdf_counts = {}
+
+    def _recorded_count(self, start, end, recorded):
+        extra = int(self.pdf_out_of_window.get((start, end), 0) or 0)
+        if extra:
+            return {"unique": recorded + extra, "in_window_unique": recorded,
+                    "out_window_unique": extra, "entries": recorded + extra}
+        return recorded
 
     def count(self, start, end):
         s, e = D.parse_date(start), D.parse_date(end)
@@ -84,7 +92,7 @@ class FakePortal:
             with open(out_pdf_path, "wb") as fp:
                 fp.write(b"%PDF-1.4 " + (start + ".." + end).encode() + b"x" * 2000)
             recorded = (expected_count if expected_count is not None else c) + self.pdf_count_delta.get((start, end), 0)
-            self.pdf_counts[out_pdf_path] = recorded
+            self.pdf_counts[out_pdf_path] = self._recorded_count(start, end, recorded)
             return {"success": True, "pdf_saved": out_pdf_path, "pdf_status": "CERTIFIED", "portal_record_count": c,
                     "count_field_present": True}
         if count_only:
@@ -112,7 +120,7 @@ class FakePortal:
             fp.write(b"%PDF-1.4 " + (start + ".." + end).encode() + b"x" * 2000)
         # Identity target is the Phase-1 count when provided.
         recorded = (expected_count if expected_count is not None else c) + self.pdf_count_delta.get((start, end), 0)
-        self.pdf_counts[out_pdf_path] = recorded
+        self.pdf_counts[out_pdf_path] = self._recorded_count(start, end, recorded)
         return {"success": True, "pdf_saved": out_pdf_path, "pdf_status": "CERTIFIED", "portal_record_count": c,
                 "count_field_present": True}
 

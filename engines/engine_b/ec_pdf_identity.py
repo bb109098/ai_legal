@@ -204,9 +204,22 @@ def identify_ec_pdf(
     serials = count_pdf_serials(pdf_path)
     # Keep MISMATCH: identity uses unique serials vs portal count. Do not pass
     # a window just because property_rows happen to equal countNoRecords.
+    # When a window is given, compare *in-window* unique serials to the portal
+    # count (Job 05: 23 in-window + 19 later extras still matches count 23).
+    window_counts = None
+    if date_start and date_end:
+        try:
+            from ec_pdf_guards import classify_pdf_window
+            window_counts = classify_pdf_window(pdf_path, date_start, date_end) or None
+        except Exception:
+            window_counts = None
     if portal_count is not None and serials is not None:
         unique = serials.get("unique")
-        if not isinstance(unique, int) or unique != portal_count:
+        in_win = None
+        if isinstance(window_counts, dict) and isinstance(window_counts.get("in_window_unique"), int):
+            in_win = window_counts["in_window_unique"]
+        compare = in_win if in_win is not None else unique
+        if not isinstance(compare, int) or compare != portal_count:
             mismatches.append("COUNT")
     elif portal_count is not None and serials is None:
         mismatches.append("COUNT_UNREADABLE")
@@ -218,5 +231,6 @@ def identify_ec_pdf(
         "reason": reason,
         "header": header,
         "serials": serials,
+        "window_counts": window_counts,
         "mismatches": mismatches,
     }

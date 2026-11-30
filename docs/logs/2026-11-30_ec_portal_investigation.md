@@ -1306,3 +1306,140 @@ $env:AI_LEGAL_EC_LIVE_EXPERIMENT = "1"
 python scripts/ec_live_experiment.py --go --out output/ec_live_experiment_1579
 ```
 
+## 19. Job 05 print payload, date sort, and the refined certify rule (offline, 30 Nov 2026 evening, IST)
+
+No portal calls were made for this section. The 13 Nov 2026 Job 05 certificate
+and its companion search HTML were already measured in §18. This section
+answers what the print *payload* sent, whether certificates are date-sorted,
+and how that changes the certify / split rule and tomorrow's step 0.
+
+### Search Period on the Job 05 (and Job 02) header
+
+Confirmed: the Job 05 header Search Period is blank, written as `- - -`
+(`Search Period /ேதடுதல் காலம்: - - -`). That is not a wider period, and it
+is not unique to Job 05. The 12 Nov Job 02 master certificate (full period
+01-Jan-1975 to 12-Nov-2026, 191 unique serials) has the same blank Search
+Period. A blank Search Period is how these genuine certificates are issued;
+identity already treats that as *not* a date mismatch.
+
+What *is* filled is Data Availability Period. Job 05 shows
+`From 01-Jan-1975 To 31-Dec-2021` — the **requested** end, not the
+certificate date (13-Nov-2026) and not the last body entry (11-Jun-2026).
+Job 02 shows `From 01-Jan-1975 To 12-Nov-2026`, matching its requested end.
+So the portal received the requested window at least well enough to print
+it on the availability line, but Job 05's **body** was not clipped to that
+end.
+
+### What the 13 Nov print payload sent vs the search
+
+The Job 05 run was `run_20261113_111859_...` (certificate date 13-Nov-2026,
+Asia/Calcutta). The last commit on the branch before that run is `491ea45`
+(12 Nov 2026, 22:59 IST). `scripts/ec_print_payload.py` and fragment overlay
+did not exist yet (they landed on 30 Nov in `879e6b8`). There was no
+`print_meta` on that path, and no saved print-body dump was found in the
+12 Nov run copies on this box. The code path of that era is the evidence:
+
+1. Search built the form and set `txt_PeriodStartDt` / `txt_PeriodEndDt` to
+   the window (`01-Jan-1975` / `31-Dec-2021` for Job 05).
+2. Print did `print_payload = list(payload)` and only overwrote
+   `actionVal=directPrintDwnLoad`, `screenId=700786`, `tmpltMstID=8400004`,
+   `backUrl`, and `_csrf`. It did **not** harvest the result fragment at all.
+3. Therefore the print POST of that era sent the **same from/to dates as
+   the search**. Empty fragment inputs could not have dropped the to-date,
+   because they were never copied onto the print payload.
+
+The result fragment of that era does contain empty date inputs — confirmed
+on the 12 Nov `*.search_resp.html` files (same client, same form), where
+`txt_PeriodStartDt` and `txt_PeriodEndDt` are `""` while
+`countNoRecords` and `appTransId` are filled. Those empties live in the
+AJAX fragment; the filled dates stay on the parent form (and, in our 13 Nov
+client, in the in-memory search payload that print reused).
+
+The Job 05 header's Data Availability Period ending 31-Dec-2021 is
+independent confirmation that the requested end date was communicated to
+the portal. The body still continued to 11-Jun-2026.
+
+**Conclusion:** this is not a dropped/empty to-date in the 13 Nov payload.
+The print was given the searched window and still returned the 23
+in-window entries plus 19 later ones. The portal print **ignores the
+window for the certificate body** (it may still echo the requested period
+as Data Availability). Job 05 was not a previous-search print (see §18).
+
+### What current code (`3eba56e` / this follow-up) sends
+
+Search still sets `txt_PeriodStartDt` and `txt_PeriodEndDt`.
+`build_print_payload` copies the search payload, overlays only result-state
+fields (`appTransId`, `countNoRecords`, …), and lists
+`txt_PeriodStartDt` / `txt_PeriodEndDt` in `DO_NOT_OVERLAY_FROM_FRAGMENT`
+so empty fragment inputs cannot wipe them. `print_meta` now records the
+two date fields actually sent, so tomorrow's control print can be inspected
+offline. Current code would send the same window dates Job 05 sent.
+
+If tomorrow's control print of 1975–2000 (count 83 of 206) still comes back
+with later extras, that confirms the portal ignores the window under the
+*current* payload too, and the full 1579 run must be skipped.
+
+### Certificates are date-sorted
+
+Job 02 (12 Nov, 191 unique serials, 01-Jan-1975 to 12-Nov-2026):
+registration dates are strictly non-decreasing in serial order, 0
+inversions, serial 1 = 4761/1975 on 22-Aug-1975, serial 191 = 3627/2026 on
+11-Jun-2026.
+
+Job 05 (13 Nov, 42 unique / 44 rows): also strictly non-decreasing, serial
+1 = 440/2019 on 25-Jan-2019, serial 23 = 15491/2021 on 20-Dec-2021 (last
+in-window), serial 24 = 1333/2022 on 28-Feb-2022 (first extra), serial 42 =
+3627/2026 on 11-Jun-2026. 0 inversions in the §18 table.
+
+So a ~200-entry print limit would truncate the **tail**. For a short window
+whose in-window set sits at the front (Job 05: 23 of 23 match the portal
+count; extras are the later tail), a truncated certificate can still hold
+a complete in-window set. The 194 vs 191 Job 02 gap (property rows vs
+unique serials) stays a separate open question; Job 05's first 23 entries
+matching count 23 suggests the portal count is right for in-window unique
+serials.
+
+### Refined rule
+
+- Certify when **in-window unique serials == Phase-1 / portal count**.
+- Extra entries dated outside the requested window are flagged
+  `OUT_OF_WINDOW_EXTRA`, kept for dedupe, and **not** counted against the
+  window. The window may still be `CERTIFIED`.
+- `PDF_EXCEEDS_COUNT` only when **in-window** unique serials exceed the
+  count (possible understatement / truncation of the in-window set). Not
+  certified.
+- Split-and-refetch only when **in-window unique ≥ 190**. A long
+  out-of-window tail must not trigger a split (if print ignores the
+  window, every child would print the same tail and burn the quota).
+- Exceed-splits are capped at `MAX_EXCEED_SPLITS = 2` per query. At the
+  1-day / one-survey floor the status stays `PDF_EXCEEDS_COUNT`.
+
+### Dedupe / provenance
+
+When the same deed appears on a subject-survey certificate and a
+parent-survey certificate, `_merge_source_tags` keeps **both**
+`provenance_tags`. `from_deed` wins for
+`recorded_directly_on_subject_survey`. The scrutiny report may say
+"Recorded directly on the subject survey." only when that flag is set; a
+broader-search-only entry is worded as found on a parent-survey search, not
+as direct.
+
+### Tomorrow's live script (still not run)
+
+`scripts/ec_live_experiment.py` step 0 uses the 1579 window
+01-Jan-1975 .. 15-Dec-2000 (known count 83 of 206). A health probe runs
+first. "Try after sometime" on the probe or in step 0 is
+`INCONCLUSIVE_PORTAL_BUSY`: stop, report, do not draw session conclusions.
+
+After the control print, the script records the header Search Period and
+the min/max registration dates, then decides:
+
+- only 83 in-window and no extras → `WINDOW_RESPECTED` (continue; step 3
+  may run if 1 and 2 behave)
+- extras (later tail) → `PRINT_IGNORES_WINDOW` (run steps 1–2, **skip
+  step 3**; splitting would not shrink the certificate)
+
+Same command as §18; total hit budget still 57 (10+12+10+25). Step 3 is
+skipped when the print ignores the window, so the 25-hit full run is not
+spent in that case.
+

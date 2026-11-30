@@ -188,6 +188,10 @@ def build_print_payload(
         "overlaid_fields": overlaid,
         "missing_app_trans_id": not app_trans_id_is_usable(app_id),
         "template_id": PRINT_TEMPLATE_ID,
+        # Dates actually sent on the print POST (copied from the search payload;
+        # empty fragment inputs are in DO_NOT_OVERLAY_FROM_FRAGMENT and must not wipe these).
+        "txt_PeriodStartDt": _payload_value(payload, "txt_PeriodStartDt"),
+        "txt_PeriodEndDt": _payload_value(payload, "txt_PeriodEndDt"),
     }
     return payload, meta
 

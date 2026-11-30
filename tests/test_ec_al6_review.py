@@ -266,3 +266,142 @@ def test_ec_live_experiment_go_without_env_is_refused(tmp_path):
     assert r.returncode != 0
     assert "AI_LEGAL_EC_LIVE_EXPERIMENT" in (r.stderr or "") + (r.stdout or "")
 
+
+def test_classify_window_entries_date_sorted():
+    from ec_pdf_guards import classify_window_entries
+    entries = [
+        {"entry_index": 1, "registration_particulars": {"document_id": "1/2019", "dates": {"registration_date": "25-Jan-2019"}}},
+        {"entry_index": 23, "registration_particulars": {"document_id": "15491/2021", "dates": {"registration_date": "20-Dec-2021"}}},
+        {"entry_index": 24, "registration_particulars": {"document_id": "1333/2022", "dates": {"registration_date": "28-Feb-2022"}}},
+        {"entry_index": 42, "registration_particulars": {"document_id": "3627/2026", "dates": {"registration_date": "11-Jun-2026"}}},
+    ]
+    c = classify_window_entries(entries, "01-Jan-1975", "31-Dec-2021")
+    assert c["in_window_unique"] == 2
+    assert c["out_window_unique"] == 2
+    assert c["date_sorted"] is True
+    assert c["min_reg_date"] == "25-Jan-2019"
+    assert c["max_reg_date"] == "11-Jun-2026"
+    assert "1333/2022" in c["out_window_docs"]
+
+
+def test_out_of_window_extras_certified_not_exceeds(tmp_path):
+    # Job 05 shape: Phase-1 count 26, PDF has those 26 plus 2 later extras.
+    portal = FakePortal(_dates(26), pdf_out_of_window={("01-Jan-1975", "14-Nov-2026"): 2})
+    rec = _runner(tmp_path, portal).run_query(Q)
+    w = rec["windows"][0]
+    assert w["status"] == CF.CERTIFIED, w
+    assert w.get("out_of_window_extra", {}).get("count") == 2
+    assert any(x["type"] == CF.OUT_OF_WINDOW_EXTRA for x in rec["warnings"])
+    assert all(x["type"] != CF.PDF_EXCEEDS_COUNT for x in rec["warnings"])
+    assert rec["status"] == "COMPLETE" or rec.get("ok") or w["status"] == CF.CERTIFIED
+    assert len(rec["windows"]) == 1
+
+
+def test_out_of_window_tail_of_190_does_not_split(tmp_path):
+    # 80 in-window (matches the count) plus 120 later extras: do not split.
+    portal = FakePortal(_dates(80), threshold=190,
+                        pdf_out_of_window={("01-Jan-1975", "14-Nov-2026"): 120})
+    rec = _runner(tmp_path, portal, threshold=190).run_query(Q)
+    w = rec["windows"][0]
+    assert w["status"] == CF.CERTIFIED, w
+    assert w.get("out_of_window_extra", {}).get("count") == 120
+    assert len(rec["windows"]) == 1
+    assert all(x.get("will_split") is not True for x in rec["warnings"] if x["type"] == CF.PDF_EXCEEDS_COUNT)
+
+
+def test_in_window_190_or_more_still_splits(tmp_path):
+    # Understated in-window count (150 reported, 200 actually in-window) still splits.
+    docs = _dates(150)
+    portal = FakePortal(docs, threshold=190, pdf_count_delta={("01-Jan-1975", "14-Nov-2026"): 50})
+    rec = _runner(tmp_path, portal, threshold=190).run_query(Q)
+    leaves = rec["windows"]
+    assert len(leaves) >= 2
+    assert any(x["type"] == CF.PDF_EXCEEDS_COUNT and x.get("will_split") for x in rec["warnings"])
+    _tiles(leaves)
+
+
+def test_exceed_split_is_capped(tmp_path):
+    assert CF.MAX_EXCEED_SPLITS == 2
+    portal = FakePortal(_dates(150), threshold=190)
+    r = _runner(tmp_path, portal, threshold=190)
+    pdf = tmp_path / "cap.pdf"
+    pdf.write_bytes(b"%PDF-1.4 " + b"x" * 2000)
+    portal.pdf_counts[str(pdf)] = {"unique": 200, "in_window_unique": 200, "out_window_unique": 0, "entries": 200}
+    w = {"date_start": "01-Jan-1975", "date_end": "14-Nov-2026", "search_count": 150,
+         "surveys": [["173", "2"]]}
+    rec = {"windows": [w], "warnings": [], "split_tree": [], "exceed_splits": 2,
+           "query_id": "UQ_01", "surveys": [["173", "2"]]}
+    r._apply_pdf_count(rec, "UQ_01", w, str(pdf), 150, {}, {})
+    assert w["status"] == CF.PDF_EXCEEDS_COUNT
+    assert rec["exceed_splits"] == 2
+    assert rec["windows"] == [w]
+    assert any(x["type"] == "PDF_EXCEEDS_COUNT_SPLIT_CAPPED" for x in rec["warnings"])
+
+
+def test_identify_uses_in_window_count(monkeypatch, tmp_path):
+    from ec_pdf_identity import identify_ec_pdf
+    pdf = tmp_path / "id.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n")
+    header = "S.R.O /சா.ப.அ: Trichy Joint 1 Date / நாள்: 13-Nov-2026\nVillage /கிராமம்:Ward -AG (K.Abishekapuram) Survey Details /சர்ேவ விவரம்: 173/2\nSearch Period /ேதடுதல் காலம்: - - -\n"
+    monkeypatch.setattr("ec_pdf_identity.extract_header_text", lambda p: header)
+    monkeypatch.setattr("ec_pdf_identity.count_pdf_serials", lambda p: {"unique": 42, "rows": 42, "property_rows": 44})
+    monkeypatch.setattr("ec_pdf_guards.classify_pdf_window", lambda p, a, b: {
+        "in_window_unique": 23, "out_window_unique": 19, "date_sorted": True,
+        "min_reg_date": "25-Jan-2019", "max_reg_date": "11-Jun-2026",
+    })
+    # import site used by identify
+    import ec_pdf_identity as ident_mod
+    monkeypatch.setattr(ident_mod, "count_pdf_serials", lambda p: {"unique": 42, "rows": 42, "property_rows": 44})
+    monkeypatch.setattr("ec_pdf_identity.classify_pdf_window", lambda p, a, b: {
+        "in_window_unique": 23, "out_window_unique": 19, "date_sorted": True,
+        "min_reg_date": "25-Jan-2019", "max_reg_date": "11-Jun-2026",
+    }, raising=False)
+    info = identify_ec_pdf(
+        str(pdf), sro_name="Trichy Joint 1",
+        villages=["Ward -AG (K.Abishekapuram)"],
+        date_start="01-Jan-1975", date_end="31-Dec-2021",
+        portal_count=23, header_text=header,
+    )
+    assert "COUNT" not in (info.get("mismatches") or []), info
+    assert info.get("window_counts", {}).get("in_window_unique") == 23 or info["ok"]
+
+
+def test_provenance_tags_survive_merge_and_from_deed_wins():
+    from ec_master_merger import ECMasterMerger
+    a = {
+        "provenance_tags": ["hierarchy_expansion"],
+        "recorded_directly_on_subject_survey": False,
+        "source_pdfs": ["parent.pdf"],
+        "schedules": [],
+        "_source_pdf": "parent.pdf",
+    }
+    b = {
+        "provenance_tags": ["from_deed"],
+        "recorded_directly_on_subject_survey": True,
+        "source_pdfs": ["child.pdf"],
+        "schedules": [{"schedule_id": "Schedule 1", "survey_number": {"raw": "173/2H"}}],
+        "_source_pdf": "child.pdf",
+    }
+    ECMasterMerger._merge_source_tags(a, b)
+    assert "from_deed" in a["provenance_tags"]
+    assert "hierarchy_expansion" in a["provenance_tags"]
+    assert a["recorded_directly_on_subject_survey"] is True
+    tagged = ECMasterMerger.tag_entry_provenance(
+        {"schedules": [{"survey_number": {"raw": "173/2"}}], "provenance_tags": []},
+        survey_meta=[
+            {"survey": "173", "subdivision": "2H", "provenance": "from_deed"},
+            {"survey": "173", "subdivision": "2", "provenance": "hierarchy_expansion"},
+        ],
+    )
+    assert tagged["provenance_tags"] == ["hierarchy_expansion"]
+    assert tagged["recorded_directly_on_subject_survey"] is False
+    tagged2 = ECMasterMerger.tag_entry_provenance(
+        {"schedules": [{"survey_number": {"raw": "173/2H"}}], "provenance_tags": []},
+        survey_meta=[
+            {"survey": "173", "subdivision": "2H", "provenance": "from_deed"},
+            {"survey": "173", "subdivision": "2", "provenance": "hierarchy_expansion"},
+        ],
+    )
+    assert "from_deed" in tagged2["provenance_tags"]
+    assert tagged2["recorded_directly_on_subject_survey"] is True
+

@@ -273,6 +273,7 @@ Do not force-push this branch.
 
 ## Dated logs
 
+- [2026-11-30 — Job 05 print payload, date sort, refined certify rule (section 19)](logs/2026-11-30_ec_portal_investigation.md#19-job-05-print-payload-date-sort-and-the-refined-certify-rule-offline-30-nov-2026-evening-ist)
 - [2026-11-30 — Job 05 forensic (42 vs portal 23), PDF_EXCEEDS_COUNT, orchestrated live experiment (section 18)](logs/2026-11-30_ec_portal_investigation.md#18-job-05-forensic-pdf_exceeds_count-and-the-orchestrated-live-plan-offline-30-nov-2026-evening-ist)
 - [2026-11-30 — AL-6 review tightenings: Q8, recall, split, breaker, as-on, hierarchy (section 17)](logs/2026-11-30_ec_portal_investigation.md#17-al-6-review-tightenings-offline-30-nov-2026-evening-ist)
 - [2026-11-30 — Two-phase count then per-window fresh-session download (section 16)](logs/2026-11-30_ec_portal_investigation.md#16-two-phase-count-then-per-window-fresh-session-download-no-live-portal)
