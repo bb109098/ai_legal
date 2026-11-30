@@ -56,6 +56,7 @@ _setup_utf8_console()
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 for path_entry in [
     os.path.join(ROOT_DIR, "testing_lab"),
+    os.path.join(ROOT_DIR, "engines"),
     os.path.join(ROOT_DIR, "engines", "engine_c"),
     os.path.join(ROOT_DIR, "engines", "engine_b"),
     os.path.join(ROOT_DIR, "engines", "engine_a"),

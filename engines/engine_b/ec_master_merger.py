@@ -28,6 +28,11 @@ from typing import Dict, List, Any, Optional, Tuple, Set
 # Import our verified deterministic extractor
 from pdf_deterministic_extractor import PDFDeterministicExtractor
 
+_ENGINES_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ENGINES_DIR not in sys.path:
+    sys.path.insert(0, _ENGINES_DIR)
+from identity_utils import parse_remarks_identity, normalize_unit  # noqa: E402
+
 
 class AdverseRiskLevel:
     HIGH_ALERT = "HIGH_ALERT"
@@ -38,6 +43,22 @@ class AdverseRiskLevel:
 
 class ECMasterMerger:
     """Merges and reconciles multiple EC PDF extractions into a single authoritative ledger."""
+
+    @staticmethod
+    def _harvest_target_unit(pr_lineage_deeds: List[Dict[str, Any]]) -> str:
+        """Plot/flat id from structured fields or schedule remarks. Never invent a default (historically "26")."""
+        for d in pr_lineage_deeds or []:
+            for s in d.get("schedules") or []:
+                ident = parse_remarks_identity(str(s.get("schedule_remarks_full") or ""))
+                for cand in (
+                    ident.get("flat"), ident.get("plot"), ident.get("unit"),
+                    s.get("flat_no"), s.get("plot_no"),
+                ):
+                    unit = normalize_unit(cand or "")
+                    if unit:
+                        return unit
+        return ""
+
 
     @classmethod
     def compile_from_run_directory(
@@ -52,7 +73,7 @@ class ECMasterMerger:
         Parses all downloaded raw Government EC PDFs in <run_dir>/ec_engine_full_trace/downloaded_ec_pdfs/
         individually into .json files, deduplicates entries, sorts chronologically, and emits
         <run_dir>/ec_engine_full_trace/unified_master_property_ledger_1975_2026.json.
-        Applies 2-Tier Relevance Filter to isolate Target Property (Plot 26) from harmless Layout History.
+        Applies 2-Tier Relevance Filter to isolate Target Property from harmless Layout History.
         """
         log = log_callback or print
         trace_dir = os.path.join(run_dir, "ec_engine_full_trace")
@@ -74,26 +95,9 @@ class ECMasterMerger:
                     except Exception:
                         pass
 
-        # Harvest target plot from deeds if not passed explicitly
-        if not target_plot and pr_lineage_deeds:
-            for d in pr_lineage_deeds:
-                for s in d.get("schedules", []):
-                    pn = str(s.get("plot_no", "")).strip()
-                    m = re.search(r'\b(?:plot|மனை|பிளாட்)?[\s\.\:\#\№\-]*(?:no\.?|எண்)?[\s\:\-]*([0-9]+[A-Za-z]?)\b', pn, re.I)
-                    if m and m.group(1).upper() not in ["PLOT", "NEW", "EAST", "WEST", "NORTH", "SOUTH"]:
-                        target_plot = m.group(1).upper()
-                        break
-                    rem = str(s.get("schedule_remarks_full", ""))
-                    for m_r in re.finditer(r'(?:plot|மனை|பிளாட்)[\s\.\:\#\№\-]*(?:no\.?|எண்)?[\s\:\-]*([0-9]+[A-Za-z]?)\b', rem, re.I):
-                        val = m_r.group(1).upper()
-                        if val not in ["PLOT", "NEW", "EAST", "WEST", "NORTH", "SOUTH"]:
-                            target_plot = val
-                            break
-                if target_plot:
-                    break
-
+        # Harvest target plot/flat from structured fields or remarks. Never invent a default.
         if not target_plot:
-            target_plot = "26"
+            target_plot = cls._harvest_target_unit(pr_lineage_deeds)
 
         # 2. Check for Master Property EC PDF first
         master_pdf_path = os.path.join(ec_downloads_dir, "Master_Property_EC_1975_2026.pdf")
@@ -326,26 +330,9 @@ class ECMasterMerger:
 
         deduped_entries.sort(key=get_sort_key)
 
-        # Harvest Target Plot and Chain Parties from PR Lineage Deeds
-        if not target_plot and pr_lineage_deeds:
-            for d in pr_lineage_deeds:
-                for s in d.get("schedules", []):
-                    pn = str(s.get("plot_no", "")).strip()
-                    m = re.search(r'\b([0-9]+[A-Za-z]?)\b', pn)
-                    if m and m.group(1).upper() not in ["PLOT", "NEW", "EAST", "WEST", "NORTH", "SOUTH"]:
-                        target_plot = m.group(1).upper()
-                        break
-                    rem = str(s.get("schedule_remarks_full", ""))
-                    for m_r in re.finditer(r'(?:plot|மனை|பிளாட்)[\s\.\:\#\№\-]*(?:no\.?|எண்)?[\s\:\-]*([0-9]+[A-Za-z]?)\b', rem, re.I):
-                        val = m_r.group(1).upper()
-                        if val not in ["PLOT", "NEW", "EAST", "WEST", "NORTH", "SOUTH"]:
-                            target_plot = val
-                            break
-                if target_plot:
-                    break
-
+        # Re-harvest if still empty (HTML-index path may skip the first harvest).
         if not target_plot:
-            target_plot = "26"
+            target_plot = cls._harvest_target_unit(pr_lineage_deeds)
 
         chain_party_names = set()
         if pr_lineage_deeds:
@@ -358,17 +345,8 @@ class ECMasterMerger:
                         chain_party_names.add(norm)
 
         def extract_entry_plot(entry: Dict[str, Any]) -> Optional[str]:
-            for s in entry.get("schedules", []):
-                pn = str(s.get("plot_no", "")).strip()
-                m = re.search(r'\b([0-9]+[A-Za-z]?)\b', pn)
-                if m and m.group(1).upper() not in ["PLOT", "NEW", "EAST", "WEST", "NORTH", "SOUTH"]:
-                    return m.group(1).upper()
-                rem = str(s.get("schedule_remarks_full", ""))
-                for m_r in re.finditer(r'(?:plot|மனை|பிளாட்)[\s\.\:\#\№\-]*(?:no\.?|எண்)?[\s\:\-]*([0-9]+[A-Za-z]?)\b', rem, re.I):
-                    val = m_r.group(1).upper()
-                    if val not in ["PLOT", "NEW", "EAST", "WEST", "NORTH", "SOUTH"]:
-                        return val
-            return None
+            unit = ECMasterMerger._harvest_target_unit([entry])
+            return unit or None
 
         # Cross-reference, classify legal effects, and perform adverse risk analysis
         mortgage_tracker = {}  # doc_id -> entry
@@ -400,7 +378,7 @@ class ECMasterMerger:
             is_chain_executant = any(any(cp in e_norm for cp in chain_party_names) for e_norm in exec_names if e_norm)
 
             # 2-Tier Relevance Filter:
-            # Tier 1: Target Property (Plot 26) - confirmed title lineage or direct liabilities on Plot 26
+            # Tier 1: Target Property (explicit plot/flat from remarks or structured fields) - lineage or matching unit
             is_tier_1 = (
                 is_in_lineage
                 or (target_plot and entry_plot == target_plot)
@@ -545,7 +523,7 @@ class ECMasterMerger:
         """Builds an interactive, high-readability HTML title dossier from the master ledger."""
         t1_list = report.get("target_property_ledger_tier1", [])
         t2_list = report.get("layout_history_tier2", [])
-        target_plot = report.get("target_plot", "26")
+        target_plot = report.get("target_plot") or ""
 
         def build_rows(items):
             rows = []

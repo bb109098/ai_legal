@@ -28,6 +28,11 @@ from typing import Dict, List, Any, Optional, Tuple
 import pypdf
 import pdfplumber
 
+_ENGINES_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _ENGINES_DIR not in sys.path:
+    sys.path.insert(0, _ENGINES_DIR)
+from identity_utils import apply_remarks_to_schedule, repair_party_list, _should_stitch_party  # noqa: E402
+
 if hasattr(sys.stdout, 'reconfigure'):
     try:
         sys.stdout.reconfigure(encoding='utf-8')
@@ -377,15 +382,9 @@ class PDFDeterministicExtractor:
                 if doc_cell:
                     if current_entry:
                         if current_sched:
-                            if not current_sched.get("plot_no"):
-                                # Remarks only: boundary text names the NEIGHBOURING plots, never this plot.
-                                target_text = current_sched.get('schedule_remarks_full', '')
-                                p_fallback = re.search(r'(?:(?:மனை|மைன|பிளாட்)\s*(?:எண்|நெ|நம்பர்)?|Plot\s*(?:No\.?)?)[\s\.:]*([0-9]+[A-Za-z]?)', target_text, re.I)
-                                if p_fallback:
-                                    current_sched["plot_no"] = p_fallback.group(1).strip()
-                            current_entry["schedules"].append(current_sched)
+                            current_entry["schedules"].append(cls._finalize_schedule(current_sched))
                             current_sched = None
-                        entries.append(current_entry)
+                        entries.append(cls._finalize_entry(current_entry))
                         entry_idx += 1
 
                     m_doc = re.search(r'(\d{1,6})\s*/\s*(\d{4})', doc_cell)
@@ -498,13 +497,7 @@ class PDFDeterministicExtractor:
                         sm = re.search(r'(?:Schedule\s*([0-9]+|[A-Z])?\s*Details(?:\s*\(([^\)]*)\))?|அட்டவணை\s*([0-9]+)?\s*விவரங்கள்(?:\s*\(([^\)]*)\))?|அட்டவைண\s*([0-9]+)?\s*விவரங்கள்(?:\s*\(([^\)]*)\))?|Schedule\s*Details(?:\s*\(([^\)]*)\))?)', c, re.I)
                         if sm:
                             if current_sched:
-                                if not current_sched.get("plot_no"):
-                                    # Remarks only: boundary text names the NEIGHBOURING plots, never this plot.
-                                    target_text = current_sched.get('schedule_remarks_full', '')
-                                    p_fallback = re.search(r'(?:(?:மனை|மைன|பிளாட்)\s*(?:எண்|நெ|நம்பர்)?|Plot\s*(?:No\.?)?)[\s\.:]*([0-9]+[A-Za-z]?)', target_text, re.I)
-                                    if p_fallback:
-                                        current_sched["plot_no"] = p_fallback.group(1).strip()
-                                current_entry["schedules"].append(current_sched)
+                                current_entry["schedules"].append(cls._finalize_schedule(current_sched))
                                 current_sched = None
                             if "(After Rectification)" in c:
                                 s_id = "Schedule Details (After Rectification)"
@@ -718,14 +711,8 @@ class PDFDeterministicExtractor:
 
             if current_entry:
                 if current_sched:
-                    if not current_sched.get("plot_no"):
-                        # Remarks only: boundary text names the NEIGHBOURING plots, never this plot.
-                        target_text = current_sched.get('schedule_remarks_full', '')
-                        p_fallback = re.search(r'(?:(?:மனை|மைன|பிளாட்)\s*(?:எண்|நெ|நம்பர்)?|Plot\s*(?:No\.?)?)[\s\.:]*([0-9]+[A-Za-z]?)', target_text, re.I)
-                        if p_fallback:
-                            current_sched["plot_no"] = p_fallback.group(1).strip()
-                    current_entry["schedules"].append(current_sched)
-                entries.append(current_entry)
+                    current_entry["schedules"].append(cls._finalize_schedule(current_sched))
+                entries.append(cls._finalize_entry(current_entry))
 
         except Exception as e:
             pass
@@ -796,6 +783,37 @@ class PDFDeterministicExtractor:
             return m.group(1), m.group(2)
         return v, None
 
+
+    @classmethod
+    def _finalize_schedule(cls, sched: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        """Prefer explicit flat/plot/ward/block/TS/floor from remarks; strip leaked field labels."""
+        if not sched:
+            return sched
+        for key in ("plot_no", "flat_no", "floor_no", "ward_no", "block_no"):
+            v = str(sched.get(key) or "").strip()
+            if not v:
+                continue
+            stripped = re.sub(
+                r'^(?:Plot|Flat|Floor|Ward|Block|மனை|மைன|பிளாட்|ப்ளாட்|தள(?:ம்)?|வார்டு|பிளாக்)\s*(?:No\.?|எண்|நெ)?\s*',
+                '', v, flags=re.I
+            ).strip(" :-")
+            if stripped:
+                sched[key] = stripped
+        apply_remarks_to_schedule(sched)
+        return sched
+
+    @classmethod
+    def _finalize_entry(cls, entry: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        if not entry:
+            return entry
+        parties = entry.get("parties") or {}
+        for role in ("executants", "claimants"):
+            if parties.get(role):
+                parties[role] = repair_party_list(parties[role])
+        entry["parties"] = parties
+        entry["schedules"] = [cls._finalize_schedule(s) for s in (entry.get("schedules") or [])]
+        return entry
+
     @staticmethod
     def _split_party_cell(cell: str) -> List[str]:
         """
@@ -809,10 +827,14 @@ class PDFDeterministicExtractor:
         numbered = any(re.match(r'^[0-9]+\s*\.', l) for l in lines)
         out: List[str] = []
         for l in lines:
+            piece = re.sub(r'^[0-9]+\s*\.\s*', '', l).strip()
             if numbered and out and not re.match(r'^[0-9]+\s*\.', l):
                 out[-1] = out[-1] + " " + l
+            elif (not numbered) and out and _should_stitch_party(out[-1], piece):
+                glue = " " if not out[-1].endswith(",") else " "
+                out[-1] = out[-1] + glue + piece
             else:
-                out.append(re.sub(r'^[0-9]+\s*\.\s*', '', l).strip())
+                out.append(piece)
         return [o for o in out if o]
 
     @classmethod
@@ -1509,13 +1531,7 @@ class PDFDeterministicExtractor:
                 if sqft_m: sched["linear_dimensions"]["calculated_sqft"] = float(sqft_m.group(1))
                 if sqm_m: sched["linear_dimensions"]["calculated_sqm"] = float(sqm_m.group(1))
 
-        if not sched.get("plot_no"):
-            target_text = f"{sched.get('schedule_remarks_full', '')} {sched.get('boundaries', {}).get('raw', '')}"
-            p_fallback = re.search(r'(?:(?:மனை|மைன|பிளாட்)\s*(?:எண்|நெ|நம்பர்)?|Plot\s*(?:No\.?)?)[\s\.:]*([0-9]+[A-Za-z]?)', target_text, re.I)
-            if p_fallback:
-                sched["plot_no"] = p_fallback.group(1).strip()
-
-        return sched
+        return cls._finalize_schedule(sched)
 
     @classmethod
     def _parse_boundaries(cls, raw_b: str, extra_lines: List[str] = None) -> Dict[str, Any]:

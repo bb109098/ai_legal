@@ -27,6 +27,52 @@ The live portal is reachable from the Windows workstation
 (`D:\ai_legal_clean` on DESKTOP-CDU07D5), not from the shared agent box.
 The box holds the git checkout used to develop and test.
 
+## Current goal (as of 30 Nov 2026, 13:49 IST (Asia/Calcutta))
+
+The pipeline's **current** goal is to **fetch and download every EC entry**
+and to convert the official certificate **PDF to JSON faithfully**. Engine C
+title scrutiny is deferred and will be fine-tuned later as a separate stage.
+
+That means: every serial on the certified PDF is captured; rows and the four
+boundaries that wrap onto the next page are stitched; document number, year,
+dates, nature, parties, schedule, survey, extent, and boundaries are kept in
+the certificate's own Tamil and English; and the HTML 10-row extract is only
+a first-page cross-check, not the source of the ledger.
+
+### Raw EC data before the PDF (offline investigation)
+
+Saved search-result HTML and the portal's own EC view/download JavaScript
+were inspected. **No live searches were made.** The box cannot reach
+TNREGINET; no static JS was fetched from the portal either.
+
+| Source | What it actually carries | Vs the certified PDF |
+|--------|--------------------------|----------------------|
+| `#DocPropertyDesc` on the search result page | At most **10 rows × 6 columns** (a DisplayTag first page): typically document number/year, SRO, district, village, survey, property type. `pagelinks` is just `"1"`; client pagination never fires on the saved pages. | Index only. Missing parties, dates, nature, extent, boundaries, remarks, volume/page, PR. Not the full entry list when `countNoRecords` > 10. |
+| Sibling `*_records.json` | The same 10×6 first-page extract, written by the client from that HTML table. | Same limits. Not the ledger. |
+| Hidden `countNoRecords` | The portal's count for the window (e.g. 1579 Job 02 = **194**). | The Job 02 PDF has **191** unique serials 1–191, no gaps. The 3-count gap is a **source discrepancy**, not three dropped table rows. Record it; do not invent entries. |
+| Hidden `jsonString` / `previewECWisePdf` | Present on the search form, **empty at search time** on the saved pages. | Not a hidden full-entry JSON payload. |
+| DisplayTag `pagebanner` | May say "No items found." even when rows and a non-zero count are present. | Ignore as a nil signal. |
+| Portal JS (`printEC` / `generatePdf`) | `generatePdf()` just calls `printEC()`. `printEC` posts `actionVal=directPrintDwnLoad`, `screenId=700786`, template `8400004`. No JSON/XML results endpoint for the search rows was found in the saved scripts. | This is the endpoint that **renders the official PDF**. |
+| Official EC PDF (iText 7.0.4) | Text layer (selectable text). No annotations and no embedded file attachments were found. `pdfplumber` table extraction is the path of record; the text layer is available as a cross-check. | **Complete source** for every entry in the window that the certificate actually contains. |
+
+**Recommendation:** keep the certified PDF as the complete source of EC JSON.
+Use the HTML 10-row / 6-column extract only as a first-page cross-check
+(and keep `countNoRecords` as the portal's own count to reconcile against).
+Do not treat the search-result HTML as a substitute for the certificate.
+After each download, extract every PDF entry to JSON and compare the unique
+serial / document-id count with `countNoRecords`; a mismatch is a documented
+discrepancy, not a licence to invent rows.
+
+Page-break stitching lives in `PDFDeterministicExtractor._is_continuation_row`
+and `_stitch_continuation_cell`, locked by tests on the real 1579 Job 02
+certificate (96 pages) plus the sampled-row fixture. Schedule remarks are
+harvested by `engines/identity_utils.py` so flat/plot/ward/block/town-survey
+come from the remarks text (e.g. 8396 unit **C-1319**, ward **AJ**; 1579 plot
+**26**, ward **AG**, block **14**, TS **13**) and are never defaulted to plot
+26. Party wraps and `(முக.)` / `(முத.)` role tags are repaired without
+splitting a full name.
+
+
 ## EC search design (Engine B)
 
 The goal is a flawless title EC search: no missed survey, old survey, old
@@ -137,8 +183,12 @@ Details, numbers, and open questions: `docs/logs/2026-11-30_ec_portal_investigat
 
 ## Offline fixes later on 30 Nov 2026 (no portal calls)
 
-After the user's review of the 8396 gaps, four offline changes were made.
-Full narrative and reasons: the dated log, section 10.
+After the user's review of the 8396 gaps, planner/harvest changes were
+logged in section 10 of the dated log. A later offline pass the same
+afternoon (no portal calls) focused on EC PDF→JSON fidelity, remarks
+identity, party repair, and the raw-source investigation above. Details:
+the dated log, section 11.
+
 
 | Hash | What |
 |------|------|

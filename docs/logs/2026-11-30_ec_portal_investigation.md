@@ -650,6 +650,117 @@ fresh 100-request day, then another cap the following day if needed.
 
 Open questions 1, 3 and 7 from section 8 are addressed by this commit.
 Questions 2 (missing 3086 PDF), 4 (Engine B still schedules 1975), 5
-(error pages below 200), 6 (HTML 10-row extracts), 8 (`validVillage`), 9
-(identity parse) and 10 (comparing 13 Nov PDFs) remain.
+(error pages below 200), 8 (`validVillage`) and 10 (comparing 13 Nov PDFs)
+remain. Question 6 (HTML 10-row extracts) and question 9 (identity parse)
+are addressed in section 11 of this log.
 
+## 11. Offline afternoon — raw EC sources, PDF→JSON stitches, identity (no portal)
+
+Times are Asia/Calcutta (UTC+5:30). This pass used only saved run-folder
+files (1579 Job 02 certificate and search HTML, 8396 search HTML / 10-row
+extracts and deed remarks). **No portal searches. No static JS GETs** (the
+shared box cannot reach TNREGINET; the JS already embedded in the saved
+search HTML was read instead).
+
+### 11.1 Can we get RAW EC data before the PDF is rendered?
+
+**Short answer: not a complete substitute, from anything saved today.**
+
+Evidence from the 1579 Job 02 search page
+(`…/EC_JOB_02_MASTER_SRO_PRIMARY_…_01-Jan-1975_to_12-Nov-2026.pdf.search_resp.html`,
+86,688 bytes) and its sibling `*_records.json` (10 rows, 2,714 bytes),
+and from the same layout on the 13 Nov / 30 Nov 8396 search HTML:
+
+- `#DocPropertyDesc` is a DisplayTag table of **11 rows (header + 10)** and
+  **6 columns**. The sibling `_records.json` keys are
+  `doc_raw`, `doc_no`, `year`, `sro_name`, `district`, `village`,
+  `survey_no`, `property_type`. That is a **first-page discovery index**,
+  not the certificate.
+- DisplayTag `pagelinks` is `"1"`. There are no further page links on the
+  saved result pages, so the HTML never already carries every entry when
+  `countNoRecords` is above 10. The client `d-` / `-p=` pagination never
+  fires on these pages.
+- Hidden `jsonString` (used by `previewECWisePdf`) is **present but empty**
+  at search time. It is not a full-entry JSON/XML payload sitting in the
+  result HTML.
+- The inline EC script defines `printEC`, `generatePdf`, `previewPdfFun`,
+  `applyOnlineEC`, `searchDocYearWise`, `getVillageDetails`.
+  `generatePdf()` simply calls `printEC()`. `printEC` submits
+  `actionVal=directPrintDwnLoad`, `screenId=700786`, template `8400004`.
+  That is the endpoint that **generates the official PDF**. No separate
+  JSON or XML results endpoint for the same entries was found in the saved
+  scripts.
+- `countNoRecords=194` on that 1579 Job 02 HTML. The certified PDF has
+  **191 unique serials, 1–191, no gaps** (extractor and ledger agree). The
+  three-count difference is a **portal-count vs certificate discrepancy**,
+  not three missed table rows. Do not invent entries to close it. After
+  each download, extract all PDF entries and compare the unique count to
+  `countNoRecords`, and record any gap.
+- The PDF is produced by **iText 7.0.4**. It has a **text layer**
+  (selectable text). Annotations were empty; no embedded file attachments
+  were found. `pdfplumber.extract_tables()` is the path of record for
+  Engine B JSON; `extract_text()` is useful as a cross-check where a table
+  cell looks empty (some empty boundary cells are genuine
+  `-, -, -, -` or `East:, West:, North:, South:` labels with no values on
+  the certificate itself, flagged in earlier audits as
+  `EMPTY_ON_CERTIFICATE`).
+
+**Recommendation:** HTML-table-first is **not** viable as the primary
+source. Keep the **certified PDF as the complete source** of EC JSON, use
+the HTML 10×6 extract only as a first-page cross-check, and keep the PDF
+as the certified evidence. Improve table stitching and remarks identity
+rather than trying to replace the certificate with search HTML.
+
+The 30 Nov 8396 count-first run still has **no certified survey EC PDF**
+(budget exhausted / leftover windows uncertified). Its search HTML and
+10-row extracts were used only for this source comparison. 8396 remarks
+identity was taken from the Engine A deed extract (unit C-1319, ward AJ,
+block 2, TS 19), not from an EC certificate.
+
+### 11.2 Page-break-aware row stitching
+
+Rows that the iText table splits across a page boundary are already
+joined by `_is_continuation_row` + `_stitch_continuation_cell` (unlabelled
+continuation row, column mapped back onto dates / nature / parties /
+volume-page or the open schedule). Tests now lock this against the **real**
+1579 Job 02 PDF (96 pages, path under the saved run folders / box uploads)
+as well as the sampled-row fixture:
+
+- 191 unique document ids, serials `entry_index` 1–191 with no gaps
+- 995/1983 — last boundary sides on the next page
+- 5434/1983 — dates split across pages
+- 4889/1982 — schedule details / extent on one page, property type +
+  village on the next
+- wrapped `STREET NAME(ABISHEKAPURAM)` kept as one value
+- 1579/2021 — full remarks, four sides present, identity harvested as
+  plot **26**, ward **AG** (ஏஜி, not AJ / "esa"), block **14**, town
+  survey **13** (from `டி எஸ் எல் ஆர் சர்வே எண் 13`)
+
+Many "empty" boundaries in this certificate are genuine empty values on
+the PDF (`1873/1978`, `52/1983`, `2775/1983` trailing `-`; `6000/1989`
+empty `East:,West:,North:,South:` labels). Those are not missed stitches.
+
+### 11.3 Remarks identity and party repair (kept from the earlier 8396 review)
+
+`engines/identity_utils.py` is now shared by the three
+`pdf_deterministic_extractor.py` copies and `ec_master_merger.py`.
+
+- Prefer explicit flat/plot/ward/block/TS/floor from **schedule remarks**
+  (remarks only — never neighbouring plots named in the boundary text).
+- Strip leaked labels (`Plot No 26` → `26`).
+- The merger **no longer defaults** a missing target plot to `"26"`. It
+  harvests C-1319 from 8396-style remarks, or leaves the target empty.
+- `_split_party_cell` stitches unnumbered wraps (company suffix `LTD`,
+  surname comma, `(முக.)` / `(முத.)` role tags). `repair_party_list`
+  keeps already-formatted `party_ref` / unicode-normalized names when no
+  stitch is needed, and does not treat `(முக.)` as a separate party.
+  `(முக.)` = POWER_AGENT, `(முத.)` = AUTHORIZED_SIGNATORY.
+
+Engine C apartment/UDS mode and the containment-HTML tick were **not**
+implemented (scrutiny is deferred). Existing containment HTML in
+`title_scrutiny_engine.py` was left untouched.
+
+Open question 9 (identity parse) from section 8 is addressed for remarks
+flat/plot/ward/block/TS and party wrapping. Questions 2, 4, 5, 6, 8 and
+10 remain. Question 6 is now sharper: the HTML 10-row extract is an index
+page, not a missed pagination bug on these saved results.
