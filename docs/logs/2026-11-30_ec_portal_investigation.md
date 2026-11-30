@@ -550,7 +550,7 @@ PC only. Do not commit them.
 ## 10. Offline fixes later on 30 Nov 2026 (no further portal calls)
 
 The user asked for four code fixes before tomorrow's resume, with no more
-TNREGINET calls today. All work below is offline. Commit `06fc83296a426a795b87260e7527f1fef6f38ec9`. Tests after the changes:
+TNREGINET calls today. All work below is offline. Commit `1fbaf2a30e624ed7ec28a61a651500609e848c9c`. Tests after the changes:
 **209 passed** (was 200 + 9 new).
 
 ### (a) Planner harvests PR/parent portal data — why
