@@ -17,6 +17,7 @@ import json
 import time
 from datetime import datetime
 from typing import Dict, List, Any, Optional, Tuple
+from urllib.parse import urlencode
 import requests
 import urllib3
 from bs4 import BeautifulSoup
@@ -565,11 +566,114 @@ class ECPortalClient:
     # TNREGINET daily cap page ("Maximum Limit of 100 request for 1 day has been exceeded").
     # It is NOT a zero-record answer: every portal call must stop and the run is PORTAL_DAILY_LIMIT.
     DAILY_LIMIT_RE = re.compile(r'Maximum\s*Limit\s*of\s*\d+\s*request', re.I)
+    # Visible #incCaptcha text only. Do NOT run this against raw HTML: the page JS always
+    # contains the string "Please Enter Valid Captcha" as client-side validation source.
     CAPTCHA_FAIL_RE = re.compile(r'(?:please\s*enter\s*valid\s*captcha|invalid\s*captcha|captcha\s*expired|captcha\s*mismatch|wrong\s*captcha)', re.I)
     COUNT_VALUE_RE = re.compile(
         r'name=["\']countNoRecords["\'][^>]*value=["\'](\d+)["\']'
         r'|value=["\'](\d+)["\'][^>]*name=["\']countNoRecords["\']', re.I)
     DEFAULT_MAX_RECORDS = 200
+
+    @staticmethod
+    def visible_captcha_error(html: str) -> Optional[str]:
+        """Return the visible #incCaptcha text if the server filled it; ignore the JS source string."""
+        soup = BeautifulSoup(html or "", "html.parser")
+        el = soup.find(id="incCaptcha")
+        if not el:
+            return None
+        text = re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip()
+        return text or None
+
+    @classmethod
+    def is_unrendered_search_response(cls, html: str) -> bool:
+        """True when searchDocYearWise bounced back the blank EC form.
+
+        Official results pages also leave sroName/dates/survey inputs empty, but they
+        include a DocPropertyDesc table and a non-zero countNoRecords. A blank form
+        with the default count 0 and no results table is never a verified nil.
+        """
+        soup = BeautifulSoup(html or "", "html.parser")
+        if soup.find("table", id="DocPropertyDesc"):
+            return False
+        m = cls.COUNT_VALUE_RE.search(html or "")
+        rec_count = int(m.group(1) or m.group(2)) if m else None
+        if rec_count not in (None, 0):
+            return False
+
+        def _val(name: str) -> str:
+            el = soup.find(["input", "select"], attrs={"name": name}) or soup.find(id=name)
+            if not el:
+                return ""
+            if el.name == "select":
+                opt = el.find("option", selected=True)
+                return ((opt.get("value") if opt else "") or "").strip()
+            return (el.get("value") or "").strip()
+
+        sro = _val("sroName") or _val("cmb_SroName")
+        start = _val("txt_PeriodStartDt")
+        end = _val("txt_PeriodEndDt")
+        survey = _val("txt_SurveyNo") or _val("surveyNos") or _val("multi_SurveyNo")
+        form_looks_blank = (not sro) or (not start) or (not end) or (not survey)
+        # No results table + default/missing count + unfilled search fields: the POST did not execute.
+        return form_looks_blank or rec_count == 0
+
+    @classmethod
+    def unrendered_search_result(cls) -> Dict[str, Any]:
+        return {
+            "success": False,
+            "overflow": False,
+            "split_needed": False,
+            "nil": False,
+            "transient": False,
+            "unrendered": True,
+            "session_rejected": False,
+            "session_suspect": True,
+            "error": "UNRENDERED_SEARCH: search POST returned a blank form, not a result page",
+            "pdf_saved": None,
+            "records": [],
+            "pdf_status": "UNRENDERED_SEARCH",
+            "portal_record_count": None,
+            "count_field_present": False,
+        }
+
+    @classmethod
+    def build_ec_search_url(cls, csrf_token: str, payload: List[Tuple[str, str]], is_ward_block: bool = False) -> str:
+        """Build the search URL the way the portal JS does.
+
+        searchDocDtlsYearWise() appends the serialized form to the query string and
+        calls updateContainer(url, "", 'searchComponentSection') — an empty body.
+        Since 30 Nov 2026 a POST that puts the fields only in the body is answered
+        with a fresh blank form (new appTransId, default countNoRecords=0, no table).
+        """
+        if is_ward_block:
+            url = (
+                f"{cls.BASE_URL}?requestType=ApplicationRH&actionVal=searchWardBlockDetails"
+                f"&screenId=8400001&divId=searchComponentSection&isWardBlockWise=true"
+                f"&_csrf={csrf_token}"
+            )
+        else:
+            url = (
+                f"{cls.BASE_URL}?requestType=ApplicationRH&actionVal=searchDocYearWise"
+                f"&screenId=8400001&divId=searchComponentSection&isPlotFlatWise=false"
+                f"&_csrf={csrf_token}"
+            )
+        pairs = [(k, "" if v is None else str(v)) for k, v in (payload or [])]
+        qs = urlencode(pairs, doseq=True, encoding="utf-8")
+        return url + (("&" + qs) if qs else "")
+
+    EC_SEARCH_HEADERS = {
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "X-Requested-With": "XMLHttpRequest",
+    }
+
+    @classmethod
+    def post_ec_search(cls, session, csrf_token: str, payload: List[Tuple[str, str]],
+                       is_ward_block: bool = False, timeout: int = 45):
+        """POST a search the way the official page does: fields on the query string, empty body."""
+        headers = dict(cls.EC_SEARCH_HEADERS)
+        headers["Referer"] = cls.EC_SEARCH_URL
+        url = cls.build_ec_search_url(csrf_token, payload, is_ward_block=is_ward_block)
+        return session.post(url, data=b"", headers=headers, verify=False, timeout=timeout)
 
     @classmethod
     def is_daily_limit_page(cls, text: Any) -> bool:
@@ -770,19 +874,12 @@ class ECPortalClient:
             if village_id:
                 payload.append(('multi_cmb_Town', village_id))
                 payload.append(('multi_cmb_Town_Id', village_id))
-            search_url = f"{cls.BASE_URL}?requestType=ApplicationRH&actionVal=searchWardBlockDetails&screenId=8400001&divId=searchComponentSection&isWardBlockWise=true&_csrf={csrf_token}"
-        else:
-            search_url = f"{cls.BASE_URL}?requestType=ApplicationRH&actionVal=searchDocYearWise&screenId=8400001&divId=searchComponentSection&isPlotFlatWise=false&_csrf={csrf_token}"
-        headers = {
-            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-            'X-Requested-With': 'XMLHttpRequest',
-            'Referer': cls.EC_SEARCH_URL
-        }
 
         resp = None
         for attempt in range(1, 4):
             try:
-                resp = session.post(search_url, data=payload, headers=headers, verify=False, timeout=45)
+                # Fields go on the query string (official JS); do not log the URL (csrf/captcha).
+                resp = cls.post_ec_search(session, csrf_token, payload, is_ward_block=is_ward_block, timeout=45)
                 break
             except (ConnectionResetError, requests.exceptions.RequestException, Exception) as e_post:
                 log(f"      [!] searchDocYearWise network error (attempt {attempt}/3): {e_post}")
@@ -827,13 +924,18 @@ class ECPortalClient:
                 "portal_record_count": None,
                 "count_field_present": False
             }
-        # 2c. Captcha / session rejected (no count, no rows, explicit captcha text or nothing at all).
-        if not count_field_present and not has_results and cls.CAPTCHA_FAIL_RE.search(resp.text or ""):
-            log("      [!] Portal rejected the captcha / session on the search step (SESSION_REJECTED).")
+        # 2c. Captcha / session rejected — only a visible #incCaptcha message, never the JS source string.
+        captcha_msg = cls.visible_captcha_error(resp.text or "")
+        if captcha_msg and not has_results:
+            log(f"      [!] Portal rejected the captcha / session on the search step (SESSION_REJECTED): {captcha_msg}")
             return {"success": False, "overflow": False, "split_needed": False, "nil": False, "transient": False,
                     "session_rejected": True, "error": "SESSION_REJECTED: captcha/session not accepted",
                     "pdf_saved": None, "records": [], "pdf_status": "SESSION_REJECTED",
                     "portal_record_count": None, "count_field_present": False}
+        # 2d. Search bounced back the blank form (default count 0, no results table). Never a nil.
+        if cls.is_unrendered_search_response(resp.text or ""):
+            log("      [!] Search POST returned a blank EC form (UNRENDERED_SEARCH); not a zero-record result.")
+            return cls.unrendered_search_result()
         # 3. Universal Overflow Evaluation (HTML countNoRecords / explicit overflow prompt only)
         is_overflow = False
         if max_records is None:

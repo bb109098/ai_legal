@@ -1,0 +1,206 @@
+"""Guards for unrendered EC search pages and visible-only captcha errors.
+
+A missing search is never a negative (nil) result. The 30 Nov 2026 probe against
+TNREGINET showed searchDocYearWise returning the blank form (default
+countNoRecords=0, no DocPropertyDesc) when the POST put fields only in the body.
+The official page JS appends the serialized form to the query string.
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+ENGINE_B = Path(__file__).resolve().parents[1] / "engines" / "engine_b"
+sys.path.insert(0, str(ENGINE_B))
+
+from ec_portal_client import ECPortalClient  # noqa: E402
+from ec_engine_orchestrator import ECEngineOrchestrator  # noqa: E402
+
+
+# JS source always contains this phrase; it is not a server error by itself.
+_JS_CAPTCHA = (
+    "<script>if(captche==null || captche==\"\") { "
+    "document.getElementById(\"incCaptcha\").innerHTML ='Please Enter Valid Captcha'; "
+    "$(\"#incCaptcha\").show(); flag=false; }</script>"
+)
+
+BLANK_FORM_HTML = f"""
+<html><title>Personal Details</title>
+{_JS_CAPTCHA}
+<form id="feedBackForm" name="feedBackForm" action="web?" method="post">
+  <input type="hidden" name="appTransId" id="appTransId" value="671137197"/>
+  <input type="hidden" name="surveyNos" value=""/>
+  <input type="hidden" name="sroName" id="sroName" value=""/>
+  <input type="hidden" name="txt_PeriodStartDt" id="txt_PeriodStartDt" value=""/>
+  <input type="hidden" name="txt_PeriodEndDt" id="txt_PeriodEndDt" value=""/>
+  <input type="hidden" name="txt_SurveyNo" id="txt_SurveyNo" value=""/>
+  <input type="hidden" name="countNoRecords" id="countNoRecords" value="0"/>
+  <input type="hidden" name="isECValid" id="isECValid" value="N"/>
+  <input type="hidden" name="txt_Captcha" id="txt_Captcha" value=""/>
+  <span id="incCaptcha" class="alertmsg"></span>
+</form>
+<table id="multiAddSurvey"><tr><th>Village</th><th>Survey No.</th></tr></table>
+</html>
+"""
+
+RESULTS_HTML = f"""
+<html><title>Personal Details</title>
+{_JS_CAPTCHA}
+<form id="feedBackForm" name="feedBackForm" action="web?" method="post">
+  <input type="hidden" name="appTransId" id="appTransId" value="651894481"/>
+  <input type="hidden" name="surveyNos" value=""/>
+  <input type="hidden" name="sroName" id="sroName" value=""/>
+  <input type="hidden" name="txt_PeriodStartDt" id="txt_PeriodStartDt" value=""/>
+  <input type="hidden" name="txt_PeriodEndDt" id="txt_PeriodEndDt" value=""/>
+  <input type="hidden" name="txt_SurveyNo" id="txt_SurveyNo" value=""/>
+  <input type="hidden" name="countNoRecords" id="countNoRecords" value="98"/>
+  <input type="hidden" name="isECValid" id="isECValid" value="N"/>
+  <span id="incCaptcha" class="alertmsg"></span>
+</form>
+<span class="pagebanner">No items found.</span>
+<span class="pagelinks"><strong>1</strong></span>
+<table id="DocPropertyDesc">
+  <tr><th>Document No.</th><th>Sub Registrar Office</th></tr>
+  <tr><td>1234/2019</td><td>Trichy Joint 1</td></tr>
+</table>
+<input type="button" name="btn_ApplyEC" value="Apply Online"/>
+</html>
+"""
+
+EMPTY_TABLE_NIL_HTML = """
+<html>
+<input type="hidden" name="countNoRecords" id="countNoRecords" value="0"/>
+<span class="pagebanner">No items found.</span>
+<table id="DocPropertyDesc">
+  <tr><th>Document No.</th><th>Sub Registrar Office</th></tr>
+</table>
+</html>
+"""
+
+VISIBLE_CAPTCHA_HTML = f"""
+<html>
+{_JS_CAPTCHA}
+<input type="hidden" name="countNoRecords" id="countNoRecords" value="0"/>
+<input type="hidden" name="sroName" value=""/>
+<input type="hidden" name="txt_PeriodStartDt" value=""/>
+<input type="hidden" name="txt_PeriodEndDt" value=""/>
+<input type="hidden" name="txt_SurveyNo" value=""/>
+<span id="incCaptcha" class="alertmsg">Please Enter Valid Captcha</span>
+</html>
+"""
+
+_KW = dict(
+    auth_token="t",
+    csrf_token="c",
+    captcha_code="x",
+    sro_info={"sro_id": "20445:1", "sro_name": "Trichy Joint 1", "district_id": "20034", "zone_id": "6"},
+    survey_items=[{"village_id": "17908", "survey_no": "173", "subdivision_no": "2H"}],
+    start_date="30-Jul-2019",
+    end_date="20-May-2020",
+    base_form_fields=[("x", "y")],
+    log_callback=lambda m: None,
+)
+
+
+class _Resp:
+    def __init__(self, text=""):
+        self.text = text
+        self.content = text.encode()
+        self.status_code = 200
+
+
+class _CaptureSession:
+    def __init__(self, html):
+        self.html = html
+        self.posts = []
+
+    def post(self, url, data=None, **kw):
+        self.posts.append({"url": url, "data": data, "headers": kw.get("headers") or {}})
+        return _Resp(self.html)
+
+    def get(self, url, **kw):
+        return _Resp("<html></html>")
+
+
+def test_js_captcha_string_is_not_a_visible_error():
+    assert ECPortalClient.visible_captcha_error(BLANK_FORM_HTML) is None
+    assert ECPortalClient.visible_captcha_error(RESULTS_HTML) is None
+
+
+def test_visible_incaptcha_is_a_server_error():
+    assert ECPortalClient.visible_captcha_error(VISIBLE_CAPTCHA_HTML) == "Please Enter Valid Captcha"
+
+
+def test_blank_form_is_unrendered_not_results():
+    assert ECPortalClient.is_unrendered_search_response(BLANK_FORM_HTML) is True
+    assert ECPortalClient.is_unrendered_search_response(RESULTS_HTML) is False
+    assert ECPortalClient.is_unrendered_search_response(EMPTY_TABLE_NIL_HTML) is False
+
+
+def test_execute_blank_form_is_not_nil():
+    sess = _CaptureSession(BLANK_FORM_HTML)
+    res = ECPortalClient.execute_ec_search(session=sess, **_KW)
+    assert res["success"] is False
+    assert res["nil"] is False
+    assert res["unrendered"] is True
+    assert res["pdf_status"] == "UNRENDERED_SEARCH"
+    assert res["portal_record_count"] is None
+    assert ECEngineOrchestrator.classify_window_result(res)["outcome"] == "FAILED"
+    assert ECEngineOrchestrator.classify_window_result(res)["ok"] is False
+
+
+def test_execute_blank_form_count_only_is_not_nil():
+    res = ECPortalClient.execute_ec_search(session=_CaptureSession(BLANK_FORM_HTML), count_only=True, **_KW)
+    assert res["nil"] is False and res["pdf_status"] == "UNRENDERED_SEARCH"
+
+
+def test_execute_visible_captcha_is_session_rejected():
+    res = ECPortalClient.execute_ec_search(session=_CaptureSession(VISIBLE_CAPTCHA_HTML), **_KW)
+    assert res["session_rejected"] is True
+    assert res["nil"] is False
+    assert res["pdf_status"] == "SESSION_REJECTED"
+    # JS-only captcha string on a blank form is unrendered, not captcha-rejected
+    res2 = ECPortalClient.execute_ec_search(session=_CaptureSession(BLANK_FORM_HTML), **_KW)
+    assert not res2.get("session_rejected")
+    assert res2["pdf_status"] == "UNRENDERED_SEARCH"
+
+
+def test_execute_results_page_is_not_unrendered():
+    # count 98 with a results table must not be treated as a failed or nil search
+    # (count_only short-circuits before PDF download)
+    res = ECPortalClient.execute_ec_search(session=_CaptureSession(RESULTS_HTML), count_only=True, **_KW)
+    assert res["success"] is True
+    assert res["nil"] is False
+    assert not res.get("unrendered")
+    assert res["portal_record_count"] == 98
+    assert res["pdf_status"] == "COUNT_ONLY"
+
+
+def test_empty_results_table_with_count_zero_may_be_nil():
+    res = ECPortalClient.execute_ec_search(session=_CaptureSession(EMPTY_TABLE_NIL_HTML), count_only=True, **_KW)
+    assert res["success"] is True and res["nil"] is True
+    assert not res.get("unrendered")
+    assert res["portal_record_count"] == 0
+    v = ECEngineOrchestrator.classify_window_result(res)
+    assert v["ok"] is True and v["outcome"] == "NIL_VERIFIED"
+
+
+def test_search_post_puts_fields_on_query_string_with_empty_body():
+    sess = _CaptureSession(RESULTS_HTML)
+    ECPortalClient.execute_ec_search(session=sess, count_only=True, **_KW)
+    assert len(sess.posts) == 1
+    post = sess.posts[0]
+    assert post["data"] == b""
+    url = post["url"]
+    assert "actionVal=searchDocYearWise" in url
+    assert "txt_PeriodStartDt=30-Jul-2019" in url
+    assert "txt_PeriodEndDt=20-May-2020" in url
+    assert "multi_SurveyNo=173" in url
+    assert "multi_SubDivisionNo=2H" in url
+    assert "multi_cmb_Village=17908" in url
+    assert "sroName=Trichy+Joint+1" in url or "sroName=Trichy%20Joint%201" in url
+    assert post["headers"].get("Referer") == ECPortalClient.EC_SEARCH_URL
+    # The official JS also sends captcha on the query string; do not print it.
+    assert "txt_Captcha=" in url

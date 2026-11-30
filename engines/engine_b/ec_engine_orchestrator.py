@@ -398,7 +398,7 @@ class ECEngineOrchestrator:
                     res = _exec(start, end, out_pdf_path, print_attempts)
                     used = 1
                     mode = "reused" if reused else "new"
-                    if reused and (res.get("session_rejected") or res.get("session_suspect")):
+                    if reused and (res.get("session_rejected") or res.get("session_suspect") or res.get("unrendered")):
                         session_stats["reuse_rejected"] += 1
                         log("      [session] SESSION_REUSE_REJECTED: portal did not accept the reused captcha/session; "
                             "retrying this window once with a new session.")
