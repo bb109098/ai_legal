@@ -1000,3 +1000,117 @@ Expected portal hits for 1579/2021 (206 → 83 + 123), one successful pass:
 
 No live portal call was made for this change.
 
+
+
+## 17. AL-6 review tightenings (offline, 30 Nov 2026 evening, IST)
+
+No portal calls were made for this section. Work is on branch
+`fix/pr-lineage-citation-traversal-and-urban-tslr`, continuing from the two-phase
+fetch (`c0b7784`) and the design note at `f6a7829`.
+
+### Q8 — property rows vs `countNoRecords` (do not adopt the invariant)
+
+Every available certified survey EC PDF was measured with
+`PDFDeterministicExtractor._extract_survey_ec_entries` and
+`extract_from_pdf` (both agreed). Companion `countNoRecords` came from the
+saved `*.pdf.search_resp.html`.
+
+| Certificate | Bytes | Unique serials | Property rows (schedules) | Portal `countNoRecords` | rows == portal? |
+|---|---:|---:|---:|---:|---|
+| 1579 Job 02, 12 Nov 2026 (214255 / 221335), 01-Jan-1975 to 12-Nov-2026 | 577125 | 191 (serials 1–191, no gaps) | 194 | 194 | yes |
+| 1579 Job 02, 12 Nov 2026 (222543), same window | 570100 | 191 | 194 | 194 | yes |
+| 1579 Job 02, 13 Nov 2026, 01-Jan-1975 to 13-Nov-2026 | 577124 | 191 | 194 | 194 | yes |
+| 1579 Job 05 PARENT_SF_173_2, 13 Nov 2026, 01-Jan-1975 to 31-Dec-2021 | 249759 | 42 (serials 1–42, no gaps) | 44 | **23** | **no** |
+
+Job 02 has three double-schedule deeds (serials 150 = 93/2018, 182 = 369/2025,
+187 = 6932/2025). Distinct `(serial, schedule index)` = 194, which equals the
+portal count on every Job 02 copy. Distinct `(serial, survey, village)` = 192,
+so the Job 02 match is schedule/property rows, not survey+village.
+
+Job 05 is a real 1–42 certificate sitting next to a search HTML whose
+`countNoRecords` is 23. Unique serials (42) and property rows (44) both
+disagree with the portal field. The 13 Nov 8396/2022 “98-record cert” has
+**no certified survey EC PDF** in
+`output/run_20261113_113542_Doc_8396_2022_Trichy_Joint_1` (or the later
+count-first folder): only `*.search_resp.html` and first-page
+`*_records.json` (~10 rows). That window could not be measured.
+
+**Decision:** the property-row rule does **not** hold on every available
+certificate, so it is **not** adopted as the reconciliation invariant.
+Identity and CERTIFIED keep comparing **unique serials** to the portal
+count, with **no tolerance**. A mismatch stays a mismatch; test code was
+not retuned to make Job 02 “agree” (existing
+`tests/test_ec_pdf_identity.py` already asserts `portal_count=194` is a
+COUNT mismatch and `unique == 191`). Property-row counts are reported as a
+diagnostic only.
+
+### Known-deed recall
+
+A known deed whose registration date falls in a `NIL_VERIFIED` window is
+`CONTRADICTED_NIL` (search specification suspected wrong). A miss in a
+certified window is `KNOWN_DEED_MISSING`. Either finding **blocks any
+CLEAR / COMPLETE verdict** and writes planner feedback to widen villages,
+surveys and SROs (not just a warning). Shown in
+`EC_Coverage_Reconciliation` and `FINAL_OUTPUT/README.txt`.
+
+### Fetch behaviour (AL-6)
+
+- 190 remains a **portal-count** (`countNoRecords`) cap, not a property-row cap.
+- Optimistic first contact: a fresh session searches the full period and, if
+  the count is ≤190, prints immediately in that same session. Only overflow
+  continues into the Phase 1 counting tree (the overflow search is the root
+  count; it is not recounted) and Phase 2 fresh-session downloads.
+- Date split is proportional: `k = ceil(C/160)` contiguous pieces. Children
+  must still sum to the parent (coverage warning if not).
+- Minimum span stays **31 days**, then escalates: below 31 days down to 1
+  day, then a survey-row split, then `OVERFLOW_AT_MIN_SPAN` as a visible hole.
+- Print attempts cap at 3. Circuit breaker trips after 2 consecutive
+  **search/print** failures (captcha OCR retries do not count), and the
+  reason + earliest retry time are persisted in `ec_request_ledger.json` so
+  resume/restart honours the pause. A cheap health GET and 2–5 s jitter
+  (disabled in tests via `AI_LEGAL_EC_JITTER_S=0`) run before a new session.
+  The budget counts application POSTs and captcha fetches, not static/404.
+  When the “Maximum Limit of 100 request” page first appears, the ledger
+  hit total is logged.
+- `as_on_date` is pinned in IST at run start and saved in
+  `ec_query_plan.json`. On resume, certified windows ending before the old
+  as-on stay immutable; the tail is re-counted under the new as-on and marked
+  `TAIL_GREW` when extra records appear after the old as-on.
+- Survey hierarchy: `173/2H` now also searches `173/2` and `173`. Levels
+  added only by expansion are tagged `scope=BROADER_PARENT_SURVEY` with
+  `provenance=hierarchy_expansion`; cited/harvested pairs stay
+  `from_deed`. Previously the planner only unioned surveys harvested from
+  deeds (primary, cited parents, layout, bare) and did **not** derive
+  ancestors automatically. Shown in the reconciliation report.
+
+### Deferred (noted, not implemented as product changes)
+
+- Content-fingerprint dedupe (H): key match + fingerprint differ → flag, no
+  merge; fingerprint match + SRO differ → `CROSS_SRO_DUPLICATE_SUSPECTED`.
+- Village → SRO history table, and `getVillageDetails` SRO-history probes.
+- JSON schema enrichment (Q10), a PyMuPDF second extractor, caching certified
+  windows across flats, and queue UX.
+
+These wait until session behaviour is known from exp1 / exp2.
+
+### Experiments (prepared, not run)
+
+- `scripts/exp1_ec_session_semantics.py` — one session: search small window A,
+  then small window B, then print; record which certificate prints.
+- `scripts/exp2_ec_session_reload.py` — validated session, GET the search page
+  again, search+print, does it need a new captcha?
+
+Each script states expected outcomes up front, has a hit budget, stops at the
+first anomaly, uses 1579 windows with known saved counts, and writes sanitised
+results plus ledger hits per step. They are dry-run unless `--go` and
+`AI_LEGAL_EC_LIVE_EXPERIMENT=1` are both set. **Run order when approved:
+exp1 → exp2 → only then a 1579 end-to-end.** Combined budget about 15 hits.
+
+### Expected hits for 1579/2021 (206 → two leaves, e.g. 83+123)
+
+Unchanged from AL-5 if the optimistic first contact overflows and is reused
+as the Phase 1 root count: **3 count searches + 2 download searches + 2
+prints**, plus 1 count session and 2 download sessions (typically one
+`getVillageDetails` per search). A later ≤190 property would be 1 search + 1
+print in a single session.
+

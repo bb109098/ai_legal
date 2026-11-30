@@ -863,6 +863,27 @@ class ECPortalClient:
                 "error": f"PORTAL_DAILY_LIMIT: 'Maximum Limit of 100 request' page at {where}"}
 
     @classmethod
+    def health_get(cls, session=None, timeout: int = 15, log_callback=None) -> Dict[str, Any]:
+        """Cheap GET of the portal origin before opening a search session."""
+        import os
+        if (os.environ.get("AI_LEGAL_EC_SKIP_HEALTH") or "").strip() in ("1", "true", "yes"):
+            return {"ok": True, "status_code": 0, "skipped": True}
+        from ec_constants import PORTAL_ORIGIN
+        log = log_callback or (lambda m: None)
+        sess = session
+        if sess is None:
+            sess = requests.Session()
+        try:
+            r = sess.get(PORTAL_ORIGIN + "/", timeout=timeout, verify=False)
+            ok = 200 <= int(r.status_code) < 400
+            if not ok:
+                log(f"      [!] Portal health GET returned HTTP {r.status_code}")
+            return {"ok": ok, "status_code": int(r.status_code)}
+        except Exception as e:
+            log(f"      [!] Portal health GET failed: {e}")
+            return {"ok": False, "status_code": None, "error": str(e)}
+
+    @classmethod
     def inspect_ec_pdf(cls, content: bytes) -> Dict[str, Any]:
         """
         Deterministically classifies downloaded bytes as an authentic EC certificate or not.

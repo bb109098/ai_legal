@@ -140,11 +140,18 @@ def count_pdf_serials(pdf_path: str) -> Optional[Dict[str, int]]:
         return None
     entries = res.get("entries") or []
     ids = set()
+    property_rows = 0
     for e in entries:
         reg = e.get("registration_particulars", {}) or {}
         d_id = reg.get("document_id") or f"{reg.get('document_number')}/{reg.get('registration_year')}"
         ids.add(str(d_id))
-    return {"unique": len(ids) if ids else len(entries), "rows": len(entries)}
+        scheds = e.get("schedules") or []
+        property_rows += max(len(scheds), 1)
+    return {
+        "unique": len(ids) if ids else len(entries),
+        "rows": len(entries),
+        "property_rows": property_rows if entries else 0,
+    }
 
 
 def identify_ec_pdf(
@@ -161,13 +168,12 @@ def identify_ec_pdf(
     """
     Returns {ok, reason, header, serials, mismatches}.
     ok is True only when the file is an authentic-looking EC whose header
-    matches the requested window and whose serial count is compatible with
-    the portal count (unique or row count may match; a known 191-vs-194
-    style gap is recorded but does not by itself flip ok if the header matches
-    and a count was extracted — actually the plan says count serials against
-    portal count and reject a mismatch. Be strict: if portal_count is set and
-    neither unique nor rows equals it, ok=False with COUNT_MISMATCH.
-    Empty Search Period on some genuine certificates is not a date mismatch.
+    matches the requested window and whose unique-serial count equals the
+    portal count when one is provided. Property-row (schedule) counts are
+    reported as a diagnostic only — they are not the identity invariant
+    (Q8 did not hold on every available certificate; see investigation log
+    §17). A COUNT mismatch has no tolerance. Empty Search Period on some
+    genuine certificates is not a date mismatch.
     """
     mismatches: List[str] = []
     try:
@@ -196,9 +202,11 @@ def identify_ec_pdf(
             mismatches.append("DATE_RANGE")
 
     serials = count_pdf_serials(pdf_path)
+    # Keep MISMATCH: identity uses unique serials vs portal count. Do not pass
+    # a window just because property_rows happen to equal countNoRecords.
     if portal_count is not None and serials is not None:
-        cands = [v for v in (serials.get("unique"), serials.get("rows")) if isinstance(v, int)]
-        if portal_count not in cands:
+        unique = serials.get("unique")
+        if not isinstance(unique, int) or unique != portal_count:
             mismatches.append("COUNT")
     elif portal_count is not None and serials is None:
         mismatches.append("COUNT_UNREADABLE")

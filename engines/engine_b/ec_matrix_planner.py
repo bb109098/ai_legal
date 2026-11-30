@@ -823,22 +823,45 @@ class ECMatrixPlanner:
         # villages go into ONE query per SRO, 01-Jan-1975 to today. The orchestrator counts it first
         # and halves the period only while the count exceeds the record threshold. Villages are
         # grouped 3 per query later (after portal village matching).
-        union_pairs = sorted(set(primary_surveys) | set(parent_surveys) | set(layout_surveys) | set(bare_surveys))
+        harvested_pairs = sorted(set(primary_surveys) | set(parent_surveys) | set(layout_surveys) | set(bare_surveys))
+        try:
+            from ec_survey_hierarchy import annotate_survey_hierarchy, PROVENANCE_HIERARCHY, SCOPE_BROADER_PARENT
+        except ImportError:
+            from engines.engine_b.ec_survey_hierarchy import (  # type: ignore
+                annotate_survey_hierarchy, PROVENANCE_HIERARCHY, SCOPE_BROADER_PARENT,
+            )
+        survey_meta = annotate_survey_hierarchy(harvested_pairs)
+        union_pairs = [(m["survey"], m["subdivision"]) for m in survey_meta]
+        hierarchy_expanded = [m for m in survey_meta if m.get("provenance") == PROVENANCE_HIERARCHY]
         union_queries = []
         if union_pairs:
             for uq_idx, sro_info in enumerate(sros_by_era if sros_by_era else [{"sro_name": "", "first_seen_year": 1975, "last_seen_year": current_year}], start=1):
                 sro_name = sro_info["sro_name"]
+                n_broader = len(hierarchy_expanded)
+                rationale = (
+                    f"Count-first combined search: every deed-reflected survey and village "
+                    f"in {sro_name or 'the SRO'}, {cls.SYSTEM_START_DATE} to {current_date_str}."
+                )
+                if n_broader:
+                    shown = ", ".join(
+                        (f"{m['survey']}/{m['subdivision']}" if m["subdivision"] else m["survey"])
+                        for m in hierarchy_expanded
+                    )
+                    rationale += (
+                        f" Also includes {n_broader} parent survey level(s) added by hierarchy "
+                        f"expansion (scope={SCOPE_BROADER_PARENT}): {shown}."
+                    )
                 union_queries.append({
                     "query_id": f"UQ_{uq_idx:02d}_{sro_name.replace(' ', '_') or 'SRO'}",
                     "track": "COUNT_FIRST_UNION",
                     "sro_name": sro_name,
                     "deed_villages": sorted(villages),
                     "surveys": [[a, b] for a, b in union_pairs],
+                    "survey_meta": survey_meta,
                     "date_start": cls.SYSTEM_START_DATE,
                     "date_end": current_date_str,
                     "search_mode": "SURVEY_WISE",
-                    "rationale": f"Count-first combined search: every deed-reflected survey ({len(union_pairs)}) and village "
-                                 f"in {sro_name or 'the SRO'}, {cls.SYSTEM_START_DATE} to {current_date_str}.",
+                    "rationale": rationale,
                 })
 
         plan = {
@@ -852,6 +875,11 @@ class ECMatrixPlanner:
                 "parent_surveys": [f"{s}/{sub}" if sub else s for s, sub in sorted(parent_surveys)],
                 "layout_surveys": [f"{s}/{sub}" if sub else s for s, sub in sorted(layout_surveys)],
                 "bare_surveys": sorted(s for s, _ in bare_surveys),
+                "survey_meta": survey_meta,
+                "hierarchy_expanded_surveys": [
+                    (f"{m['survey']}/{m['subdivision']}" if m["subdivision"] else m["survey"])
+                    for m in hierarchy_expanded
+                ],
                 "plot_numbers": list(plot_numbers),
                 "flat_numbers": list(flat_numbers),
                 "tslr_entries": tslr_entries,

@@ -62,14 +62,36 @@ class FakePortal:
     def __call__(self, start, end, out_pdf_path="", print_attempts=None, count_only=False,
                  expected_count=None, attempt=1, **kw):
         self.calls.append((start, end))
+        optimistic = bool(kw.get("optimistic"))
+        if self.daily_limit_after is not None and len(self.calls) > self.daily_limit_after:
+            return ECPortalClient.daily_limit_result("test")
+        c = self.count(start, end)
+        if optimistic:
+            if c > self.threshold:
+                self.count_calls.append((start, end))
+                return {"success": False, "overflow": True, "split_needed": True, "portal_record_count": c,
+                        "count_field_present": True, "pdf_status": "OVERFLOW", "count_only": True}
+            if c == 0:
+                self.count_calls.append((start, end))
+                return {"success": True, "nil": True, "portal_record_count": 0, "count_field_present": True,
+                        "count_only": True, "pdf_status": "COUNT_ONLY"}
+            # Fits in one session: this first search is also the print.
+            self.download_calls.append((start, end))
+            self.download_sessions.append(id(self) + attempt + len(self.download_calls))
+            if (start, end) in self.error_windows:
+                return {"success": False, "transient": True, "pdf_status": "PORTAL_TRANSIENT_ERROR",
+                        "portal_record_count": c, "count_field_present": True}
+            with open(out_pdf_path, "wb") as fp:
+                fp.write(b"%PDF-1.4 " + (start + ".." + end).encode() + b"x" * 2000)
+            recorded = (expected_count if expected_count is not None else c) + self.pdf_count_delta.get((start, end), 0)
+            self.pdf_counts[out_pdf_path] = recorded
+            return {"success": True, "pdf_saved": out_pdf_path, "pdf_status": "CERTIFIED", "portal_record_count": c,
+                    "count_field_present": True}
         if count_only:
             self.count_calls.append((start, end))
         else:
             self.download_calls.append((start, end))
             self.download_sessions.append(id(self) + attempt + len(self.download_calls))
-        if self.daily_limit_after is not None and len(self.calls) > self.daily_limit_after:
-            return ECPortalClient.daily_limit_result("test")
-        c = self.count(start, end)
         if count_only:
             if c > self.threshold:
                 return {"success": False, "overflow": True, "split_needed": True, "portal_record_count": c,
@@ -87,7 +109,7 @@ class FakePortal:
             return {"success": False, "transient": True, "pdf_status": "PORTAL_TRANSIENT_ERROR", "portal_record_count": c,
                     "count_field_present": True}
         with open(out_pdf_path, "wb") as fp:
-            fp.write(b"%PDF-1.4 " + b"x" * 2000)
+            fp.write(b"%PDF-1.4 " + (start + ".." + end).encode() + b"x" * 2000)
         # Identity target is the Phase-1 count when provided.
         recorded = (expected_count if expected_count is not None else c) + self.pdf_count_delta.get((start, end), 0)
         self.pdf_counts[out_pdf_path] = recorded
@@ -140,9 +162,10 @@ def test_split_sum_mismatch_is_a_coverage_warning(tmp_path):
 def test_small_window_needs_one_search_only(tmp_path):
     portal = FakePortal(_dates(26))
     rec = _runner(tmp_path, portal).run_query(Q)
-    assert portal.count_calls == [("01-Jan-1975", "14-Nov-2026")]
+    # Optimistic first contact: one search that also prints when count <= 190.
+    assert portal.count_calls == []
     assert portal.download_calls == [("01-Jan-1975", "14-Nov-2026")]
-    assert len(portal.calls) == 2 and rec["windows"][0]["status"] == CF.CERTIFIED
+    assert len(portal.calls) == 1 and rec["windows"][0]["status"] == CF.CERTIFIED
 
 
 # ------------------------------------------------------------------ 2. threshold
@@ -396,6 +419,7 @@ def _orch_env(monkeypatch, tmp_path, fake_exec, plan):
     monkeypatch.setattr(orch_mod.ECPortalClient, "match_villages_with_dual_registry", classmethod(
         lambda cls, **kw: {"matched_villages": [("1", "K-Abishekapuram")], "unresolved_villages": []}))
     monkeypatch.setattr(orch_mod.ECPortalClient, "execute_ec_search", classmethod(lambda cls, **kw: fake_exec(**kw)))
+    monkeypatch.setattr(orch_mod.ECPortalClient, "health_get", classmethod(lambda cls, *a, **k: {"ok": True, "status_code": 200, "skipped": True}))
     return run, inits
 
 

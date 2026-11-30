@@ -112,34 +112,44 @@ certificate* downloads as possible.
 2. Emit **one combined query per SRO** (`union_queries` in the search plan).
    All surveys for that SRO go in the same search (survey rows are
    unlimited). **At most 3 villages per search**; extra villages are batched.
-3. **Phase 1 — count only** (`user.log`: `Phase 1: counting...`): POST the
-   official search (`searchDocYearWise`) *without* generating a certificate
-   PDF, and read `countNoRecords`. One portal session may be reused for
-   every count, including after an overflow split (no print happens here,
-   so the report buffer cannot poison a later download).
-4. If the count is **190 or fewer** (`EC_OVERFLOW_THRESHOLD`; override with
-   `--ec-max-records` / `AI_LEGAL_EC_MAX_RECORDS`), the window is saved in
-   `ec_query_plan.json` as `COUNTED` (or `NIL_VERIFIED` when the count is
-   0). Counts are reused on `--resume_run`; they are not searched again.
-5. If the count is **over 190**, bisect the date range and repeat Phase 1
-   (minimum span 31 days). Do not download a certificate for an overflowing
-   window.
+3. **Optimistic first contact:** a fresh session searches the full period.
+   If `countNoRecords` is **190 or fewer**, it prints immediately in that
+   same session (the session's first search). The cap is the portal count,
+   not a property-row count. If the count is **over 190**, that search is
+   kept as the Phase 1 root count (it is not recounted) and the run
+   continues below.
+4. **Phase 1 — count only** (`user.log`: `Phase 1: counting...`), only after
+   overflow: POST the official search without printing, and split the
+   period into `k = ceil(C/160)` date-proportional pieces. Child counts
+   must sum to the parent (else a coverage warning). The first-stage
+   minimum span is **31 days**; overflow below that escalates down to 1
+   day, then a survey-row split, then `OVERFLOW_AT_MIN_SPAN` as a visible
+   hole. One portal session may be reused for every count. Leaves are
+   saved in `ec_query_plan.json` with the IST `as_on_date`. Certified
+   windows ending before the old as-on are immutable on resume; the tail
+   is re-counted under the new as-on and marked `TAIL_GREW` when extra
+   records are dated after the old as-on. `NIL_VERIFIED` when the count
+   is 0.
+5. Parent survey levels are added automatically (`173/2H` also searches
+   `173/2` and `173`). Expansion-only rows are tagged
+   `scope=BROADER_PARENT_SURVEY` / `provenance=hierarchy_expansion`.
 6. **Phase 2 — download** (`user.log`: `Phase 2: downloading window i/N`):
    for each counted leaf with 0 < count ≤ 190, open a **brand-new** portal
-   session (new cookies, new captcha), do **exactly one** search for that
-   period, and print immediately in that session. A second search is never
-   run in a download session. A same-window retry opens another fresh
-   session (backoff 30s / 2m / 5m / 10m) and is never date-split. The
-   printed PDF is identified (SRO, villages, surveys, dates) and its
-   serial count is checked against the **Phase-1** count, not the Phase-2
-   HTML count. `--fetch-mode auto|direct|browser` selects HTTP print, a
-   Playwright click of the portal's own Print link, or auto fallback.
-   This supersedes the earlier db6ee26 “rotate after overflow, then
-   search+print in the new session” policy: counting and downloading are
-   now strictly separate phases.
-   For 1579/2021 (206 → 83 + 123) the expected hits are **3 count searches
+   session, do **exactly one** search for that period, and print
+   immediately. A same-window retry opens another fresh session (at most
+   3 attempts). Two consecutive search/print failures (not captcha OCR
+   retries) trip `PORTAL_UNHEALTHY`; the reason and earliest retry time
+   are persisted in the request ledger so resume/restart honours the
+   pause. Identity compares unique serials to the **Phase-1** portal
+   count, with no tolerance (the property-row rule was measured and **not**
+   adopted — see investigation log §17). Known target and PR/parent deeds
+   must appear in the final ledger; `CONTRADICTED_NIL` / `KNOWN_DEED_MISSING`
+   **block any CLEAR verdict** and feed back to the planner to widen
+   villages, surveys and SROs.
+   For 1579/2021 (206 → 83 + 123) the expected hits stay **3 count searches
    + 2 download searches + 2 prints**, plus 1 count session and 2 download
-   sessions.
+   sessions, because the first contact overflows and is reused as the root
+   count. A later ≤190 property would be 1 search + 1 print in one session.
 7. Combine downloaded certificates, dedupe records, and reconcile PDF /
    HTML counts against each window's `countNoRecords` (the Phase-1 count). Any mismatch or
    undownloaded window is `NOT_CHECKED`, never "no encumbrance".
@@ -263,6 +273,7 @@ Do not force-push this branch.
 
 ## Dated logs
 
+- [2026-11-30 — AL-6 review tightenings: Q8, recall, split, breaker, as-on, hierarchy (section 17)](logs/2026-11-30_ec_portal_investigation.md#17-al-6-review-tightenings-offline-30-nov-2026-evening-ist)
 - [2026-11-30 — Two-phase count then per-window fresh-session download (section 16)](logs/2026-11-30_ec_portal_investigation.md#16-two-phase-count-then-per-window-fresh-session-download-no-live-portal)
 - [2026-11-30 — 1579/2021 17:36 IST live test (section 15): print payload was correct; overflow session poisoned later prints](logs/2026-11-30_ec_portal_investigation.md#15-15792021-1736-ist-live-test--print-payload-correct-session-poisoned-after-overflow)
 - [2026-11-30 — Print request vs the browser, 190-record cap, production-grade fetch (section 14)](logs/2026-11-30_ec_portal_investigation.md)

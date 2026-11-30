@@ -20,10 +20,24 @@ EC_OVERFLOW_THRESHOLD = 190
 # persistent ledger and stop before starting a hit that would exceed this.
 DAILY_REQUEST_BUDGET = 100
 
-# directPrintDwnLoad attempts on the SAME window (no date split). First try
-# is immediate; subsequent tries wait for these backoffs (seconds).
-PRINT_MAX_ATTEMPTS = 5
-PRINT_BACKOFF_S: Tuple[int, ...] = (30, 120, 300, 600)
+# Print attempts per window (a same-window retry is a brand-new session).
+# 5 attempts were too expensive (~6 hits each). 3 is the cap.
+PRINT_MAX_ATTEMPTS = 3
+PRINT_BACKOFF_S: Tuple[int, ...] = (30, 120)
+
+# Circuit breaker: this many consecutive print failures *across windows*
+# pause the whole run as PORTAL_UNHEALTHY (resumable).
+PRINT_CIRCUIT_BREAKER = 2
+
+# Proportional split: k = ceil(C / SPLIT_TARGET_RECORDS) date-proportional pieces.
+SPLIT_TARGET_RECORDS = 160
+
+# First-stage date-split floor (31 days). Overflow at or below this still
+# escalates: split down to 1 day, then survey-row split, then OVERFLOW_AT_MIN_SPAN.
+MIN_DATE_SPAN_DAYS = 31
+ABSOLUTE_MIN_SPAN_DAYS = 1
+# Alias kept so older imports keep working.
+LEGACY_MIN_SPAN_DAYS = MIN_DATE_SPAN_DAYS
 
 FETCH_MODE_DIRECT = "direct"
 FETCH_MODE_BROWSER = "browser"
@@ -76,3 +90,23 @@ def normalize_fetch_mode(value: str | None) -> str:
     if mode not in FETCH_MODES:
         raise ValueError(f"Unknown fetch mode {value!r}; expected one of {FETCH_MODES}")
     return mode
+
+
+def split_target_records() -> int:
+    return _env_int("AI_LEGAL_EC_SPLIT_TARGET", SPLIT_TARGET_RECORDS)
+
+
+def print_max_attempts() -> int:
+    return _env_int("AI_LEGAL_EC_PRINT_MAX_ATTEMPTS", PRINT_MAX_ATTEMPTS)
+
+
+def print_circuit_breaker() -> int:
+    return _env_int("AI_LEGAL_EC_PRINT_CIRCUIT_BREAKER", PRINT_CIRCUIT_BREAKER)
+
+
+def min_span_days() -> int:
+    return _env_int("AI_LEGAL_EC_MIN_SPAN_DAYS", MIN_DATE_SPAN_DAYS)
+
+
+def absolute_min_span_days() -> int:
+    return _env_int("AI_LEGAL_EC_ABSOLUTE_MIN_SPAN_DAYS", ABSOLUTE_MIN_SPAN_DAYS)

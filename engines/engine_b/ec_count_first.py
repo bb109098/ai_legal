@@ -6,10 +6,19 @@ Agreed design (user, Nov 2026; confirmed t70u — two strict phases):
   Phase 1 COUNT (session may be reused across counts; no certificate is printed):
     1. ONE combined EC query per SRO. Villages go 3 per query; survey rows are unlimited.
     2. Search the full period WITHOUT a PDF and read countNoRecords.
-    3. While a window's count > threshold (default 190) halve the period and count each half.
-       Child counts must sum to the parent (else a coverage warning). A window that cannot
-       be halved below the minimum span is marked OVERFLOW_AT_MIN_SPAN.
-    4. Every counted leaf is saved in ec_query_plan.json and reused on resume (no recount).
+    3. While a window's count > threshold (default 190) split the period into
+       k = ceil(C/160) date-proportional pieces and count each piece. Child counts
+       must sum to the parent (else a coverage warning). Date splitting stays at a
+       31-day floor first, then escalates below 31 days down to 1 day, then a
+       survey-row split; a single survey still overflowing on one day is
+       OVERFLOW_AT_MIN_SPAN (a visible hole).
+    4. Every counted leaf is saved in ec_query_plan.json (with as_on_date) and
+       reused on resume (no recount of certified immutable windows).
+    0. Optimistic first contact: a fresh session searches the full period and, if
+       the count is ≤190, prints immediately in that same session (it is the
+       session's first search). Only an overflow continues into the Phase 1
+       counting tree (the overflow search is reused as the root count) and
+       Phase 2 fresh-session downloads.
 
   Phase 2 DOWNLOAD (one brand-new portal session per window; never a second search in it):
     5. For each counted leaf with 0 < count <= threshold, open a fresh session (new cookies,
@@ -28,11 +37,17 @@ Both return an execute_ec_search-style dict. Fully testable offline.
 import os
 import json
 import hashlib
+import time
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from ec_date_splitter import ECDateSplitter
-from ec_constants import overflow_threshold, PRINT_MAX_ATTEMPTS, print_backoffs
+from ec_constants import (
+    overflow_threshold, PRINT_MAX_ATTEMPTS, print_backoffs,
+    split_target_records, print_max_attempts, print_circuit_breaker,
+    MIN_DATE_SPAN_DAYS, ABSOLUTE_MIN_SPAN_DAYS,
+)
+from ec_timing import pin_as_on_date, now_ist
 
 PLAN_FILENAME = "ec_query_plan.json"
 
@@ -49,13 +64,17 @@ IDENTITY_MISMATCH = "IDENTITY_MISMATCH"
 PORTAL_DAILY_LIMIT = "PORTAL_DAILY_LIMIT"
 BUDGET_EXHAUSTED = "BUDGET_EXHAUSTED"
 FAILED = "FAILED"
-OK_STATUSES = (CERTIFIED, NIL_VERIFIED)
+PORTAL_UNHEALTHY = "PORTAL_UNHEALTHY"
+TAIL_GREW = "TAIL_GREW"
+OK_STATUSES = (CERTIFIED, NIL_VERIFIED, TAIL_GREW)
 COUNTED_REUSE_STATUSES = (
     CERTIFIED, NIL_VERIFIED, COUNTED, PRINT_FAILED, IDENTITY_MISMATCH,
     INCOMPLETE_COUNT_MISMATCH, OVERFLOW_AT_MIN_SPAN, PORTAL_ERROR,
+    PORTAL_UNHEALTHY, TAIL_GREW,
 )
 DOWNLOAD_RETRY_STATUSES = (
     COUNTED, PRINT_FAILED, IDENTITY_MISMATCH, INCOMPLETE_COUNT_MISMATCH, PORTAL_ERROR,
+    PORTAL_UNHEALTHY,
 )
 
 
@@ -75,6 +94,9 @@ def default_max_searches() -> int:
 
 
 def default_min_span_days() -> int:
+    # Stay at 31 days first. Escalation below 31 (down to 1 day, then survey-row
+    # split, then OVERFLOW_AT_MIN_SPAN) is handled in the runner, not by lowering
+    # this default.
     return _env_int("AI_LEGAL_EC_MIN_SPAN_DAYS", 31)
 
 
@@ -278,9 +300,12 @@ def apply_uncovered_queries_to_saved_plan(
 
 
 def count_pdf_records(pdf_path: str) -> Optional[Dict[str, int]]:
-    """EC transactions extracted from a certificate PDF: {"unique": distinct document ids,
-    "rows": extracted entries} (None if unreadable). Live-test open question: whether the portal's
-    countNoRecords counts documents or schedule rows, so a match on either is accepted."""
+    """EC transactions extracted from a certificate PDF.
+
+    Returns unique document ids, entry count, and property-row (schedule) count.
+    Identity / CERTIFIED compares unique serials to the portal count; property
+    rows are diagnostic only (Q8 did not hold on every available certificate).
+    """
     try:
         from pdf_deterministic_extractor import PDFDeterministicExtractor
         res = PDFDeterministicExtractor.extract_from_pdf(pdf_path)
@@ -288,11 +313,20 @@ def count_pdf_records(pdf_path: str) -> Optional[Dict[str, int]]:
         return None
     entries = res.get("entries") or []
     ids = set()
+    property_rows = 0
     for e in entries:
         reg = e.get("registration_particulars", {}) or {}
         d_id = reg.get("document_id") or f"{reg.get('document_number')}/{reg.get('registration_year')}"
         ids.add(str(d_id))
-    return {"unique": len(ids) if ids else len(entries), "rows": len(entries)}
+        scheds = e.get("schedules") or []
+        property_rows += max(len(scheds), 1) if e else 0
+    if not entries:
+        property_rows = 0
+    return {
+        "unique": len(ids) if ids else len(entries),
+        "rows": property_rows if entries else 0,
+        "entries": len(entries),
+    }
 
 
 class ECCountFirstRunner:
@@ -313,9 +347,13 @@ class ECCountFirstRunner:
         on_daily_limit: Optional[Callable[[], None]] = None,
         user_log: Optional[Callable[[str], None]] = None,
         download_fn: Optional[Callable[..., Dict[str, Any]]] = None,
+        ledger: Any = None,
+        as_on_date: Optional[str] = None,
     ):
         self.search_fn = search_fn
         self.download_fn = download_fn
+        self.ledger = ledger
+        self._as_on_override = as_on_date
         self.threshold = int(threshold if threshold is not None else default_threshold())
         self.min_span_days = int(min_span_days if min_span_days is not None else default_min_span_days())
         self.max_searches = int(max_searches if max_searches is not None else default_max_searches())
@@ -329,10 +367,18 @@ class ECCountFirstRunner:
         self._on_daily_limit = on_daily_limit or (lambda: None)
         self.searches_used = 0
         self.daily_limit_hit = False
+        self.portal_unhealthy = False
         self.plan = load_plan(plan_path)
         self.plan.setdefault("settings", {})
         self.plan["settings"].update({"threshold": self.threshold, "min_span_days": self.min_span_days,
-                                      "max_searches": self.max_searches})
+                                      "max_searches": self.max_searches,
+                                      "absolute_min_span_days": ABSOLUTE_MIN_SPAN_DAYS,
+                                      "split_target_records": split_target_records()})
+        # self.ledger already set from the constructor argument
+        self.as_on_date = None  # set in run_query
+        self._pdf_hashes: Dict[str, Tuple[str, str]] = {}
+        self._tail_old: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        self._root_optimistic_done = False
 
     # ------------------------------------------------------------------ helpers
     @staticmethod
@@ -375,6 +421,137 @@ class ECCountFirstRunner:
             return isinstance(w.get("search_count"), int) and int(w["search_count"]) > 0
         return False
 
+
+    def _surveys_key(self, surveys: Optional[List[Any]] = None) -> Tuple[Tuple[str, str], ...]:
+        return tuple(_survey_key(s) for s in (surveys or []))
+
+    def _call_search(self, **kwargs) -> Dict[str, Any]:
+        try:
+            return self.search_fn(**kwargs) or {}
+        except TypeError:
+            # Older fakes / transports may not accept every keyword.
+            kwargs.pop("optimistic", None)
+            kwargs.pop("expected_count", None)
+            kwargs.pop("attempt", None)
+            kwargs.pop("count_only", None)
+            try:
+                return self.search_fn(**kwargs) or {}
+            except TypeError:
+                return self.search_fn(
+                    start=kwargs.get("start"), end=kwargs.get("end"),
+                    out_pdf_path=kwargs.get("out_pdf_path", ""),
+                    print_attempts=kwargs.get("print_attempts", 0),
+                ) or {}
+
+    def _pin_as_on(self) -> str:
+        pinned = self._as_on_override or pin_as_on_date()
+        self.as_on_date = pinned
+        if not self.plan.get("as_on_date"):
+            self.plan["as_on_date"] = pinned
+            self.plan["as_on_pinned_at"] = now_ist().isoformat()
+        return pinned
+
+    def _breaker_blocks(self) -> bool:
+        led = self.ledger
+        if self.portal_unhealthy:
+            return True
+        if led is not None and hasattr(led, "breaker_blocks") and led.breaker_blocks():
+            self.portal_unhealthy = True
+            return True
+        return False
+
+    def _note_sp_success(self) -> None:
+        led = self.ledger
+        if led is not None and hasattr(led, "note_search_print_success"):
+            led.note_search_print_success()
+
+    def _note_sp_failure(self, reason: str) -> bool:
+        """Return True if the circuit breaker has now tripped."""
+        led = self.ledger
+        if led is None or not hasattr(led, "note_search_print_failure"):
+            return False
+        info = led.note_search_print_failure(reason)
+        if info.get("tripped"):
+            self.portal_unhealthy = True
+        return bool(info.get("tripped"))
+
+    def _prepare_tail(self, query: Dict[str, Any], done: Dict[Tuple[str, str], Dict[str, Any]]):
+        """On resume, keep old as-on for certified immutable windows; re-count the tail."""
+        old = self.plan.get("as_on_date")
+        new = self.as_on_date
+        if not old or not new or old == new:
+            return query, done, None
+        try:
+            old_dt = ECDateSplitter.parse_date(old)
+            new_dt = ECDateSplitter.parse_date(new)
+        except Exception:
+            return query, done, None
+        if new_dt <= old_dt:
+            return query, done, None
+        immutable: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        tails = []
+        for (s, e), w in done.items():
+            w.setdefault("as_on_date", old)
+            try:
+                end_dt = ECDateSplitter.parse_date(e)
+            except Exception:
+                immutable[(s, e)] = w
+                continue
+            if end_dt < old_dt and w.get("status") in (CERTIFIED, NIL_VERIFIED, TAIL_GREW):
+                immutable[(s, e)] = w
+            elif end_dt >= old_dt:
+                tails.append(dict(w))
+            else:
+                immutable[(s, e)] = w
+        if not tails:
+            # Query itself ended on the old as-on: extend and recount the open end.
+            try:
+                q_end = ECDateSplitter.parse_date(query.get("date_end") or "")
+            except Exception:
+                q_end = None
+            if q_end == old_dt:
+                q = dict(query)
+                q["date_end"] = new
+                self.plan["prior_as_on_date"] = old
+                self.plan["as_on_date"] = new
+                return q, immutable, {"old_as_on": old, "new_as_on": new, "tails": []}
+            return query, done, None
+        q = dict(query)
+        q["date_end"] = new
+        self.plan["prior_as_on_date"] = old
+        self.plan["as_on_date"] = new
+        # Re-count each tail with its start .. new as-on (windows that ended on the old as-on).
+        for w in tails:
+            new_end = new if ECDateSplitter.parse_date(w["date_end"]) >= old_dt else w["date_end"]
+            self._tail_old[(w["date_start"], new_end)] = w
+        return q, immutable, {"old_as_on": old, "new_as_on": new, "tails": tails}
+
+    def _overflow_action(self, rec, qid, start, end, done, depth, count, surveys) -> Optional[int]:
+        """31-day floor, then escalate to 1 day, then survey-row split, then hole."""
+        span = self._span_days(start, end)
+        reason = f"count {count} > threshold {self.threshold}"
+        if span > self.min_span_days:
+            self.user_log(f"OVERFLOW  {qid}  {start} .. {end}  count={count}  — proportional split")
+            return self._split(rec, qid, start, end, done, depth, count, reason, surveys)
+        if span > ABSOLUTE_MIN_SPAN_DAYS:
+            self.user_log(
+                f"OVERFLOW  {qid}  {start} .. {end}  count={count}  — escalate below "
+                f"{self.min_span_days}d toward {ABSOLUTE_MIN_SPAN_DAYS}d"
+            )
+            return self._split(rec, qid, start, end, done, depth, count, reason + " (escalation <31d)", surveys)
+        if len(surveys or []) > 1:
+            self.user_log(f"OVERFLOW  {qid}  {start} .. {end}  count={count}  — survey-row split")
+            return self._split_surveys(rec, qid, start, end, done, depth, count, surveys)
+        self.log(
+            f"      [!] {count} records in {start}..{end} (> {self.threshold}) at minimum "
+            f"span {span}d with a single survey row. Marking {OVERFLOW_AT_MIN_SPAN}."
+        )
+        self._leaf(rec, start, end, OVERFLOW_AT_MIN_SPAN, count,
+                   reason=f"count {count} > threshold {self.threshold} at minimum span {span} days "
+                          f"after survey-row split",
+                   surveys=list(surveys or rec.get("surveys") or []))
+        return count
+
     # ------------------------------------------------------------------ main
     def run_query(self, query: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -389,6 +566,38 @@ class ECCountFirstRunner:
         # spending a new count search on them.
         self._prev_split = {(n["date_start"], n["date_end"]): n["search_count"] for n in prev.get("split_tree", [])
                             if isinstance(n.get("search_count"), int) and n["search_count"] > self.threshold}
+        self._pin_as_on()
+        if self._breaker_blocks():
+            br = self.ledger.get_breaker() if self.ledger is not None and hasattr(self.ledger, "get_breaker") else {}
+            rec = {
+                "query_id": qid,
+                "signature": sig,
+                "sro_name": query.get("sro_name", ""),
+                "villages": list(query.get("villages") or []),
+                "surveys": [list(p) for p in (query.get("surveys") or [])],
+                "date_start": query["date_start"],
+                "date_end": query["date_end"],
+                "threshold": self.threshold,
+                "windows": [],
+                "split_tree": [],
+                "warnings": [{"type": PORTAL_UNHEALTHY, "reason": (br or {}).get("reason"),
+                              "earliest_retry": (br or {}).get("earliest_retry")}],
+                "resumed_windows": 0,
+                "status": PORTAL_UNHEALTHY,
+                "as_on_date": self.plan.get("as_on_date"),
+            }
+            rec["windows"].append({
+                "date_start": query["date_start"], "date_end": query["date_end"],
+                "status": PORTAL_UNHEALTHY,
+                "reason": (br or {}).get("reason") or "circuit breaker open",
+                "search_count": None,
+            })
+            self.plan["queries"][sig] = rec
+            self._save()
+            self.user_log(f"{PORTAL_UNHEALTHY}  {qid}  breaker open until {(br or {}).get('earliest_retry')}")
+            return rec
+
+        query, done, tail_info = self._prepare_tail(query, done)
         rec = {
             "query_id": qid,
             "signature": sig,
@@ -402,13 +611,27 @@ class ECCountFirstRunner:
             "split_tree": [],   # every counted node, for audit
             "warnings": [],
             "resumed_windows": 0,
+            "as_on_date": self.plan.get("as_on_date"),
         }
+        if tail_info:
+            rec["prior_as_on_date"] = tail_info.get("old_as_on")
         self.plan["queries"][sig] = rec
         if done:
             self.log(f"      [↺] Resume: {len(done)} counted window(s) of {qid} reused from {PLAN_FILENAME}.")
 
         self.user_log("Phase 1: counting...")
-        self._process(rec, qid, query["date_start"], query["date_end"], done, depth=0)
+        if tail_info and tail_info.get("tails"):
+            # Prefix already certified under the old as-on stays; only the tail is re-counted.
+            for w in done.values():
+                rec["windows"].append(dict(w, resumed=True, as_on_date=w.get("as_on_date") or tail_info.get("old_as_on")))
+                rec["resumed_windows"] += 1
+            for w in tail_info["tails"]:
+                new_end = rec["date_end"]
+                self._process(rec, qid, w["date_start"], new_end, done={}, depth=0,
+                              surveys=[list(p) for p in (w.get("surveys") or rec["surveys"])])
+        else:
+            self._process(rec, qid, query["date_start"], query["date_end"], done, depth=0,
+                          surveys=[list(p) for p in rec["surveys"]])
         self._save()
 
         self._download_leaves(rec, qid)
@@ -439,15 +662,20 @@ class ECCountFirstRunner:
         return inside if cur == e0 + timedelta(days=1) else []
 
     def _leaf(self, rec, start, end, status, count=None, reason="", **extra) -> Dict[str, Any]:
+        surveys = extra.pop("surveys", None)
         w = {"date_start": start, "date_end": end, "status": status, "search_count": count,
-             "villages": rec["villages"], "surveys": rec["surveys"], "reason": reason}
+             "villages": rec["villages"],
+             "surveys": list(surveys if surveys is not None else rec["surveys"]),
+             "reason": reason,
+             "as_on_date": extra.pop("as_on_date", None) or self.plan.get("as_on_date")}
         w.update(extra)
         rec["windows"].append(w)
         self._save()
         return w
 
-    def _process(self, rec, qid, start, end, done, depth) -> Optional[int]:
+    def _process(self, rec, qid, start, end, done, depth, surveys=None) -> Optional[int]:
         """Returns the window's search count when known (for the parent sum check)."""
+        surveys = [list(p) for p in (surveys if surveys is not None else rec.get("surveys") or [])]
         tiled = self._covered_by_resume(done, start, end)
         if tiled:
             for w in tiled:
@@ -458,57 +686,63 @@ class ECCountFirstRunner:
             return sum(counts) if all(isinstance(c, int) for c in counts) else None
 
         prev_cnt = getattr(self, "_prev_split", {}).get((start, end))
-        if prev_cnt is not None and self._span_days(start, end) > self.min_span_days:
+        if prev_cnt is not None and self._span_days(start, end) > ABSOLUTE_MIN_SPAN_DAYS:
             rec["split_tree"].append({"date_start": start, "date_end": end, "depth": depth, "search_count": prev_cnt,
                                       "pdf_status": "OVERFLOW", "session": "resumed_count"})
-            return self._split(rec, qid, start, end, done, depth, prev_cnt, reason=f"resumed count {prev_cnt} > threshold {self.threshold}")
+            return self._overflow_action(rec, qid, start, end, done, depth, prev_cnt, surveys)
 
-        if self._stopped():
-            self._leaf(rec, start, end, PORTAL_DAILY_LIMIT, reason="daily limit reached earlier in this run; not searched")
+        if self._stopped() or self._breaker_blocks():
+            status = PORTAL_UNHEALTHY if self._breaker_blocks() and not self._is_daily_limited() else PORTAL_DAILY_LIMIT
+            self._leaf(rec, start, end, status, reason="stopped before search", surveys=surveys)
             return None
         if self.searches_used >= self.max_searches:
             self.user_log(f"BUDGET_EXHAUSTED  {qid}  {start} .. {end}  (not searched)")
-            self._leaf(rec, start, end, BUDGET_EXHAUSTED, reason=f"search budget {self.max_searches} exhausted; not searched")
+            self._leaf(rec, start, end, BUDGET_EXHAUSTED, reason=f"search budget {self.max_searches} exhausted; not searched",
+                       surveys=surveys)
             return None
 
         out_pdf = self._pdf_path(qid, start, end)
-        self.log(f"      [Count] {qid} {start} .. {end} (depth={depth}, threshold={self.threshold})")
-        res = self.search_fn(start=start, end=end, out_pdf_path=out_pdf, print_attempts=0,
-                             count_only=True) or {}
+        optimistic = (depth == 0 and not self._root_optimistic_done and not done
+                      and start == rec.get("date_start") and end == rec.get("date_end")
+                      and not self._tail_old)
+        if optimistic:
+            self._root_optimistic_done = True
+            self.log(f"      [First contact] {qid} {start} .. {end} (print immediately if count <= {self.threshold})")
+            self.user_log(f"FIRST_CONTACT  {qid}  {start} .. {end}")
+            res = self._call_search(start=start, end=end, out_pdf_path=out_pdf, print_attempts=1,
+                                    count_only=False, optimistic=True)
+        else:
+            self.log(f"      [Count] {qid} {start} .. {end} (depth={depth}, threshold={self.threshold})")
+            res = self._call_search(start=start, end=end, out_pdf_path=out_pdf, print_attempts=0,
+                                    count_only=True)
         self.searches_used += int(res.get("_searches_used") or 1)
         count = res.get("portal_record_count")
         count = int(count) if isinstance(count, (int, float)) or (isinstance(count, str) and count.isdigit()) else None
         node = {"date_start": start, "date_end": end, "depth": depth, "search_count": count,
-                "pdf_status": res.get("pdf_status"), "session": res.get("_session_mode")}
+                "pdf_status": res.get("pdf_status"), "session": res.get("_session_mode"),
+                "optimistic": bool(optimistic)}
         rec["split_tree"].append(node)
 
         if res.get("daily_limit"):
             self.daily_limit_hit = True
             self._on_daily_limit()
             self.log("      [!] PORTAL_DAILY_LIMIT: stopping all portal calls. Window is NOT 'no records'.")
-            self._leaf(rec, start, end, PORTAL_DAILY_LIMIT, count, reason="'Maximum Limit of 100 request' page")
+            self._leaf(rec, start, end, PORTAL_DAILY_LIMIT, count, reason="'Maximum Limit of 100 request' page",
+                       surveys=surveys)
             return count
 
-        span = self._span_days(start, end)
         if res.get("split_needed") or res.get("overflow"):
-            if span <= self.min_span_days:
-                self.log(f"      [!] {count} records in {start}..{end} (> {self.threshold}) but span {span}d <= minimum {self.min_span_days}d.")
-                self._leaf(rec, start, end, OVERFLOW_AT_MIN_SPAN, count,
-                           reason=f"count {count} > threshold {self.threshold} at minimum span {span} days")
-                return count
-            self.user_log(f"OVERFLOW  {qid}  {start} .. {end}  count={count}  — split")
-            return self._split(rec, qid, start, end, done, depth, count, reason=f"count {count} > threshold {self.threshold}")
+            return self._overflow_action(rec, qid, start, end, done, depth, count, surveys)
 
         if res.get("nil"):
             if res.get("count_field_present") and (count or 0) == 0:
                 self.user_log(f"NIL  {qid}  {start} .. {end}  count=0")
-                self._leaf(rec, start, end, NIL_VERIFIED, 0, reason="countNoRecords=0")
+                self._leaf(rec, start, end, NIL_VERIFIED, 0, reason="countNoRecords=0", surveys=surveys)
                 return 0
-            self._leaf(rec, start, end, FAILED, count, reason="NIL_UNVERIFIED (count field not rendered)")
+            self._leaf(rec, start, end, FAILED, count, reason="NIL_UNVERIFIED (count field not rendered)",
+                       surveys=surveys)
             return None
 
-        # Phase 1 never prints. A clean count at or below the threshold is saved
-        # and downloaded later in a fresh session.
         blocked = res.get("transient") or res.get("daily_limit") or res.get("session_rejected") or res.get("unrendered") or (
             res.get("pdf_status") in (
                 "PORTAL_TRANSIENT_ERROR", "ERROR_PAGE", "PRINT_FAILED", "IDENTITY_MISMATCH",
@@ -516,15 +750,33 @@ class ECCountFirstRunner:
                 "PORTAL_DAILY_LIMIT",
             )
         )
-        if count is not None and count <= self.threshold and not blocked and (
-            res.get("count_field_present") or res.get("count_only") or res.get("success")
-            or res.get("pdf_status") in ("COUNT_ONLY", "COUNTED", None)
-        ):
-            self.user_log(f"COUNTED  {qid}  {start} .. {end}  count={count}")
-            self._leaf(rec, start, end, COUNTED, count, reason="Phase 1 count; download deferred")
+        # Optimistic first contact printed in the same session.
+        pdf = res.get("pdf_saved")
+        if optimistic and count is not None and count <= self.threshold and res.get("success") and pdf and os.path.exists(pdf):
+            w = self._leaf(rec, start, end, COUNTED, count, reason="optimistic first contact printed",
+                           surveys=surveys)
+            self._apply_pdf_count(rec, qid, w, pdf, count, res.get("identity") or {}, res.get("print_meta") or {})
             return count
 
-        self._leaf(rec, start, end, FAILED, count, reason=str(res.get("pdf_status") or res.get("error") or "SEARCH_FAILED"))
+        if optimistic and count is not None and count <= self.threshold and blocked:
+            # Count is known but the first-contact print failed; Phase 2 retries in a fresh session.
+            self.user_log(f"COUNTED  {qid}  {start} .. {end}  count={count}  (print deferred after first-contact failure)")
+            self._leaf(rec, start, end, COUNTED, count, reason="first-contact print failed; Phase 2 will retry",
+                       surveys=surveys)
+            return count
+        if count is not None and count <= self.threshold and not blocked and (
+            res.get("count_field_present") or res.get("count_only") or res.get("success")
+            or res.get("pdf_status") in ("COUNT_ONLY", "COUNTED", None, "CERTIFIED")
+        ):
+            self.user_log(f"COUNTED  {qid}  {start} .. {end}  count={count}")
+            self._leaf(rec, start, end, COUNTED, count, reason="Phase 1 count; download deferred", surveys=surveys)
+            return count
+
+        # Search/print error (not a captcha OCR retry).
+        if blocked:
+            self._note_sp_failure(str(res.get("pdf_status") or res.get("error") or "SEARCH_FAILED"))
+        self._leaf(rec, start, end, FAILED, count, reason=str(res.get("pdf_status") or res.get("error") or "SEARCH_FAILED"),
+                   surveys=surveys)
         return count
 
 
@@ -548,20 +800,47 @@ class ECCountFirstRunner:
     def _apply_pdf_count(self, rec, qid, w, pdf, count, identity, print_meta) -> None:
         n_raw = self.count_pdf_fn(pdf) if pdf else None
         if isinstance(n_raw, dict):
-            cands = [v for v in (n_raw.get("unique"), n_raw.get("rows")) if isinstance(v, int)]
             n_pdf = n_raw.get("unique")
-            if count is not None and count in cands:
-                n_pdf = count
+            w["pdf_counts"] = n_raw
         else:
             n_pdf = n_raw
         w["pdf_saved"] = pdf
         w["pdf_record_count"] = n_pdf
         w["identity"] = identity or {}
         w["print_meta"] = print_meta or {}
+        # PDF guards (hash, monotonicity, dates inside the window).
+        guards = self._pdf_guards(w, pdf, n_raw if isinstance(n_raw, dict) else None)
+        w["pdf_guards"] = guards
+        if guards.get("duplicate_hash"):
+            w["status"] = IDENTITY_MISMATCH
+            w["reason"] = f"PDF sha256 identical to another window ({guards['duplicate_hash']})"
+            rec["warnings"].append({"type": "PDF_HASH_COLLISION", "date_start": w["date_start"],
+                                    "date_end": w["date_end"], "other": guards["duplicate_hash"]})
+            self.user_log(f"IDENTITY_MISMATCH  {qid}  {w['date_start']} .. {w['date_end']}  duplicate PDF hash")
+            self._save()
+            return
+        tail_old = self._tail_old.get((w["date_start"], w["date_end"]))
+        if tail_old and count is not None and n_pdf is not None and n_pdf > (tail_old.get("search_count") or count):
+            # Re-counted tail under a later as-on: extras dated after the old as-on → TAIL_GREW.
+            grew = True
+            w["prior_search_count"] = tail_old.get("search_count")
+            w["status"] = TAIL_GREW
+            w["reason"] = (
+                f"TAIL_GREW: PDF has {n_pdf} record(s) after recount under as-on "
+                f"{self.plan.get('as_on_date')}; prior count {tail_old.get('search_count')} "
+                f"as-on {tail_old.get('as_on_date') or self.plan.get('prior_as_on_date')}"
+            )
+            self.user_log(f"TAIL_GREW  {qid}  {w['date_start']} .. {w['date_end']}  pdf={n_pdf} prior={tail_old.get('search_count')}")
+            self._note_sp_success()
+            self._save()
+            return
         if count is not None and n_pdf is not None and n_pdf == count:
             w["status"] = CERTIFIED
             w["reason"] = "OK"
+            if guards.get("flags"):
+                w["reason"] = "OK with flags: " + ",".join(guards["flags"])
             self.user_log(f"CERTIFIED  {qid}  {w['date_start']} .. {w['date_end']}  count={count}  {os.path.basename(pdf)}")
+            self._note_sp_success()
         else:
             w["status"] = INCOMPLETE_COUNT_MISMATCH
             w["reason"] = f"PDF has {n_pdf} record(s), Phase-1 count {count}"
@@ -569,9 +848,45 @@ class ECCountFirstRunner:
             self.user_log(f"COUNT_MISMATCH  {qid}  {w['date_start']} .. {w['date_end']}  pdf={n_pdf} search={count}")
         self._save()
 
+    def _pdf_guards(self, w: Dict[str, Any], pdf: str, extracted: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        info: Dict[str, Any] = {"flags": []}
+        try:
+            from ec_pdf_guards import sha256_file, serial_monotonicity, dates_inside_window
+        except Exception:
+            return info
+        try:
+            digest = sha256_file(pdf)
+            info["sha256"] = digest
+            prev = self._pdf_hashes.get(digest)
+            key = (w["date_start"], w["date_end"])
+            if prev and prev != key:
+                info["duplicate_hash"] = f"{prev[0]} .. {prev[1]}"
+                info["flags"].append("PDF_HASH_COLLISION")
+            else:
+                self._pdf_hashes[digest] = key
+        except Exception:
+            pass
+        entries = None
+        if isinstance(extracted, dict) and extracted.get("entries"):
+            entries = extracted["entries"]
+        if entries:
+            mono = serial_monotonicity(entries)
+            info["serial_monotonicity"] = mono
+            info["flags"].extend(mono.get("flags") or [])
+            inside = dates_inside_window(entries, w.get("date_start") or "", w.get("date_end") or "")
+            info["dates_inside_window"] = inside
+            info["flags"].extend(inside.get("flags") or [])
+        return info
+
     def _download_window(self, rec: Dict[str, Any], qid: str, w: Dict[str, Any]) -> None:
         start, end = w["date_start"], w["date_end"]
         count = w.get("search_count")
+        if self._breaker_blocks():
+            br = self.ledger.get_breaker() if self.ledger is not None and hasattr(self.ledger, "get_breaker") else {}
+            w["status"] = PORTAL_UNHEALTHY
+            w["reason"] = (br or {}).get("reason") or "circuit breaker open"
+            self._save()
+            return
         out_pdf = self._pdf_path(qid, start, end)
         fn = self.download_fn or self.search_fn
         backoffs = print_backoffs()
@@ -617,6 +932,10 @@ class ECCountFirstRunner:
         ident = last.get("identity") or {}
         if ident.get("mismatches"):
             reason = f"{reason}; identity {ident.get('reason')}"
+        tripped = self._note_sp_failure(reason)
+        if tripped:
+            status = PORTAL_UNHEALTHY
+            reason = f"{PORTAL_UNHEALTHY}: {reason}"
         w["status"] = status
         w["reason"] = reason
         w["identity"] = ident
@@ -628,18 +947,44 @@ class ECCountFirstRunner:
                                 "failed_at_count": count, "threshold": self.threshold, "status": status})
         self._save()
 
-    def _split(self, rec, qid, start, end, done, depth, count, reason) -> Optional[int]:
-
-        (l0, l1), (r0, r1) = ECDateSplitter.split_interval(start, end)
-        self.log(f"      [⇄] Split {start}..{end} ({reason}) -> {l0}..{l1} | {r0}..{r1}")
-        c_left = self._process(rec, qid, l0, l1, done, depth + 1)
-        c_right = self._process(rec, qid, r0, r1, done, depth + 1)
-        if count is not None and c_left is not None and c_right is not None:
-            if c_left + c_right != count:
+    def _split(self, rec, qid, start, end, done, depth, count, reason, surveys=None) -> Optional[int]:
+        surveys = [list(p) for p in (surveys if surveys is not None else rec.get("surveys") or [])]
+        target = split_target_records()
+        pieces = ECDateSplitter.split_proportional(start, end, count if count is not None else 2, target=target)
+        shown = " | ".join(f"{a}..{b}" for a, b in pieces)
+        self.log(f"      [⇄] Split {start}..{end} ({reason}) -> {shown}")
+        child_counts = []
+        for a, b in pieces:
+            child_counts.append(self._process(rec, qid, a, b, done, depth + 1, surveys=surveys))
+        if count is not None and all(isinstance(c, int) for c in child_counts):
+            if sum(child_counts) != count:
                 rec["warnings"].append({"type": "SPLIT_COUNT_SUM_MISMATCH", "date_start": start, "date_end": end,
-                                        "parent_count": count, "children_counts": [c_left, c_right]})
-                self.log(f"      [!] Split sum check: {c_left} + {c_right} != {count} for {start}..{end} (coverage warning).")
+                                        "parent_count": count, "children_counts": child_counts})
+                self.log(f"      [!] Split sum check: {child_counts} != {count} for {start}..{end} (coverage warning).")
         elif count is not None:
             rec["warnings"].append({"type": "SPLIT_COUNT_SUM_UNVERIFIED", "date_start": start, "date_end": end,
-                                    "parent_count": count, "children_counts": [c_left, c_right]})
+                                    "parent_count": count, "children_counts": child_counts})
+        return count
+
+    def _split_surveys(self, rec, qid, start, end, done, depth, count, surveys) -> Optional[int]:
+        surveys = [list(p) for p in (surveys or [])]
+        if len(surveys) <= 1:
+            self._leaf(rec, start, end, OVERFLOW_AT_MIN_SPAN, count,
+                       reason=f"count {count} > threshold {self.threshold} at 1-day span with one survey row",
+                       surveys=surveys)
+            return count
+        mid = (len(surveys) + 1) // 2
+        groups = [surveys[:mid], surveys[mid:]]
+        groups = [g for g in groups if g]
+        self.log(f"      [⇄] Survey-row split {start}..{end} ({len(surveys)} rows) -> "
+                 + " | ".join(str(len(g)) for g in groups) + " row group(s)")
+        child_counts = []
+        for g in groups:
+            child_counts.append(self._process(rec, qid, start, end, done, depth + 1, surveys=g))
+        if count is not None and all(isinstance(c, int) for c in child_counts):
+            # Survey subsets can overlap in portal counts; sum may exceed the parent.
+            if sum(child_counts) != count:
+                rec["warnings"].append({"type": "SPLIT_COUNT_SUM_MISMATCH", "date_start": start, "date_end": end,
+                                        "parent_count": count, "children_counts": child_counts,
+                                        "split": "survey-row"})
         return count

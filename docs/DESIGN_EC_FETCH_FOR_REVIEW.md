@@ -353,3 +353,33 @@ The app itself never calls the portal. It starts `run_scrutiny_pipeline.py`.
 | **UDS** | Undivided share of land attached to an apartment. |
 | **HAR** | Browser network recording, used (sanitized) to copy a manual run exactly. |
 | **Resume** | `--resume_run <folder>`: continue from `ec_query_plan.json` without redoing finished windows. |
+
+
+---
+
+## 9. Accepted review items (AL-6, 30 Nov 2026, IST)
+
+Implemented offline after the review of this document, with the follow-up
+tightenings. No live portal calls. Details and measurements: investigation
+log §17.
+
+| Item | Decision / implementation |
+|---|---|
+| **Q8 / property rows** | Measured on every available certified EC. Job 02 family: 191 unique serials, 194 property rows = portal 194 (holds). Job 05 PARENT_SF_173_2: 42 serials, 44 property rows, portal **23** (does **not** hold). The 8396 98-record window has no certified PDF. **The property-row rule is not adopted.** Identity and CERTIFIED still compare unique serials to `countNoRecords`, with no tolerance, and test code was not retuned to make Job 02 agree. Property rows are reported as a diagnostic. |
+| **Known-deed recall** | Target + every verified PR/parent must appear in the final ledger. A known deed in a NIL window is `CONTRADICTED_NIL`; a miss in a certified window is `KNOWN_DEED_MISSING`. A contradiction **blocks any CLEAR** and feeds back to the planner to widen villages, surveys and SROs (not just a warning). Shown in the reconciliation report and README. |
+| **Optimistic first contact** | Fresh session, search the full period; if the portal count is ≤190, print immediately in that same session. Only overflow goes to the Phase 1 counting tree (the overflow search is the root count) and Phase 2 fresh-session downloads. 190 stays a portal-count cap. |
+| **Proportional split** | `k = ceil(C/160)` date-proportional pieces; recurse only while a piece is still over 190. Children must still sum to the parent. |
+| **Minimum span** | Stay at 31 days first, then escalate: below 31 days down to 1 day, then survey-row split, then `OVERFLOW_AT_MIN_SPAN` as a visible hole. |
+| **Retries / breaker** | At most 3 print attempts per window. Circuit breaker pauses the run after 2 consecutive **search/print** failures (`PORTAL_UNHEALTHY`, resumable). Captcha OCR retries do not trip it. Breaker state (reason + earliest retry time) is persisted in the request ledger so resume/restart honours it. Cheap health GET and 2–5 s jitter before a session. Budget counts application POSTs and captcha fetches, not static/404. Log the ledger hit total when the 100-limit page first appears. |
+| **`as_on_date`** | Pinned in IST at run start and saved in `ec_query_plan.json`. On resume, keep the old as-on for certified immutable windows (those ending before it). Re-count the tail under the new as-on and mark `TAIL_GREW` when extra serials/rows are dated after the old as-on. |
+| **Survey hierarchy** | The planner already unioned surveys harvested from deeds (including cited parents and bare surveys) but did **not** automatically derive `173/2` and `173` from `173/2H`. It does now. Expansion-only rows are tagged `scope=BROADER_PARENT_SURVEY` with `provenance=hierarchy_expansion` (cited ones stay `from_deed`) and are shown in the report. |
+| **PDF guards** | SHA-256 every PDF and reject an identical hash across different windows; flag serial monotonicity issues; flag entries whose registration date sits outside the requested window. |
+| **Experiments** | `scripts/exp1_ec_session_semantics.py` and `scripts/exp2_ec_session_reload.py` are prepared, not run. Each states expected outcomes up front, has a hit budget, stops at the first anomaly, uses 1579 windows with known saved counts, and writes sanitised results plus ledger hits per step. **Run order when approved: exp1 → exp2 → only then 1579 end-to-end.** Combined budget about 15 hits. |
+
+**Deferred** (noted, not implemented as product changes; wait until session behaviour is known from exp1/exp2):
+
+- Content-fingerprint dedupe (review item H): key match + fingerprint differ → flag, no merge; fingerprint match + SRO differ → `CROSS_SRO_DUPLICATE_SUSPECTED`.
+- Village → SRO history table, and `getVillageDetails` SRO-history probes.
+- JSON schema enrichment (Q10), a PyMuPDF second extractor, caching certified windows across flats, and queue UX.
+
+**Expected hits for 1579/2021** (206 → two leaves, e.g. 83+123): still **3 count searches + 2 download searches + 2 prints**, plus 1 count session and 2 download sessions, because the first contact overflows and is reused as the Phase 1 root count.

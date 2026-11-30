@@ -4,6 +4,8 @@ regression tests can prove benchmark behaviour is unchanged."""
 import os
 # Tests must never wait for the live print backoff (30s / 2m / 5m / 10m).
 os.environ.setdefault("AI_LEGAL_EC_PRINT_BACKOFF_S", "0")
+os.environ.setdefault("AI_LEGAL_EC_JITTER_S", "0")
+os.environ.setdefault("AI_LEGAL_EC_SKIP_HEALTH", "1")
 import sys
 import subprocess
 import importlib.util

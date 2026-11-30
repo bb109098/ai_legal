@@ -412,9 +412,36 @@ def _write_recon_txt(path: str, label: str, coverage: str, rec: Dict[str, Any]) 
         f"  JSON ledger entries (unique): {rec['totals'].get('json_unique_entries', 0)}",
         f"  Duplicates removed: {rec['totals'].get('duplicates_removed', 0)}",
         f"  Doc-less entries kept for review: {rec['totals'].get('doc_less_entries_kept', 0)}",
+        f"  As-on date: {rec.get('as_on_date') or '-'}",
+        "",
+        "Known-deed recall",
+    ]
+    recall = rec.get("known_deed_recall") or {}
+    if not recall or not recall.get("findings"):
+        lines.append("  (no known target/parent deeds to recall, or none were loaded)")
+    else:
+        lines.append(f"  Verdict: {'BLOCKS CLEAR' if recall.get('blocks_clear') else 'OK'}")
+        for f in recall.get("findings") or []:
+            lines.append(f"  - {f.get('status')}  {f.get('doc_id')}  {f.get('reason')}")
+        widen = recall.get("widen_spec")
+        if widen:
+            lines.append(f"  Planner feedback: {widen.get('action')} — widen villages/surveys/SROs.")
+            lines.append(f"      {widen.get('reason')}")
+    hier = rec.get("survey_hierarchy") or []
+    lines.extend(["", "Survey hierarchy"])
+    if not hier:
+        lines.append("  (none recorded)")
+    else:
+        for m in hier:
+            if isinstance(m, dict):
+                s_label = f"{m.get('survey')}/{m.get('subdivision')}" if m.get("subdivision") else str(m.get("survey") or "")
+                lines.append(f"  - {s_label}  scope={m.get('scope')}  provenance={m.get('provenance')}")
+            else:
+                lines.append(f"  - {m}")
+    lines.extend([
         "",
         "Per window",
-    ]
+    ])
     for w in rec.get("windows") or []:
         surveys = ", ".join(
             "/".join(str(x) for x in s) if isinstance(s, (list, tuple)) else str(s)
@@ -489,6 +516,12 @@ def _write_readme(
         "Coverage status",
         "---------------",
         cover_line,
+        "Known-deed recall: every target and verified PR/parent deed must appear",
+        "in the final ledger. A known deed in a NIL window is CONTRADICTED_NIL",
+        "(search specification suspected wrong) and BLOCKS any CLEAR verdict;",
+        "the planner is told to widen villages, surveys and SROs. A miss in a",
+        "certified window is KNOWN_DEED_MISSING.",
+        "",
         f"Unique ledger entries: {totals.get('json_unique_entries', 0)}",
         f"Duplicates removed during merge: {totals.get('duplicates_removed', 0)}",
         f"Doc-less entries kept for review: {totals.get('doc_less_entries_kept', 0)}",
@@ -515,6 +548,43 @@ def _write_readme(
     with open(path, "w", encoding="utf-8") as fp:
         fp.write("\n".join(lines) + "\n")
     return headline + "\n" + cover_line
+
+
+
+def _load_lineage_deeds(run_dir: str) -> List[Dict[str, Any]]:
+    deeds: List[Dict[str, Any]] = []
+    candidates = [
+        os.path.join(run_dir, "02_pdf_detailed_extraction.json"),
+        os.path.join(run_dir, "deeds", "01_Root", "02_pdf_detailed_extraction.json"),
+    ]
+    for root, _dirs, files in os.walk(run_dir):
+        for f in files:
+            if f == "02_pdf_detailed_extraction.json":
+                candidates.append(os.path.join(root, f))
+    seen = set()
+    for path in candidates:
+        if path in seen or not os.path.isfile(path):
+            continue
+        seen.add(path)
+        data = _load_json(path) or {}
+        entries = data.get("entries") or data.get("deeds") or []
+        if isinstance(entries, list):
+            deeds.extend(entries)
+    return deeds
+
+
+def _known_deed_recall(run_dir: str, plan: Dict[str, Any], ledger: Dict[str, Any], windows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    try:
+        from ec_known_deed_recall import known_deeds_from_lineage, check_known_deed_recall
+    except Exception:
+        return {"ok": True, "findings": [], "contradicted_nil": [], "missing": [], "blocks_clear": False}
+    deeds = _load_lineage_deeds(run_dir)
+    # Prefer lineage already hanging off the ledger if present.
+    if ledger.get("pr_lineage_deeds"):
+        deeds = list(ledger.get("pr_lineage_deeds") or []) + deeds
+    known = known_deeds_from_lineage(deeds)
+    entries = ledger.get("transactions") or ledger.get("entries") or ledger.get("unified_entries") or []
+    return check_known_deed_recall(known, entries, windows)
 
 
 def write_final_output(
@@ -592,6 +662,22 @@ def write_final_output(
     remains = _what_remains(windows)
     complete = _coverage_complete(windows)
     coverage = "COMPLETE" if complete else "INCOMPLETE"
+    recall = _known_deed_recall(run_dir, plan, ledger, windows)
+    if recall.get("blocks_clear") or recall.get("contradicted_nil") or recall.get("missing"):
+        # A known-deed contradiction blocks any CLEAR / COMPLETE verdict
+        # and feeds back to the planner to widen villages / surveys / SROs.
+        if recall.get("contradicted_nil"):
+            coverage = "CONTRADICTED_NIL"
+        else:
+            coverage = "KNOWN_DEED_MISSING"
+        for f in (recall.get("contradicted_nil") or []) + (recall.get("missing") or []):
+            remains.append(f.get("reason") or f.get("status") or "known-deed recall failed")
+        widen = recall.get("widen_spec")
+        if widen:
+            remains.append(
+                "Planner feedback: widen villages, surveys and SROs "
+                f"({widen.get('reason')})"
+            )
 
     portal_sum = sum(w["portal_countNoRecords"] for w in windows if isinstance(w.get("portal_countNoRecords"), int))
     pdf_sum = sum(w["pdf_serial_count"] for w in windows if isinstance(w.get("pdf_serial_count"), int))
@@ -611,9 +697,18 @@ def write_final_output(
         "run_dir": run_dir,
         "label": label,
         "coverage": coverage,
+        "verdict": "NOT_CLEAR" if coverage in ("CONTRADICTED_NIL", "KNOWN_DEED_MISSING") else coverage,
         "windows": windows,
         "totals": totals,
         "remaining": remains,
+        "known_deed_recall": recall,
+        "as_on_date": (
+            (plan or {}).get("as_on_date")
+            or ((plan or {}).get("settings") or {}).get("as_on_date")
+            or (_load_json(os.path.join(run_dir, "ec_query_plan.json")) or {}).get("as_on_date")
+        ),
+        "survey_hierarchy": (plan.get("harvested_envelope") or {}).get("survey_meta")
+            or (plan.get("harvested_envelope") or {}).get("hierarchy_expanded_surveys") or [],
     }
     recon_json = os.path.join(out_dir, RECON_JSON_NAME)
     with open(recon_json, "w", encoding="utf-8") as fp:

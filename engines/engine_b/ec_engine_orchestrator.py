@@ -483,13 +483,32 @@ class ECEngineOrchestrator:
             cf_state: Dict[str, Any] = {"session": None, "ss": None, "fresh_needed": True, "phase": "count"}
 
             def _new_cf_session() -> Optional[str]:
-                """Returns None on success, else a failure reason."""
+                """Returns None on success, else a failure reason.
+
+                Captcha OCR retries here must not trip the search/print circuit breaker.
+                """
+                if hasattr(ledger, "breaker_blocks") and ledger.breaker_blocks():
+                    br = ledger.get_breaker() or {}
+                    log(f"      [!] PORTAL_UNHEALTHY: breaker open until {br.get('earliest_retry')} ({br.get('reason')})")
+                    return "PORTAL_UNHEALTHY"
                 for att in range(1, 4):
                     try:
                         if not ledger.can_afford(1):
                             EngineACore.mark_daily_limit()
                             return "PORTAL_DAILY_LIMIT"
-                        cf_state["session"] = ECPortalClient.create_session()
+                        try:
+                            from ec_timing import sleep_jitter
+                            sleep_jitter()
+                        except Exception:
+                            pass
+                        probe = ECPortalClient.create_session()
+                        health = ECPortalClient.health_get(probe, log_callback=log)
+                        if not health.get("ok"):
+                            log(f"      [!] Portal health GET failed ({health}); retrying session init.")
+                            if att < 3:
+                                time.sleep(2 * att)
+                            continue
+                        cf_state["session"] = probe
                         cf_state["ss"] = ECPortalClient.init_ec_session(cf_state["session"], log_callback=log)
                         session_stats["captcha_sessions"] += 1
                         try:
@@ -500,8 +519,20 @@ class ECEngineOrchestrator:
                         return None
                     except PortalDailyLimitError:
                         EngineACore.mark_daily_limit()
+                        try:
+                            snap = ledger.mark_daily_limit_logged()
+                            if snap.get("first_seen"):
+                                log(f"      [!] Maximum Limit of 100 request first seen; ledger hits={snap.get('total')}")
+                        except Exception:
+                            pass
                         return "PORTAL_DAILY_LIMIT"
                     except Exception as e_s:
+                        # Captcha OCR / session-init failures do not trip the breaker.
+                        if hasattr(ledger, "note_captcha_retry"):
+                            try:
+                                ledger.note_captcha_retry()
+                            except Exception:
+                                pass
                         log(f"      [!] Count-first session init {att}/3 notice: {e_s}")
                         if att < 3:
                             time.sleep(2 * att)
@@ -527,17 +558,25 @@ class ECEngineOrchestrator:
                             captcha_code=ss["captcha_code"], sro_info=sro_info_q, survey_items=items,
                             start_date=start, end_date=end, output_pdf_path=out_pdf_path,
                             base_form_fields=ss.get("base_form_fields"), log_callback=log,
-                            max_records=runner_threshold, count_only=True, print_attempts=0,
+                            max_records=runner_threshold, count_only=count_only,
+                            print_attempts=0 if count_only else (print_attempts or 1),
+                            expected_count=expected_count,
                             rejected_pdf_dir=rejected_dir, request_hook=_hook)
                     except Exception as e_x:
                         return {"success": False, "pdf_status": "SEARCH_FAILED", "error": str(e_x), "transient": False}
 
                 def count_fn(start, end, out_pdf_path="", print_attempts=0, count_only=True, **kw):
-                    # Phase 1: reuse one session across overflow splits. Never print here.
+                    # Phase 1: reuse one session across overflow splits.
+                    # Optimistic first contact may print in this same session when count <= 190.
                     if EngineACore.DAILY_LIMIT_HIT:
                         return ECPortalClient.daily_limit_result("skipped (limit reached earlier)")
+                    if hasattr(ledger, "breaker_blocks") and ledger.breaker_blocks():
+                        br = ledger.get_breaker() or {}
+                        return {"success": False, "pdf_status": "PORTAL_UNHEALTHY",
+                                "error": br.get("reason") or "circuit breaker open", "_searches_used": 0}
+                    optimistic = bool(kw.get("optimistic")) and not count_only
                     reusable = (session_reuse and cf_state["ss"] and not cf_state["fresh_needed"]
-                                and cf_state.get("phase") == "count")
+                                and cf_state.get("phase") == "count" and not optimistic)
                     if not reusable:
                         why = _new_cf_session()
                         if why == "PORTAL_DAILY_LIMIT":
@@ -545,7 +584,10 @@ class ECEngineOrchestrator:
                         if why:
                             return {"success": False, "pdf_status": why, "error": why, "_searches_used": 0}
                     cf_state["phase"] = "count"
-                    res = _exec(start, end, out_pdf_path, print_attempts, count_only=True)
+                    res = _exec(start, end, out_pdf_path,
+                                print_attempts=(1 if optimistic else 0),
+                                count_only=not optimistic,
+                                expected_count=kw.get("expected_count"))
                     used = 1
                     mode = "reused" if reusable else "new"
                     if reusable and phase1_session_should_rotate(res):
@@ -569,9 +611,20 @@ class ECEngineOrchestrator:
                             used += 1
                     if res.get("daily_limit"):
                         EngineACore.mark_daily_limit()
-                    # Stay on this count session even after overflow. Download sessions are separate.
-                    cf_state["fresh_needed"] = bool(res.get("session_rejected"))
-                    cf_state["phase"] = "count"
+                        try:
+                            snap = ledger.mark_daily_limit_logged()
+                            if snap.get("first_seen"):
+                                log(f"      [!] Maximum Limit of 100 request first seen; ledger hits={snap.get('total')}")
+                        except Exception:
+                            pass
+                    # Stay on this count session even after overflow, so child counts reuse it.
+                    # A successful first-contact print consumes the session (do not reuse for Phase 2).
+                    if optimistic and res.get("success") and res.get("pdf_saved"):
+                        cf_state["fresh_needed"] = True
+                        cf_state["phase"] = "download"
+                    else:
+                        cf_state["fresh_needed"] = bool(res.get("session_rejected"))
+                        cf_state["phase"] = "count"
                     session_stats["searches"] += used
                     session_stats["phase1_counts"] = session_stats.get("phase1_counts", 0) + used
                     res["_searches_used"] = used
@@ -616,6 +669,12 @@ class ECEngineOrchestrator:
                         res = {"success": False, "pdf_status": "SEARCH_FAILED", "error": str(e_x), "transient": False}
                     if res.get("daily_limit"):
                         EngineACore.mark_daily_limit()
+                        try:
+                            snap = ledger.mark_daily_limit_logged()
+                            if snap.get("first_seen"):
+                                log(f"      [!] Maximum Limit of 100 request first seen; ledger hits={snap.get('total')}")
+                        except Exception:
+                            pass
                     session_stats["searches"] += 1
                     session_stats["phase2_downloads"] = session_stats.get("phase2_downloads", 0) + 1
                     session_stats["phase2_sessions"] = session_stats.get("phase2_sessions", 0) + 1
@@ -629,7 +688,8 @@ class ECEngineOrchestrator:
                 search_fn=lambda **kw: None,  # replaced per batch below
                 threshold=runner_threshold, max_searches=ec_max_searches, plan_path=cf_plan_path,
                 pdf_dir=ec_downloads_dir, log_callback=log, user_log=user_log,
-                is_daily_limited=lambda: EngineACore.DAILY_LIMIT_HIT, on_daily_limit=EngineACore.mark_daily_limit)
+                is_daily_limited=lambda: EngineACore.DAILY_LIMIT_HIT, on_daily_limit=EngineACore.mark_daily_limit,
+                ledger=ledger)
             user_log(f"Count-first start  threshold={runner.threshold}  fetch_mode={mode}  budget_searches={runner.max_searches}  "
                      f"requests_left_today={ledger.remaining()}")
             runner_threshold = runner.threshold

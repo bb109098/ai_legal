@@ -16,7 +16,7 @@ def _now_ist() -> datetime:
         return datetime.now(ZoneInfo("Asia/Calcutta"))
     except Exception:
         return datetime.now(timezone(timedelta(hours=5, minutes=30)))
-CATEGORIES = ("session", "getVillageDetails", "search", "print", "download")
+CATEGORIES = ("session", "getVillageDetails", "search", "print", "download", "captcha")
 _LOCK = threading.Lock()
 
 LEDGER_FILENAME = "ec_request_ledger.json"
@@ -104,3 +104,122 @@ class RequestLedger:
             snap["remaining"] = max(0, self.budget - snap["total"])
             snap["day"] = day
             return snap
+
+
+    def get_breaker(self) -> Optional[Dict[str, Any]]:
+        with _LOCK:
+            data = load_ledger(self.path)
+            rec = data.get("circuit_breaker")
+            return dict(rec) if isinstance(rec, dict) else None
+
+    def set_breaker(self, reason: str, earliest_retry: str, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Persist PORTAL_UNHEALTHY state so resume/restart honours the pause."""
+        rec: Dict[str, Any] = {
+            "reason": reason,
+            "earliest_retry": earliest_retry,
+            "tripped_at": _now_ist().isoformat(),
+        }
+        if extra:
+            rec.update(extra)
+        with _LOCK:
+            data = load_ledger(self.path)
+            data["circuit_breaker"] = rec
+            save_ledger(self.path, data)
+        return rec
+
+    def clear_breaker(self) -> None:
+        with _LOCK:
+            data = load_ledger(self.path)
+            data.pop("circuit_breaker", None)
+            data["consecutive_search_print_failures"] = 0
+            save_ledger(self.path, data)
+
+    def breaker_blocks(self, now: Optional[datetime] = None) -> bool:
+        rec = self.get_breaker()
+        if not rec:
+            return False
+        raw = rec.get("earliest_retry") or ""
+        if not raw:
+            return True
+        try:
+            when = datetime.fromisoformat(raw)
+        except ValueError:
+            return True
+        now = now or _now_ist()
+        if when.tzinfo is None and now.tzinfo is not None:
+            when = when.replace(tzinfo=now.tzinfo)
+        elif when.tzinfo is not None and now.tzinfo is None:
+            now = now.replace(tzinfo=when.tzinfo)
+        return now < when
+
+    def _failure_count(self) -> int:
+        with _LOCK:
+            data = load_ledger(self.path)
+            return int(data.get("consecutive_search_print_failures") or 0)
+
+    def note_captcha_retry(self) -> int:
+        """OCR/captcha retries never increment the search/print breaker."""
+        return self._failure_count()
+
+    def note_search_print_success(self) -> None:
+        with _LOCK:
+            data = load_ledger(self.path)
+            data["consecutive_search_print_failures"] = 0
+            save_ledger(self.path, data)
+
+    def note_search_print_failure(
+        self,
+        reason: str = "search/print failure",
+        trip_after: Optional[int] = None,
+        retry_after_s: int = 600,
+    ) -> Dict[str, Any]:
+        """Count a consecutive search or print error. Captcha OCR must not call this.
+
+        After `trip_after` consecutive failures (default PRINT_CIRCUIT_BREAKER),
+        persist a breaker with reason + earliest retry time.
+        """
+        try:
+            from ec_constants import print_circuit_breaker
+            default_trip = print_circuit_breaker()
+        except Exception:
+            default_trip = 2
+        trip_after = int(trip_after if trip_after is not None else default_trip)
+        with _LOCK:
+            data = load_ledger(self.path)
+            n = int(data.get("consecutive_search_print_failures") or 0) + 1
+            data["consecutive_search_print_failures"] = n
+            tripped = False
+            breaker = data.get("circuit_breaker")
+            if n >= trip_after:
+                earliest = (_now_ist() + timedelta(seconds=int(retry_after_s))).isoformat()
+                breaker = {
+                    "reason": f"PORTAL_UNHEALTHY: {n} consecutive search/print failures ({reason})",
+                    "earliest_retry": earliest,
+                    "tripped_at": _now_ist().isoformat(),
+                    "consecutive_failures": n,
+                }
+                data["circuit_breaker"] = breaker
+                tripped = True
+            save_ledger(self.path, data)
+        out = {"consecutive_failures": n, "tripped": tripped, "circuit_breaker": breaker}
+        return out
+
+    def mark_daily_limit_logged(self, day: Optional[str] = None) -> Dict[str, int]:
+        """Record (once per day) the hit count when the 100-limit page first appears."""
+        day = day or today_ist()
+        snap = self.snapshot(day)
+        with _LOCK:
+            data = load_ledger(self.path)
+            flags = data.setdefault("daily_limit_first_seen", {})
+            if day not in flags:
+                flags[day] = {"total": snap["total"], "at": _now_ist().isoformat(), "snapshot": {
+                    k: snap.get(k) for k in list(CATEGORIES) + ["total"]
+                }}
+                save_ledger(self.path, data)
+                snap = dict(snap)
+                snap["first_seen"] = True
+            else:
+                snap = dict(snap)
+                snap["first_seen"] = False
+                snap["first_seen_total"] = flags[day].get("total")
+        return snap
