@@ -822,3 +822,33 @@ README.
 `--final-output-only` is a short-circuit in `run_scrutiny_pipeline.py`
 that writes this folder from an existing `--resume_run` directory and
 exits before any SRO resolve or portal session.
+
+## 13. 1579/2021 live run at 16:50 IST — no certified EC PDF (diagnosis only)
+
+The user ran the new desktop app on **1579/2021 Trichy Joint 1**
+(max searches 30). Folder
+`D:\ai_legal_clean\output\run_20261130_165050_Doc_1579_2021_Trichy_Joint_1`.
+The pipeline had already finished at 16:54:08; it was not killed. No
+further portal calls were made for the review.
+
+**Short version:** Engine A succeeded (root 1579/2021, parent 2776/1983).
+The first EC count was 206 (correct overflow). The left half counted
+**83** (≤ 200) and even saved a valid 10-row extract starting at
+4761/1975. `directPrintDwnLoad` then returned a transient error page
+on every window that needed a certificate. The runner **split those
+already-legal windows** down to 18-day count=1 shards, spent all 30
+searches and **20 captcha sessions** in three minutes, and stopped in
+mid-1976. Zero certified EC PDFs were saved. `FINAL_OUTPUT` is
+honestly INCOMPLETE and has no Master EC. 79 files in the run folder,
+of which about 6 are user-facing and the rest are traces or duplicate
+deed copies (the 1579 deed is stored five times, including as
+`official_encumbrance_certificate.pdf`).
+
+Full timeline, counts, quotes, clutter classification, and a ranked
+production-grade design (stop splitting on print failure; quiet log;
+`_debug/` layout; persistent request budget; print-only resume;
+Playwright only as a print fallback):
+`docs/logs/2026-11-30_1579_run_165050_diagnosis.md`.
+
+This is the live instance of open question 5 (certificate error pages
+at counts already below 200).
