@@ -32,6 +32,7 @@ _ENGINES_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ENGINES_DIR not in sys.path:
     sys.path.insert(0, _ENGINES_DIR)
 from identity_utils import parse_remarks_identity, normalize_unit  # noqa: E402
+from sro_availability import is_multi_office_header, persist_sro_periods  # noqa: E402
 
 
 class AdverseRiskLevel:
@@ -360,12 +361,25 @@ class ECMasterMerger:
                 for entry in ext_res["entries"]:
                     # Tag entry with source pdf
                     entry["_source_pdf"] = os.path.basename(p)
-                    # Propagate sro_name from document_metadata if missing in particulars
+                    # Propagate sro_name from document_metadata if missing in particulars.
+                    # Never copy a combined multi-office header ("Urayur,Thillai Nagar") onto an entry.
                     if not entry.get("registration_particulars", {}).get("sro_name"):
-                        entry.setdefault("registration_particulars", {})["sro_name"] = (
-                            ext_res.get("document_metadata", {}).get("sro_name", "")
-                        )
+                        meta_sro = ext_res.get("document_metadata", {}).get("sro_name", "") or ""
+                        if meta_sro and not is_multi_office_header(meta_sro):
+                            entry.setdefault("registration_particulars", {})["sro_name"] = meta_sro
                     all_raw_entries.append(entry)
+                periods = ext_res.get("sro_periods") or (ext_res.get("document_metadata") or {}).get("sro_periods") or {}
+                if periods.get("periods"):
+                    try:
+                        persist_sro_periods(
+                            periods,
+                            district=periods.get("district") or "",
+                            village=periods.get("village") or "",
+                            source_run=os.path.basename(os.path.dirname(p)),
+                            source="ec_header",
+                        )
+                    except Exception:
+                        pass
 
         # Build PR Document ID Set for fast lookup
         pr_doc_ids = set()

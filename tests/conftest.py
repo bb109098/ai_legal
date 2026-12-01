@@ -47,3 +47,9 @@ def benchmark_extractions():
     import json
     with open(os.path.join(ROOT, "data", "batch_audit_results.json"), encoding="utf-8") as fh:
         return json.load(fh)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_sro_history(tmp_path, monkeypatch):
+    """Keep device-local sro_history.json out of the repo and isolated per test."""
+    monkeypatch.setenv("AI_LEGAL_SRO_HISTORY", str(tmp_path / "sro_history.json"))

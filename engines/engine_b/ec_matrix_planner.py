@@ -168,6 +168,8 @@ class ECMatrixPlanner:
                 provenance = "portal_spelling_of_deed_village"
                 deed_name = srcs[0].get("deed_name") or name
                 portal_option = srcs[0].get("portal_option") or name
+            elif srcs and all(s.get("provenance") == "portal_confirmed_pr_fetch" for s in srcs if isinstance(s, dict) and s.get("provenance")):
+                provenance = "portal_confirmed_pr_fetch"
             elif any(s.get("provenance") == "portal_spelling_of_deed_village" for s in srcs if isinstance(s, dict)):
                 # mixed: verbatim on one deed, spelling of another
                 provenance = "from_deed"
@@ -195,6 +197,14 @@ class ECMatrixPlanner:
                 "source_field": "registration_particulars.sro_name",
                 "snippet": role_name,
                 "provenance": "from_deed",
+            }
+        if meta_name and meta_prov == "portal_confirmed_pr_fetch":
+            return {
+                "ok": True,
+                "name": meta_name,
+                "source_field": "portal_confirmed_pr_fetch",
+                "snippet": f"PR deed confirmed downloaded from {meta_name}",
+                "provenance": "portal_confirmed_pr_fetch",
             }
         if meta_name and meta_prov == "cli_fallback":
             return {
@@ -266,6 +276,66 @@ class ECMatrixPlanner:
             return f"{doc_no}/{year}"
         return ""
 
+
+    @classmethod
+    def apply_portal_confirmed_pr_fetch(cls, extracted_deeds: List[Dict[str, Any]], portal_candidates: List[Dict[str, Any]]) -> None:
+        """If the PR/root deed was successfully downloaded from an SRO, that office is a sourced search SRO."""
+        confirmed = []
+        for cand in portal_candidates or []:
+            if cand.get("_portal_role") != "pr_root":
+                continue
+            fetch = cand.get("_portal_fetch") or {}
+            sro = (fetch.get("sro_name") or (cand.get("registration_particulars") or {}).get("sro_name") or "").strip()
+            if not sro:
+                continue
+            ok = bool(fetch.get("official_pdf_saved")) or (fetch.get("success") and int(fetch.get("total_records_found") or 0) > 0)
+            if not ok:
+                continue
+            doc_id = (cand.get("registration_particulars") or {}).get("document_id") or cls.document_id_from_portal_summary(cand)
+            confirmed.append((doc_id, sro, fetch.get("sro_id") or ""))
+        if not confirmed:
+            return
+        # Prefer an explicit document id match; otherwise apply to entries tagged as root.
+        by_id = {d: (s, i) for d, s, i in confirmed if d}
+        for entry in extracted_deeds or []:
+            reg = entry.setdefault("registration_particulars", {})
+            doc_id = reg.get("document_id") or ""
+            is_root = entry.get("_deed_role") == "root" or doc_id in by_id
+            if not is_root:
+                continue
+            sro, sro_id = by_id.get(doc_id) or (confirmed[0][1], confirmed[0][2])
+            if not sro:
+                continue
+            meta = entry.setdefault("document_metadata", {})
+            # Do not override a deed-header SRO; do upgrade CLI fallback / blank.
+            if (reg.get("sro_name") or "").strip() and (meta.get("sro_name_provenance") or "") == "deed_header":
+                continue
+            if not (reg.get("sro_name") or "").strip():
+                meta["sro_name"] = sro
+                meta["sro_name_provenance"] = "portal_confirmed_pr_fetch"
+                if sro_id:
+                    meta["sro_id"] = sro_id
+                    reg["sro_id"] = sro_id
+                    entry["sro_id"] = sro_id
+
+    @classmethod
+    def select_search_sro(cls, sros_by_era: List[Dict[str, Any]], timeline: List[Dict[str, Any]]) -> Dict[str, Any]:
+        """Current/latest SRO only: the PR/root deed's sourced office, else the latest last_seen_year."""
+        root_items = [it for it in (timeline or []) if (it.get("entry") or {}).get("_deed_role") == "root"]
+        if not root_items and timeline:
+            max_yr = max(it.get("year") or 0 for it in timeline)
+            root_items = [it for it in timeline if it.get("year") == max_yr]
+        for it in root_items:
+            src = it.get("sro_source") or {}
+            name = (it.get("sro_name") or src.get("name") or "").strip()
+            if src.get("ok") and name:
+                rec = next((s for s in (sros_by_era or []) if s.get("sro_name") == name), None)
+                if rec:
+                    return rec
+                return {"sro_name": name, "first_seen_year": it.get("year") or 1975, "last_seen_year": it.get("year") or 1975}
+        if sros_by_era:
+            return max(sros_by_era, key=lambda s: (s.get("last_seen_year") or 0, s.get("first_seen_year") or 0))
+        return {"sro_name": "", "first_seen_year": 1975, "last_seen_year": 1975}
 
     @classmethod
     def flag_portal_only_candidates(cls, plan: Dict[str, Any], candidates: List[Dict[str, Any]]) -> None:
@@ -439,9 +509,15 @@ class ECMatrixPlanner:
                             data = json.load(fp)
                             if data.get("success") and data.get("entries"):
                                 doc_meta = data.get("document_metadata", {})
+                                is_root = ("01_Root" in root) or (
+                                    os.path.basename(root.rstrip(os.sep)) == os.path.basename(run_dir.rstrip(os.sep))
+                                    and f != "skip"
+                                ) or (os.path.dirname(p) == run_dir)
                                 for entry in data["entries"]:
                                     if "document_metadata" not in entry:
-                                        entry["document_metadata"] = doc_meta
+                                        entry["document_metadata"] = dict(doc_meta)
+                                    if is_root:
+                                        entry["_deed_role"] = "root"
                                     extracted_deeds.append(entry)
                     except Exception as e:
                         print(f"[!] Warning: failed reading {p}: {e}")
@@ -462,6 +538,16 @@ class ECMatrixPlanner:
                         entry = cls.deed_entry_from_portal_summary(data)
                         if entry:
                             entry["_portal_origin"] = "01_portal_summary.json"
+                            is_root = ("01_Root" in root) or (os.path.dirname(pth) == run_dir)
+                            if is_root:
+                                entry["_portal_role"] = "pr_root"
+                            entry["_portal_fetch"] = {
+                                "success": bool(data.get("success")),
+                                "official_pdf_saved": data.get("official_pdf_saved") or "",
+                                "total_records_found": data.get("total_records_found") or 0,
+                                "sro_name": data.get("sro_name") or (data.get("registration_particulars") or {}).get("sro_name") or "",
+                                "sro_id": data.get("sro_id") or (data.get("registration_particulars") or {}).get("sro_id") or "",
+                            }
                             portal_candidates.append(entry)
                     except Exception as e:
                         print(f"[!] Warning: failed reading {pth}: {e}")
@@ -543,8 +629,25 @@ class ECMatrixPlanner:
                 except Exception as e:
                     print(f"[!] Warning reading master_dossier.json: {e}")
 
+        cls.apply_portal_confirmed_pr_fetch(extracted_deeds, portal_candidates)
         plan = cls.plan_from_deeds(extracted_deeds)
         cls.flag_portal_only_candidates(plan, portal_candidates)
+        missing_path = os.path.join(run_dir, "engine_a_missing_documents.json")
+        missing = []
+        if os.path.isfile(missing_path):
+            try:
+                with open(missing_path, "r", encoding="utf-8") as fp:
+                    payload = json.load(fp)
+                missing = payload.get("documents", payload) if isinstance(payload, dict) else payload
+                if not isinstance(missing, list):
+                    missing = []
+            except Exception as e:
+                print(f"[!] Warning: failed reading {missing_path}: {e}")
+        plan["missing_documents"] = missing
+        env = plan.setdefault("harvested_envelope", {})
+        env["missing_documents"] = missing
+        for uq in plan.get("union_queries") or []:
+            uq["missing_documents"] = missing
         return plan
 
     TAMIL_SUBDIVISION_LETTER_MAP = {
@@ -693,7 +796,7 @@ class ECMatrixPlanner:
                     document_id=doc_id, document_role=doc_role,
                     source_field=sro_src.get("source_field") or "sro_name",
                     raw_text=sro_src.get("snippet") or sro,
-                    provenance="from_deed",
+                    provenance=sro_src.get("provenance") or "from_deed",
                 )
                 # Portal SRO id is a mapping of a deed-written name, not a second office.
                 sro_id = (
@@ -978,6 +1081,18 @@ class ECMatrixPlanner:
         else:
             primary_village = ""
 
+        # t94u: EC search uses only the current/latest SRO. The portal automatically
+        # includes linked predecessor offices; do not add them as separate search SROs.
+        search_sro_info = cls.select_search_sro(sros_by_era, timeline)
+        if search_sro_info and search_sro_info.get("sro_name"):
+            search_sro_list = [search_sro_info]
+        else:
+            search_sro_list = sros_by_era if sros_by_era else [{"sro_name": "", "first_seen_year": 1975, "last_seen_year": current_year}]
+        predecessor_sros_not_searched = [
+            s for s in sros_by_era
+            if s.get("sro_name") and s.get("sro_name") != (search_sro_info or {}).get("sro_name")
+        ]
+
         # --- TRACK 0: URBAN WARD / BLOCK / TSLR SEARCH (Priority 0) ---
         # When an urban ward and Town Survey (TS) number are detected, prioritize municipal search
         if tslr_entries:
@@ -990,7 +1105,7 @@ class ECMatrixPlanner:
                 ts_sub = t_entry.get("subdiv", "").strip()
 
                 if ward and ts_no:
-                    current_sro = sros_by_era[-1]["sro_name"] if sros_by_era else ""
+                    current_sro = (search_sro_list[0]["sro_name"] if search_sro_list else "")
                     search_jobs.append({
                         "job_id": f"JOB_{job_seq:02d}_TSLR_W{ward}_B{block}_TS{ts_no}",
                         "priority": 0,
@@ -1017,7 +1132,7 @@ class ECMatrixPlanner:
         primary_clean_surveys = sorted([(s, sub) for s, sub in primary_surveys if sub])
         parent_clean_surveys = sorted([(s, sub) for s, sub in parent_surveys if sub and (s, sub) not in primary_surveys])
 
-        for sro_info in (sros_by_era if sros_by_era else [{"sro_name": "", "first_seen_year": 1975, "last_seen_year": current_year}]):
+        for sro_info in search_sro_list:
             sro_name = sro_info["sro_name"]
             
             # Primary Plot Parcels (1975 to Present)
@@ -1060,7 +1175,7 @@ class ECMatrixPlanner:
             if not sub_no:
                 continue
             # For each SRO in history
-            for sro_info in (sros_by_era if sros_by_era else [{"sro_name": "", "first_seen_year": 1975, "last_seen_year": current_year}]):
+            for sro_info in search_sro_list:
                 sro_name = sro_info["sro_name"]
                 
                 # Determine date window for this SRO with ±1 year buffer
@@ -1107,7 +1222,7 @@ class ECMatrixPlanner:
                 if not psub_no:
                     continue
                 # Search primarily in the Mother / Earliest SRO
-                mother_sro = sros_by_era[0]["sro_name"] if sros_by_era else ""
+                mother_sro = (search_sro_list[0]["sro_name"] if search_sro_list else "")
                 search_jobs.append({
                     "job_id": f"JOB_{job_seq:02d}_PARENT_SF_{ps_no}_{psub_no or 'ALL'}",
                     "priority": 2,
@@ -1137,7 +1252,7 @@ class ECMatrixPlanner:
                     continue
 
                 ts_start_date = f"01-Jan-{max(1975, ts_yr - 5)}"
-                current_sro = sros_by_era[-1]["sro_name"] if sros_by_era else ""
+                current_sro = (search_sro_list[0]["sro_name"] if search_sro_list else "")
 
                 search_jobs.append({
                     "job_id": f"JOB_{job_seq:02d}_TSLR_W{ward}_B{block}_TS{ts_no}",
@@ -1163,7 +1278,7 @@ class ECMatrixPlanner:
         # --- TRACK 4: AUXILIARY LAYOUT SURVEYS (Pre-layout era) ---
         if layout_surveys and earliest_layout_year > 1975:
             layout_end_date = f"31-Dec-{earliest_layout_year}"
-            mother_sro = sros_by_era[0]["sro_name"] if sros_by_era else ""
+            mother_sro = (search_sro_list[0]["sro_name"] if search_sro_list else "")
             for ls_no, lsub_no in sorted(layout_surveys):
                 # Only search auxiliary surveys that are not already in primary
                 if not any(p[0] == ls_no for p in primary_surveys):
@@ -1197,11 +1312,12 @@ class ECMatrixPlanner:
         hierarchy_expanded = []  # disabled for search rows; kept empty for plan compatibility
         union_queries = []
         if union_pairs:
-            for uq_idx, sro_info in enumerate(sros_by_era if sros_by_era else [{"sro_name": "", "first_seen_year": 1975, "last_seen_year": current_year}], start=1):
+            for uq_idx, sro_info in enumerate(search_sro_list, start=1):
                 sro_name = sro_info["sro_name"]
                 rationale = (
                     f"Count-first combined search: every verbatim deed survey and village "
-                    f"in {sro_name or 'the SRO'}, {cls.SYSTEM_START_DATE} to {current_date_str}. "
+                    f"in the current SRO {sro_name or '(unspecified)'}, {cls.SYSTEM_START_DATE} to {current_date_str}. "
+                    f"Predecessor offices are not searched separately; the portal includes linked old SROs. "
                     f"Hierarchy expansion is not applied to search rows."
                 )
                 union_queries.append({
@@ -1227,6 +1343,9 @@ class ECMatrixPlanner:
             "timeline": timeline,
             "harvested_envelope": {
                 "sros_by_era": sros_by_era,
+                "search_sro": (search_sro_list[0] if search_sro_list else {"sro_name": ""}),
+                "sro_search_policy": "current_latest_only",
+                "predecessor_sros_not_searched": predecessor_sros_not_searched,
                 "villages": list(villages),
                 "village_meta": cls.named_meta(village_sources, villages, kind="village"),
                 "sro_meta": cls.named_meta(sro_sources, [s["sro_name"] for s in sros_by_era], kind="sro"),

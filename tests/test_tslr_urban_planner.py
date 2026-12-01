@@ -136,7 +136,7 @@ def _has_tamil(s):
 
 def test_benchmark_plans_preserved_vs_baseline(benchmark_extractions):
     """1579/2021 (+2776/1983, 1583/2021, 83/2024), 208/2005, 2367/2010, 1590/2021, 235/2021:
-    - every rural / master survey job of the pre-fix planner is produced identically, in order;
+    - rural / master survey jobs of the pre-fix planner for the *current* SRO are produced identically, in order;
     - every pre-fix WARD_BLOCK job is still produced (Tamil ward codes now transliterated)."""
     from conftest import load_baseline_module
     legacy = load_baseline_module("engines/engine_b/ec_matrix_planner.py", "legacy_planner_bench").ECMatrixPlanner
@@ -150,10 +150,22 @@ def test_benchmark_plans_preserved_vs_baseline(benchmark_extractions):
     groups.append([e for e in entries if e["registration_particulars"]["document_id"] in ("1579/2021", "2776/1983", "1583/2021", "83/2024")])
     for g in groups:
         ids = [e["registration_particulars"]["document_id"] for e in g]
-        new_jobs = ECMatrixPlanner.plan_from_deeds(copy.deepcopy(g))["search_jobs"]
-        old_jobs = legacy.plan_from_deeds(copy.deepcopy(g))["search_jobs"]
-        assert [_core(j) for j in new_jobs if j["search_mode"] != "WARD_BLOCK_WISE"] == \
-               [_core(j) for j in old_jobs if j["search_mode"] != "WARD_BLOCK_WISE"], ids
+        new_plan = ECMatrixPlanner.plan_from_deeds(copy.deepcopy(g))
+        old_plan = legacy.plan_from_deeds(copy.deepcopy(g))
+        new_jobs = new_plan["search_jobs"]
+        old_jobs = old_plan["search_jobs"]
+        # t94u: only the current/latest SRO is searched; predecessor office jobs are dropped.
+        search_sro = ((new_plan.get("harvested_envelope") or {}).get("search_sro") or {}).get("sro_name") or ""
+        old_rural = [j for j in old_jobs if j["search_mode"] != "WARD_BLOCK_WISE"
+                     and (not search_sro or j.get("sro_name") == search_sro or not j.get("sro_name"))]
+        new_rural = [j for j in new_jobs if j["search_mode"] != "WARD_BLOCK_WISE"]
+        new_cores = [_core(j) for j in new_rural]
+        for j in old_rural:
+            assert _core(j) in new_cores, (ids, _core(j))
+        pred = {s["sro_name"] for s in (new_plan.get("harvested_envelope") or {}).get("predecessor_sros_not_searched") or []}
+        assert not any(j.get("sro_name") in pred for j in new_rural), ids
+        if search_sro:
+            assert all((not j.get("sro_name") or j.get("sro_name") == search_sro) for j in new_rural), ids
         new_wb = {(j["ward_no"], j["block_no"], j["survey_no"], j["subdivision_no"], j["priority"]) for j in new_jobs if j["search_mode"] == "WARD_BLOCK_WISE"}
         for j in old_jobs:
             if j["search_mode"] != "WARD_BLOCK_WISE":

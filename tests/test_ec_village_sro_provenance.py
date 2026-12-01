@@ -75,3 +75,66 @@ def test_sro_on_parent_deed_is_kept_and_not_inherited_onto_a_blank_deed():
     assert "Trichy Joint 1" not in sros
     uns = {u["name"] for u in plan["harvested_envelope"]["unsourced_sros"]}
     assert "Trichy Joint 1" in uns
+
+
+def test_1579_portal_confirmed_pr_fetch_becomes_search_sro(tmp_path):
+    """Blank deed S.R.O header is resolved when Engine A actually downloaded the PR from that office."""
+    run = tmp_path / "run_1579"
+    root_dir = run / "deeds" / "01_Root_Doc_1579_2021"
+    parent_dir = run / "deeds" / "02_PR_Doc_2776_1983"
+    root_dir.mkdir(parents=True)
+    parent_dir.mkdir(parents=True)
+    d1579 = _deed(
+        "1579/2021", "", "Ward -AG (K.Abishekapuram)", "173/2H",
+        raw_text="S.R.O /சா.ப.அ: Date / நாள்: 01-Dec-2026 Village: Ward -AG (K.Abishekapuram)",
+        meta_sro="Trichy Joint 1", meta_prov="cli_fallback",
+    )
+    d2776 = _deed(
+        "2776/1983", "", "K-Abishekapuram", "173/2",
+        raw_text="S.R.O /சா.ப.அ: Date / நாள்: 01-Dec-2026 Village: K-Abishekapuram",
+        meta_sro="Trichy Joint 1", meta_prov="cli_fallback",
+    )
+    import json
+    (root_dir / "02_pdf_detailed_extraction.json").write_text(json.dumps({"success": True, "document_metadata": d1579.get("document_metadata"), "entries": [d1579]}), encoding="utf-8")
+    (parent_dir / "02_pdf_detailed_extraction.json").write_text(json.dumps({"success": True, "document_metadata": d2776.get("document_metadata"), "entries": [d2776]}), encoding="utf-8")
+    (root_dir / "01_portal_summary.json").write_text(json.dumps({
+        "success": True,
+        "doc_no": "1579", "year": "2021", "document_id": "1579/2021",
+        "sro_name": "Trichy Joint 1", "sro_id": "20445:1",
+        "total_records_found": 1,
+        "official_pdf_saved": str(root_dir / "Deed_1579_2021.pdf"),
+        "schedules": [],
+    }), encoding="utf-8")
+    (root_dir / "Deed_1579_2021.pdf").write_bytes(b"%PDF-1.4\n")
+    plan = ECMatrixPlanner.plan_from_engine_a_run(str(run))
+    env = plan["harvested_envelope"]
+    assert env["sro_search_policy"] == "current_latest_only"
+    assert plan["union_queries"][0]["sro_name"] == "Trichy Joint 1"
+    meta = [m for m in env["sro_meta"] if m.get("sro") == "Trichy Joint 1"]
+    assert meta and meta[0]["provenance"] == "portal_confirmed_pr_fetch"
+    # CLI fallback on the parent is still noted, but the search office is confirmed.
+    assert env["search_sro"]["sro_name"] == "Trichy Joint 1"
+
+
+def test_plan_passes_through_engine_a_missing_documents(tmp_path):
+    run = tmp_path / "run_miss"
+    root = run / "deeds" / "01_Root_Doc_12_2025"
+    root.mkdir(parents=True)
+    import json
+    entry = _deed("12/2025", "Thillai Nagar", "Pandamangalam", "15/1")
+    (root / "02_pdf_detailed_extraction.json").write_text(
+        json.dumps({"success": True, "entries": [entry], "document_metadata": entry["document_metadata"]}),
+        encoding="utf-8")
+    payload = {"documents": [{
+        "doc_no": "1858", "year": "2015", "document_id": "1858/2015",
+        "tried_sros": [{"sro_name": "Thillai Nagar", "sro_id": "22594:1", "result": "NO_RECORDS"}],
+        "referenced_by": {"document_id": "1856/2023", "snippet": "PR Number: 1858/2015", "source_field": "pr_lineage.pr_raw"},
+        "reason": "NOT_GENERATED_INTERNALLY",
+        "remarks": "Cited PR 1858/2015 was not generated at Thillai Nagar.",
+        "hint": "possible SRO split; check in full EC",
+    }]}
+    (run / "engine_a_missing_documents.json").write_text(json.dumps(payload), encoding="utf-8")
+    plan = ECMatrixPlanner.plan_from_engine_a_run(str(run))
+    assert plan["missing_documents"][0]["document_id"] == "1858/2015"
+    assert plan["missing_documents"][0]["hint"] == "possible SRO split; check in full EC"
+    assert plan["union_queries"][0]["missing_documents"][0]["reason"] == "NOT_GENERATED_INTERNALLY"

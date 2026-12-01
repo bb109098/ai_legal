@@ -2228,3 +2228,152 @@ the 154853 plan (invented bare 173, unsourced SRO, and counts against
 the three-row query). A new count-first command is not recommended
 until the SRO gap in §24.2 is resolved.
 
+## 25. Multi-office EC periods, current-SRO search, and Engine A missing-documents handoff (1 Dec 2026, Asia/Calcutta)
+
+Offline only (t93u–t96u; steered mid-work by t95u then t96u). No portal
+hits. The user-attached Pandamangalam survey-15 EC was used as a parse
+fixture only: its text was extracted locally and is not committed (the
+PDF lists 54 parties' names and amounts). Probe leftovers
+(`_probe_ec_session.py`, `engines/engine_b/ec_content_fingerprint.py`)
+were left untracked.
+
+### 25.1 What the Pandamangalam EC actually shows
+
+Header: `S.R.O /சா.ப.அ: Urayur,Thillai Nagar`. Search period
+01-Nov-2010 to 30-Nov-2026, village Pandamangalam, zone/district Trichy.
+54 entries, serials 1–54 complete. Per-entry SRO is the block header,
+never the combined header:
+
+- **Urayur**: 51 entries, serials 1–51 (last is 642/2023).
+- **Thillai Nagar**: 3 entries, serials 52–54 (1118/2023, 1353/2023,
+  2040/2026).
+
+Parsed `sro_periods` (t95u semantics):
+
+```
+village: Pandamangalam
+district / zone: Trichy
+search_period: 01-Nov-2010 – 30-Nov-2026
+periods:
+  - Urayur        from 01-Nov-2010 to 28-Jun-2023
+                  from_bounded_by_search_start=true  role=earliest
+                  (this From is the search start, not Urayur's founding)
+  - Thillai Nagar from 29-Jun-2023 to 30-Nov-2026
+                  from_bounded_by_search_start=false role=current
+                  effective_from=29-Jun-2023  predecessor=Urayur
+splits:
+  - new_sro=Thillai Nagar  effective_from=29-Jun-2023  predecessor=Urayur
+current_sro: Thillai Nagar
+```
+
+Searching the latest/current SRO is enough: the portal already includes
+the linked predecessor (the serial 51/52 office change is the evidence).
+The planner therefore never adds predecessor offices by hand.
+
+### 25.2 Device-local office history (t96u a)
+
+Availability periods are persisted incrementally to
+`data/sro_history.json` (gitignored; overridable via
+`AI_LEGAL_SRO_HISTORY`), keyed by district/village. Each office record
+holds from, to, source EC run, `from_bounded_by_search_start`, and
+`to_bounded_by_search_end` when the To is a certificate/search end.
+Sources: `ec_header` after a successful survey-EC extract, and
+`getVillageDetails` when the availability popup is present.
+
+Merge rules: never overwrite a sourced value with a less-sourced one.
+A real (unbounded) From or To beats a search-bounded value. Two
+bounded Froms keep the earlier From (a 1975-bounded start is near-true
+but still flagged bounded). Two search-end Tos keep the later To.
+Conflicting sourced dates leave the existing value and note the
+conflict. Tests isolate history to a temp file.
+
+### 25.3 Engine A missing-documents handoff (t96u b)
+
+Item 5 (Engine C/B EC lookup, FOUND_IN_EC, `resolved_sro`) was **dropped**.
+Instead Engine A writes `engine_a_missing_documents.json` in the run
+folder and puts the same list on `lineage_package["missing_documents"]`.
+`plan_from_engine_a_run` copies it onto the plan, the harvested
+envelope, and each union query (`plan["missing_documents"]`). Engine B
+will read it later; this increment only writes and passes it through.
+
+One record per deed that was not generated: document number and year,
+the SRO(s) tried, `referenced_by` (child deed + snippet), reason
+(`NOT_GENERATED_INTERNALLY` / `DOWNLOAD_FAILED` /
+`MISMATCH_SURVEY_VILLAGE` / `POSSIBLE_WRONG_PR_NUMBER`), remarks, and
+the hint `possible SRO split; check in full EC`. The PR/root number
+itself is included if its fetch fails or mismatches.
+
+Parent fetch tries only the child deed's SRO, then an office named in
+the remarks (`R/<office>/புத்தகம்|Book`). Same-office spelling aliases
+only (உறையூர் / Uraiyur / Woraiyur → Urayur, தில்லைநகர் → Thillai
+Nagar); official portal name/id comes from
+`tnreginet_official_sro_master.json`. No district-sweep and no
+guessed split table. A parent is accepted only on actual survey or
+village overlap. Same-SRO score bumps and on-disk homonym fallbacks
+were removed.
+
+### 25.4 1579/2021 plan SRO (resolves the §24.2 gap)
+
+Document-wise PDFs for 1579/2021 and 2776/1983 still have a blank
+`S.R.O /சா.ப.அ:` header, so `deed_header` remains empty. A successful
+Engine A download of the PR/root from an office may now source that
+office as `portal_confirmed_pr_fetch`. That upgrades a CLI `--sro`
+fallback for the root only (not parent portal summaries).
+
+For 1579, when `01_Root_*` (or the run-root portal summary) shows the
+deed was actually downloaded from Trichy Joint 1 (`20445:1`), that
+office becomes the plan's `search_sro`. `sro_search_policy` is
+`current_latest_only`. Predecessor deed-sourced offices stay in
+`sros_by_era` and are listed in `predecessor_sros_not_searched`; they
+are not added as union-query or search-job offices.
+
+Villages and surveys are unchanged from §24.2 (173/2H, 173/2;
+Ward -AG (K.Abishekapuram), K-Abishekapuram, and the portal spelling
+K.Abishekapuram).
+
+### 25.5 Code changes
+
+- New `engines/sro_availability.py`: availability / certificate-header
+  / block-SRO parsers, remarks-office extraction, official name/id
+  resolve, and history load/merge/persist.
+- `pdf_deterministic_extractor.py` (engines A, B, and C): attach
+  `sro_periods` / `sro_names` / `sro_header_raw`; walk table rows
+  with a `current_block_sro` that updates on every Zone/S.R.O
+  header; never copy a combined multi-office header onto an entry;
+  each entry gets its block `sro_name` and `serial_no`.
+- `ec_portal_client.py`: parse Data Availability lines from
+  getVillageDetails; persist and attach `sro_periods` on count-only,
+  NIL, overflow, and success results.
+- `ec_master_merger.py`: do not copy a comma-separated metadata SRO
+  onto an entry; persist header periods after a successful extract.
+- `ec_matrix_planner.py`: `portal_confirmed_pr_fetch`;
+  `select_search_sro`; search jobs and union queries iterate
+  `search_sro_list` only (including parent-survey / layout jobs that
+  previously used the earliest `sros_by_era` office); envelope fields
+  `search_sro`, `sro_search_policy=current_latest_only`,
+  `predecessor_sros_not_searched`; pass through
+  `missing_documents`.
+- `recursive_pr_engine.py`: `_build_parent_sro_candidates` (child SRO
+  + remarks-cited offices) replaces the live use of
+  `_build_sro_cascade`; writes the missing-documents handoff; stubs
+  also go into `master_deeds` / lineage edges with
+  `verification_status=NOT_GENERATED_INTERNALLY`.
+- `.gitignore`: `data/sro_history.json`. Tests autouse a temp history
+  file via `AI_LEGAL_SRO_HISTORY`.
+
+### 25.6 Tests, and what not to run yet
+
+Full suite: **322 passed** (was 313). New
+`tests/test_sro_availability_and_history.py` (header split, t95u
+flags, getVillageDetails parse, history merge, Tamil remarks →
+Urayur, dedupe key Urayur ≠ Thillai Nagar, optional e2e against the
+attachment path which is skipped if absent). Added 1579
+`portal_confirmed_pr_fetch` and missing-documents passthrough tests;
+rewrote district-sweep / homonym cascade tests to the new contract
+(the git-loaded baseline abort test is unchanged); urban-planner
+benchmark now compares rural/master jobs for the *current* SRO only
+and asserts predecessor offices are not searched.
+
+Do not hit the portal until the user says go. Do not `--resume_run`
+the 154853 plan. A new 1579 count-first run is still not started in
+this increment.

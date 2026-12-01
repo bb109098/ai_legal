@@ -32,6 +32,7 @@ urllib3.disable_warnings()
 
 from engine_a_core import EngineACore
 from ec_date_splitter import ECDateSplitter
+from sro_availability import parse_sro_availability, persist_sro_periods  # noqa: E402
 
 
 class PortalDailyLimitError(RuntimeError):
@@ -858,13 +859,17 @@ class ECPortalClient:
         data = "".join(parts)
         if mid is not None and str(mid).strip():
             allowed = "Data Availability Period for Village" in data
-            return {
+            periods = parse_sro_availability(data)
+            out = {
                 "allowed": allowed,
                 "daily_limit": False,
                 "valid_village": "2",
                 "message": re.sub(r"\s+", " ", data)[:300],
             }
-        return {"allowed": True, "daily_limit": False, "valid_village": "1", "message": ""}
+            if periods.get("periods") or periods.get("search_period"):
+                out["sro_periods"] = periods
+            return out
+        return {"allowed": True, "daily_limit": False, "valid_village": "1", "message": "", "sro_periods": {}}
 
     @classmethod
     def village_details_rejected_result(cls, message: str = "") -> Dict[str, Any]:
@@ -1161,6 +1166,18 @@ class ECPortalClient:
             log("      [!] PORTAL DAILY LIMIT page on getVillageDetails. Stopping portal calls.")
             return cls.daily_limit_result("getVillageDetails")
         vd = cls.parse_village_details_response(getattr(vd_resp, "text", "") or "")
+        sro_periods = vd.get("sro_periods") or {}
+        if sro_periods.get("periods"):
+            try:
+                persist_sro_periods(
+                    sro_periods,
+                    district=(sro_info or {}).get("district") or (sro_info or {}).get("district_name") or "",
+                    village=(sro_info or {}).get("village") or sro_periods.get("village") or "",
+                    source_run=os.path.basename(os.path.dirname(output_pdf_path)) if output_pdf_path else "",
+                    source="getVillageDetails",
+                )
+            except Exception:
+                pass
         if not vd.get("allowed"):
             log("      [!] getVillageDetails did not allow the search (not a nil result).")
             return cls.village_details_rejected_result(vd.get("message") or "")
@@ -1254,7 +1271,8 @@ class ECPortalClient:
                 "error": f"Portal overflow ({rec_count} records) - date halving required",
                 "pdf_status": "OVERFLOW",
                 "portal_record_count": rec_count,
-                "count_field_present": count_field_present
+                "count_field_present": count_field_present,
+                "sro_periods": sro_periods,
             }
         nil_evidence = cls.nil_search_evidence(resp.text or "")
         if count_only:
@@ -1272,6 +1290,7 @@ class ECPortalClient:
                     # For experiment print-only (A then B then print) — not logged raw.
                     "search_html": resp.text or "",
                     "search_payload": list(payload),
+                    "sro_periods": sro_periods,
                     }
         if not has_results and count_field_present and rec_count == 0 and (
             cls.is_verified_nil_search_response(resp.text or "")
@@ -1292,6 +1311,7 @@ class ECPortalClient:
                 "portal_record_count": rec_count,
                 "count_field_present": True,
                 "nil_evidence": nil_evidence,
+                "sro_periods": sro_periods,
             }
 
         identify_count = rec_count if expected_count is None else expected_count
@@ -1637,7 +1657,8 @@ class ECPortalClient:
             "identity": identity_info,
             "print_meta": print_meta,
             "portal_record_count": rec_count,
-            "count_field_present": count_field_present
+            "count_field_present": count_field_present,
+            "sro_periods": sro_periods,
         }
 
     @classmethod

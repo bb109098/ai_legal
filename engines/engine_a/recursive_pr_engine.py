@@ -3,7 +3,8 @@ recursive_pr_engine.py - Breadth-First Search (BFS) Recursive PR Lineage Discove
 ========================================================================================
 Executes recursive parent deed discovery with multi-signal jurisdiction resolution:
 - Pure Python deterministic logic, zero LLM dependency.
-- SRO bifurcation search cascade: Same SRO -> Mother SRO (Joint 1) -> District-wide sweep.
+- Parent fetch: try the child deed's SRO, then any SRO named in the child's remarks (R/<office>/Book). No district sweep.
+- Deeds that do not download or do not match survey/village are listed in engine_a_missing_documents.json (NOT_GENERATED_INTERNALLY).
 - Multi-Signal Triangulation: Survey Number concordance (40%), Village match (30%), Geographic anchor (20%),
   Chain-of-title party continuity (40%), District identity (10%).
 - Documentary Citation Guarantee: a deed explicitly cited in a child's PR field is NEVER dropped merely
@@ -32,9 +33,13 @@ if hasattr(sys.stdout, 'reconfigure'):
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 HIERARCHY_FILE = os.path.join(BASE_DIR, "sro_hierarchy.json")
+_ENGINES_DIR = os.path.dirname(BASE_DIR)
+if _ENGINES_DIR not in sys.path:
+    sys.path.insert(0, _ENGINES_DIR)
 
 from engine_a_core import EngineACore
 from pdf_deterministic_extractor import PDFDeterministicExtractor
+from sro_availability import extract_remarks_sro_names, official_sro_id, resolve_sro_portal_name
 
 
 class RecursivePREngine:
@@ -131,6 +136,7 @@ class RecursivePREngine:
         visited_keys: Set[str] = set()
         master_deeds: Dict[str, Dict[str, Any]] = {}
         lineage_edges: List[Dict[str, Any]] = []
+        missing_documents: List[Dict[str, Any]] = []
 
         # Enqueue Root Document
         root_key = f"{root_doc_no}/{root_year}"
@@ -192,9 +198,11 @@ class RecursivePREngine:
             _log(f"\n---> [{deed_counter}] Investigating Deed {doc_key} (Depth {depth}) via {path}...")
 
             # -------------------------------------------------------------
-            # SRO Bifurcation Cascade: Same SRO -> Mother SRO -> District Sweep
+            # Parent SRO attempts: child deed's SRO, then remarks-cited offices only.
+            # No mother/sister district sweep (t94u / t96u).
             # -------------------------------------------------------------
-            candidate_sros = cls._build_sro_cascade(curr_sro_id, curr_sro_name, mother_sro, all_district_sros)
+            candidate_sros = cls._build_parent_sro_candidates(curr_sro_id, curr_sro_name, child_doc)
+            tried_sros: List[Dict[str, Any]] = []
             
             resolved_deed_data = None
             resolved_sro = None
@@ -239,14 +247,25 @@ class RecursivePREngine:
                     log_callback=_log
                 )
                 if portal_res.get("daily_limit") or portal_res.get("error") == "PORTAL_DAILY_LIMIT":
+                    tried_sros.append({"sro_name": c_sname, "sro_id": c_sid, "result": "DOWNLOAD_FAILED",
+                                       "error": "PORTAL_DAILY_LIMIT"})
                     _log(f"  [!] PORTAL_DAILY_LIMIT reached while querying {curr_doc}/{curr_year}; deed NOT resolved (not 'no records').")
                     break
                 if portal_res.get("official_pdf_saved"):
                     canonical_pdf_owner = cand_idx
 
+                if not (portal_res.get("success") and portal_res.get("total_records_found", 0) > 0):
+                    err = portal_res.get("error") or ""
+                    if err and err not in ("NO_RECORDS_FOUND", "NO_RECORDS") and "0 property records" not in str(err).lower():
+                        result = "DOWNLOAD_FAILED"
+                    else:
+                        result = "NO_RECORDS"
+                    tried_sros.append({"sro_name": c_sname, "sro_id": c_sid, "result": result, "error": err})
+
                 if portal_res.get("success") and portal_res.get("total_records_found", 0) > 0:
                     # If this is the root target deed, it is accepted automatically
                     if depth == 0:
+                        tried_sros.append({"sro_name": c_sname, "sro_id": c_sid, "result": "DOWNLOADED"})
                         resolved_deed_data = portal_res
                         resolved_sro = sro_cand
                         winning_score = 100.0
@@ -271,9 +290,12 @@ class RecursivePREngine:
                     score, reasons = cls._triangulate_concordance(
                         child_doc, portal_res, is_same_sro=is_jurisdiction_sro, candidate_pdf=cand_pdf_res
                     )
-                    if is_jurisdiction_sro:
-                        score = max(score, 60.0)
-                        reasons.append(f"Explicit documentary PR citation from child deed verified at jurisdiction SRO '{c_sname}'")
+                    survey_hit = bool(
+                        cls._parent_survey_overlap(child_doc, portal_res, cand_pdf_res)
+                    )
+                    village_hit = bool(
+                        cls._parent_village_overlap(child_doc, portal_res, cand_pdf_res)
+                    )
 
                     _log(f"  [Triangulation Score] {score:.1f}% for SRO '{c_sname}' | Factors: {', '.join(reasons)}")
                     candidate_evaluations.append({
@@ -288,7 +310,7 @@ class RecursivePREngine:
                         "official_pdf_retained": cand_pdf_copy or "",
                     })
 
-                    if score >= 50.0:
+                    if survey_hit or village_hit:
                         _log(f"  [+] BIFURCATION RESOLVED! Confirmed parent deed at '{c_sname}' (Score: {score:.1f}%)")
                         resolved_deed_data = portal_res
                         resolved_sro = sro_cand
@@ -299,8 +321,8 @@ class RecursivePREngine:
                         break
                     else:
                         candidate_evaluations[-1]["decision"] = "RETAINED_DISCORDANT_CITED_CANDIDATE"
-                        _log(f"  [-] Geographic discordance at '{c_sname}' (different village/survey). "
-                             f"Retained as cited-PR candidate; cascade continues.")
+                        _log(f"  [-] Geographic discordance at '{c_sname}' (different village/survey).")
+                        tried_sros.append({"sro_name": c_sname, "sro_id": c_sid, "result": "MISMATCH_SURVEY_VILLAGE"})
                         discordant_candidates.append({
                             "cascade_index": cand_idx,
                             "sro_cand": sro_cand,
@@ -312,71 +334,76 @@ class RecursivePREngine:
                         })
 
             # -------------------------------------------------------------
-            # Documentary Citation Guarantee (administrative boundary shifts)
+            # If the child SRO (and any remarks-cited SRO) did not produce a matching
+            # deed, flag it and hand it to Engine B. Do not guess other offices.
             # -------------------------------------------------------------
-            # The child deed's PR field is an official documentary citation. Geography can
-            # legitimately differ between parent and child (rural revenue village -> urban
-            # ward / TSLR conversion, layout consolidation, SRO bifurcation), so geographic
-            # discordance is NOT negative evidence. Retain the best-evidenced candidate,
-            # flag it for verification, and keep traversing upstream.
-            if not resolved_deed_data and depth > 0 and discordant_candidates and item.get("cited_by_child", True):
-                best = cls._select_cited_candidate(discordant_candidates)
-                resolved_sro = best["sro_cand"]
-                resolved_deed_data = dict(best["portal_res"])
-                resolved_pdf_res = best["pdf_res"]
-                winning_score = best["score"]
-                winning_reasons = list(best["reasons"]) + [
-                    f"Accepted on explicit documentary PR citation in child deed "
-                    f"{child_doc.get('doc_id') if child_doc else ''} despite geographic discordance "
-                    f"(administrative boundary shift / TSLR conversion / layout consolidation); "
-                    f"parcel identity NOT inferred - requires verification"
-                ]
-                relationship = "PARENT_REFERENCE_CITED_ADMIN_SHIFT"
-                verification_status = "CITED_PR_GEOGRAPHY_UNCONFIRMED"
-                for ev in candidate_evaluations:
-                    if ev["cascade_index"] == best["cascade_index"]:
-                        ev["decision"] = "ACCEPTED_DOCUMENTARY_CITATION"
-                # Make the canonical PDF correspond to the retained candidate
-                if best.get("pdf_copy") and canonical_pdf:
-                    try:
-                        shutil.copyfile(best["pdf_copy"], canonical_pdf)
-                        resolved_deed_data["official_pdf_saved"] = canonical_pdf
-                        canonical_pdf_owner = best["cascade_index"]
-                        legacy = os.path.join(curr_deed_folder, "official_encumbrance_certificate.pdf")
-                        if os.path.isfile(legacy) and os.path.abspath(legacy) != os.path.abspath(canonical_pdf):
-                            try:
-                                os.remove(legacy)
-                            except OSError:
-                                pass
-                    except OSError as e_cp:
-                        _log(f"  [!] Could not restore retained candidate PDF: {e_cp}")
-                elif canonical_pdf_owner != best["cascade_index"]:
-                    resolved_deed_data.pop("official_pdf_saved", None)
-                _log(f"  [+] CITED PR RETAINED: Deed {doc_key} at '{resolved_sro.get('sro_name')}' "
-                     f"(Score: {winning_score:.1f}%) | Status: {verification_status}")
-
-            # If no online records confirmed yet, check if authentic official PDF was downloaded on disk
             if not resolved_deed_data:
-                pdf_in_folder = canonical_pdf
-                if pdf_in_folder and os.path.exists(pdf_in_folder) and os.path.getsize(pdf_in_folder) > 1000:
-                    _log(f"  [+] Authentic official EC PDF verified on disk ({os.path.getsize(pdf_in_folder)} bytes). Retaining candidate as authoritative PR deed.")
-                    resolved_deed_data = portal_res or {"official_pdf_saved": pdf_in_folder, "total_records_found": 1, "success": True}
-                    resolved_sro = candidate_sros[0]
-                    winning_score = 60.0
-                    winning_reasons = ["Authentic official EC PDF downloaded from registration portal"]
-                    verification_status = "OFFLINE_PDF_ON_DISK" if depth > 0 else verification_status
-                else:
-                    _log(f"  [!] Notice: Deed {doc_key} not indexed in online registration database. Preserved as offline certified citation.")
-                    if child_doc:
-                        lineage_edges.append({
-                            "from_child": child_doc.get("doc_id"),
-                            "to_parent": doc_key,
-                            "relationship": "OFFLINE_ARCHIVE_CITATION",
-                            "concordance_score": 0.0,
-                            "reasons": ["Pre-computerized or physical register record"]
-                        })
-                    continue
+                reason = cls._classify_missing_reason(tried_sros)
+                snippet = cls._pr_reference_snippet(child_doc, doc_key)
+                remarks = cls._missing_remarks(reason, doc_key, tried_sros, child_doc)
+                missing_rec = {
+                    "doc_no": curr_doc,
+                    "year": curr_year,
+                    "document_id": doc_key,
+                    "tried_sros": tried_sros,
+                    "referenced_by": {
+                        "document_id": (child_doc or {}).get("doc_id") or "",
+                        "snippet": snippet,
+                        "source_field": "pr_lineage.pr_raw",
+                    },
+                    "reason": reason,
+                    "remarks": remarks,
+                    "hint": "possible SRO split; check in full EC",
+                }
+                missing_documents.append(missing_rec)
+                _log(f"  [!] {reason}: Deed {doc_key} was not generated internally. "
+                     f"Tried {', '.join(t.get('sro_name') or '?' for t in tried_sros) or 'no SRO'}. "
+                     f"possible SRO split; check in full EC")
+                if child_doc:
+                    lineage_edges.append({
+                        "from_child": child_doc.get("doc_id"),
+                        "to_parent": doc_key,
+                        "relationship": "NOT_GENERATED_INTERNALLY",
+                        "verification_status": "NOT_GENERATED_INTERNALLY",
+                        "concordance_score": 0.0,
+                        "reasons": [remarks],
+                        "tried_sros": tried_sros,
+                        "hint": "possible SRO split; check in full EC",
+                    })
+                master_deeds[doc_key] = {
+                    "doc_no": curr_doc,
+                    "year": curr_year,
+                    "doc_id": doc_key,
+                    "depth": depth,
+                    "sro_id": None,
+                    "sro_name": None,
+                    "folder": curr_deed_folder,
+                    "concordance_score": 0.0,
+                    "reasons": [remarks],
+                    "relationship": "NOT_GENERATED_INTERNALLY" if depth > 0 else "ROOT",
+                    "verification_status": "NOT_GENERATED_INTERNALLY",
+                    "tried_sros": tried_sros,
+                    "hint": "possible SRO split; check in full EC",
+                    "portal_data": portal_res or {},
+                    "pdf_data": {},
+                }
+                if curr_deed_folder:
+                    with open(os.path.join(curr_deed_folder, "03_lineage_resolution.json"), "w", encoding="utf-8") as f:
+                        json.dump({
+                            "document_id": doc_key,
+                            "cited_by": child_doc.get("doc_id") if child_doc else None,
+                            "relationship": "NOT_GENERATED_INTERNALLY",
+                            "verification_status": "NOT_GENERATED_INTERNALLY",
+                            "tried_sros": tried_sros,
+                            "reason": reason,
+                            "remarks": remarks,
+                            "hint": "possible SRO split; check in full EC",
+                            "candidate_evaluations": candidate_evaluations,
+                        }, f, indent=2, ensure_ascii=False)
+                continue
 
+            # -------------------------------------------------------------
+            # Deep Deterministic PDF Extraction
             # -------------------------------------------------------------
             # Deep Deterministic PDF Extraction for this deed
             # -------------------------------------------------------------
@@ -488,10 +515,24 @@ class RecursivePREngine:
             "lineage_depth": max([d.get("depth", 0) for d in master_deeds.values()]) if master_deeds else 0,
             "master_deeds": master_deeds,
             "lineage_edges": lineage_edges,
+            "missing_documents": missing_documents,
             "portal_daily_limit": bool(getattr(EngineACore, "DAILY_LIMIT_HIT", False)),
             "logs": logs,
             "timestamp": datetime.datetime.now().isoformat()
         }
+
+        if run_folder:
+            missing_payload = {
+                "generated_at": datetime.datetime.now().isoformat(),
+                "root_document": f"{root_doc_no}/{root_year}@{root_sro_name}",
+                "hint": "possible SRO split; check in full EC",
+                "documents": missing_documents,
+            }
+            missing_file = os.path.join(run_folder, "engine_a_missing_documents.json")
+            with open(missing_file, "w", encoding="utf-8") as f:
+                json.dump(missing_payload, f, indent=2, ensure_ascii=False)
+            _log(f"[+] Missing-documents handoff written: {missing_file} ({len(missing_documents)} record(s))")
+            lineage_package["missing_documents"] = missing_documents
 
         if run_folder:
             graph_file = os.path.join(run_folder, "master_lineage_graph.json")
@@ -506,8 +547,153 @@ class RecursivePREngine:
         _log(f"\n[SUCCESS] BFS PR Lineage Discovery Complete! Total Unique Deeds Resolved: {len(master_deeds)}\n")
         return lineage_package
 
+
+    HINT_SRO_SPLIT = "possible SRO split; check in full EC"
+
+    @classmethod
+    def _child_deed_text(cls, child_doc: Optional[Dict[str, Any]]) -> str:
+        if not child_doc:
+            return ""
+        parts: List[str] = []
+        pdf = child_doc.get("pdf_data") or {}
+        for ent in pdf.get("entries") or []:
+            parts.append((ent.get("document_remarks") or ""))
+            parts.append(((ent.get("pr_lineage") or {}).get("pr_raw") or ""))
+            for sch in ent.get("schedules") or []:
+                parts.append(sch.get("schedule_remarks_full") or "")
+        portal = child_doc.get("portal_data") or {}
+        for k in ("remarks", "document_remarks", "pr_raw"):
+            if portal.get(k):
+                parts.append(str(portal.get(k)))
+        return "\n".join(p for p in parts if p)
+
+    @classmethod
+    def _remarks_sro_candidates(cls, child_doc: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        for rec in extract_remarks_sro_names(cls._child_deed_text(child_doc)):
+            portal = rec.get("portal_option") or rec.get("deed_name") or ""
+            out.append({
+                "sro_id": official_sro_id(portal) or "",
+                "sro_name": portal,
+                "tier": "Remarks-cited SRO",
+                "deed_name": rec.get("deed_name") or portal,
+                "snippet": rec.get("snippet") or "",
+            })
+        return out
+
+    @classmethod
+    def _build_parent_sro_candidates(
+        cls,
+        curr_sro_id: str,
+        curr_sro_name: str,
+        child_doc: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Child deed's SRO first, then any office named in that deed's remarks. No district sweep."""
+        cascade: List[Dict[str, Any]] = []
+        seen = set()
+        if curr_sro_id or curr_sro_name:
+            cascade.append({
+                "sro_id": curr_sro_id,
+                "sro_name": curr_sro_name,
+                "tier": "Child deed SRO",
+            })
+            seen.add(((curr_sro_name or "").lower(), str(curr_sro_id or "")))
+        for cited in cls._remarks_sro_candidates(child_doc):
+            key = ((cited.get("sro_name") or "").lower(), str(cited.get("sro_id") or ""))
+            if key in seen:
+                continue
+            seen.add(key)
+            cascade.append(cited)
+        return cascade or [{
+            "sro_id": curr_sro_id,
+            "sro_name": curr_sro_name,
+            "tier": "Child deed SRO",
+        }]
+
+    @classmethod
+    def _pr_reference_snippet(cls, child_doc: Optional[Dict[str, Any]], doc_key: str) -> str:
+        text = cls._child_deed_text(child_doc)
+        if not text:
+            return doc_key
+        compact = (doc_key or "").replace(" ", "")
+        no, _, yr = (doc_key or "").partition("/")
+        patterns = [compact, doc_key, f"{no}/ {yr}", f"{no} / {yr}"]
+        low = text.replace("\n", " ")
+        for pat in patterns:
+            if not pat:
+                continue
+            i = low.find(pat)
+            if i >= 0:
+                start = max(0, i - 40)
+                end = min(len(low), i + len(pat) + 40)
+                return " ".join(low[start:end].split())
+        # fall back to the child's PR raw field
+        pdf = (child_doc or {}).get("pdf_data") or {}
+        for ent in pdf.get("entries") or []:
+            raw = ((ent.get("pr_lineage") or {}).get("pr_raw") or "").strip()
+            if raw:
+                return raw
+        return doc_key
+
+    @classmethod
+    def _classify_missing_reason(cls, tried_sros: List[Dict[str, Any]]) -> str:
+        results = [t.get("result") for t in (tried_sros or [])]
+        if "MISMATCH_SURVEY_VILLAGE" in results:
+            return "MISMATCH_SURVEY_VILLAGE"
+        if "DOC_NUMBER_MISMATCH" in results:
+            return "POSSIBLE_WRONG_PR_NUMBER"
+        if results and all(r == "DOWNLOAD_FAILED" for r in results):
+            return "DOWNLOAD_FAILED"
+        return "NOT_GENERATED_INTERNALLY"
+
+    @classmethod
+    def _missing_remarks(cls, reason: str, doc_key: str, tried_sros: List[Dict[str, Any]], child_doc: Optional[Dict[str, Any]]) -> str:
+        tried = ", ".join(
+            f"{t.get('sro_name') or t.get('sro_id') or '?'} ({t.get('result')})"
+            for t in (tried_sros or [])
+        ) or "none"
+        child_id = (child_doc or {}).get("doc_id") or "the child deed"
+        if reason == "MISMATCH_SURVEY_VILLAGE":
+            return (f"Cited PR {doc_key} (referenced by {child_id}) downloaded from a tried SRO "
+                    f"but did not match the child deed's survey/village. Tried: {tried}.")
+        if reason == "DOWNLOAD_FAILED":
+            return (f"Cited PR {doc_key} (referenced by {child_id}) could not be downloaded. Tried: {tried}.")
+        if reason == "POSSIBLE_WRONG_PR_NUMBER":
+            return (f"Cited PR {doc_key} (referenced by {child_id}) may be a wrong PR number; "
+                    f"a document came back that did not match the citation. Tried: {tried}.")
+        return (f"Cited PR {doc_key} (referenced by {child_id}) was not generated at the child deed's "
+                f"SRO or any office named in the remarks. Tried: {tried}.")
+
+
+    @classmethod
+    def _parent_survey_overlap(cls, child_doc, portal_res, cand_pdf_res) -> bool:
+        child_tokens = set()
+        if child_doc:
+            child_tokens |= cls._pdf_survey_tokens(child_doc.get("pdf_data") or {})
+            child_tokens |= cls._survey_tokens((child_doc.get("portal_data") or {}).get("survey_numbers") or [])
+        cand_tokens = set(cls._pdf_survey_tokens(cand_pdf_res or {}))
+        cand_tokens |= cls._survey_tokens((portal_res or {}).get("survey_numbers") or [])
+        return bool(child_tokens and cand_tokens and (child_tokens & cand_tokens))
+
+    @classmethod
+    def _parent_village_overlap(cls, child_doc, portal_res, cand_pdf_res) -> bool:
+        child_v, cand_v = [], []
+        if child_doc:
+            child_v.extend((child_doc.get("portal_data") or {}).get("villages") or [])
+            for ent in ((child_doc.get("pdf_data") or {}).get("entries") or []):
+                for sch in ent.get("schedules") or []:
+                    if sch.get("village"):
+                        child_v.append(sch.get("village"))
+        cand_v.extend((portal_res or {}).get("villages") or [])
+        for ent in ((cand_pdf_res or {}).get("entries") or []):
+            for sch in ent.get("schedules") or []:
+                if sch.get("village"):
+                    cand_v.append(sch.get("village"))
+        return bool(cls._village_keys(child_v) & cls._village_keys(cand_v))
+
     @classmethod
     def _build_sro_cascade(
+
         cls,
         curr_sro_id: str,
         curr_sro_name: str,

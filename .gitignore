@@ -43,3 +43,6 @@ _capture/*.har
 _capture/raw/
 _capture/**/*.har
 !_capture/README.md
+
+# Device-local SRO office-history cache (merged across runs; not a source of truth to commit)
+data/sro_history.json

@@ -114,62 +114,66 @@ def _edge(lineage, child, parent):
     return next((e for e in lineage["lineage_edges"] if e["from_child"] == child and e["to_parent"] == parent), None)
 
 
-def test_8396_chain_traverses_past_depth_1_with_party_continuity(tmp_path, monkeypatch):
+def test_8396_parent_not_at_child_sro_is_missing_not_district_swept(tmp_path, monkeypatch):
+    """3086/2007 lives at Srirangam, not at the child's Trichy Joint 3. Do not guess sister offices."""
     _install_fakes(monkeypatch, _base_registry(["Lakshmi Constructions"]))
     lin = _run(tmp_path)
-    deeds = lin["master_deeds"]
-    assert set(deeds) == {"8396/2022", "3086/2007", "1572/2007", "1644/2007", "500/1998"}
-    # 3086/2007 resolved at the TRUE SRO (Srirangam), not the earlier homonym, not mis-attributed to Tier 1
-    assert deeds["3086/2007"]["sro_name"] == "Srirangam"
-    assert any("party continuity" in r for r in deeds["3086/2007"]["reasons"])
-    assert deeds["3086/2007"]["verification_status"] == "CONCORDANCE_CONFIRMED"
-    # all three cited parents were queued from the 3086/2007 PR field
-    for parent in ("1572/2007", "1644/2007", "1904/2007"):
-        assert _edge(lin, "3086/2007", parent), parent
-    assert _edge(lin, "3086/2007", "1904/2007")["relationship"] == "OFFLINE_ARCHIVE_CITATION"
-    assert deeds["1572/2007"]["sro_name"] == "Srirangam" and deeds["1644/2007"]["sro_name"] == "Trichy Joint 1"
-    assert deeds["500/1998"]["depth"] == 3 and lin["lineage_depth"] == 3
+    assert lin["master_deeds"]["8396/2022"]["verification_status"] == "ROOT_TARGET"
+    miss = lin["missing_documents"]
+    assert any(d["document_id"] == "3086/2007" for d in miss)
+    rec = next(d for d in miss if d["document_id"] == "3086/2007")
+    assert rec["reason"] == "NOT_GENERATED_INTERNALLY"
+    assert rec["hint"] == "possible SRO split; check in full EC"
+    assert rec["referenced_by"]["document_id"] == "8396/2022"
+    assert rec["tried_sros"] and all(t["sro_name"] == "Trichy Joint 3" for t in rec["tried_sros"])
+    # Sister/mother offices were not queried; the genuine Srirangam copy is not auto-fetched.
+    assert lin["master_deeds"]["3086/2007"]["verification_status"] == "NOT_GENERATED_INTERNALLY"
+    assert "1572/2007" not in lin["master_deeds"]
+    assert (tmp_path / "engine_a_missing_documents.json").is_file()
+    payload = json.loads((tmp_path / "engine_a_missing_documents.json").read_text(encoding="utf-8"))
+    assert payload["documents"][0]["document_id"] == "3086/2007"
 
 
-def test_cited_pr_never_dropped_without_any_geographic_or_party_evidence(tmp_path, monkeypatch):
-    # Genuine 3086/2007 has a different claimant name (e.g. developer later conveyed via POA):
-    # no signal beyond the documentary citation itself.
-    reg = _base_registry(["Sri Balaji Promoters"])
-    del reg[(MAN["sro_id"], "3086/2007")]  # single discordant candidate
+def test_remarks_cited_sro_is_tried_and_can_resolve_the_parent(tmp_path, monkeypatch):
+    """A remarks R/<office>/Book cite is an allowed try; no other offices are guessed."""
+    ext = _extraction("8396/2022", ["Lakshmi Constructions"], ["Bala Murugan"],
+                      ["PR Number/முந்தைய ஆவண எண்:", "3086/2007"], "WARD -AJ (Piratiyur East)",
+                      "19,71/2,94/1,95/1",
+                      "கம்பரசம்பேட்டை கிராமம் அயன் புஞ்சை சர்வே எண் 131/1B. இந்த ஆவணம் R/Srirangam/Book 1/3086/2007 எண்ணாக பதிவு")
+    reg = _base_registry(["Lakshmi Constructions"])
+    reg[(TJ3["sro_id"], "8396/2022")] = dict(
+        villages=["WARD -AJ (Piratiyur East)"], surveys=["19,71/2,94/1,95/1"], ext=ext)
+    from sro_availability import official_sro_id
+    official = official_sro_id("Srirangam") or SRG["sro_id"]
+    if official != SRG["sro_id"]:
+        for (sid, doc), rec in list(reg.items()):
+            if sid == SRG["sro_id"]:
+                reg[(official, doc)] = rec
     _install_fakes(monkeypatch, reg)
     lin = _run(tmp_path)
     d = lin["master_deeds"]["3086/2007"]
     assert d["sro_name"] == "Srirangam"
-    assert d["relationship"] == "PARENT_REFERENCE_CITED_ADMIN_SHIFT"
-    assert d["verification_status"] == "CITED_PR_GEOGRAPHY_UNCONFIRMED"
-    assert any("Administrative boundary shift detected" in r for r in d["reasons"])
-    # ... and the PR numbers of 3086/2007 were extracted and traversed
-    assert {"1572/2007", "1644/2007", "500/1998"} <= set(lin["master_deeds"])
-    edge = _edge(lin, "8396/2022", "3086/2007")
-    assert edge["verification_status"] == "CITED_PR_GEOGRAPHY_UNCONFIRMED"
+    assert d["verification_status"] == "CONCORDANCE_CONFIRMED"
+    assert "3086/2007" not in {m["document_id"] for m in lin["missing_documents"]}
+    # 1572 is at the same SRO as the resolved parent; 1644 lives at Trichy Joint 1 and is not guessed.
+    assert "1572/2007" in lin["master_deeds"]
+    assert any(m["document_id"] == "1644/2007" for m in lin["missing_documents"])
 
 
-def test_retained_candidate_pdf_and_provenance(tmp_path, monkeypatch):
-    reg = _base_registry(["Sri Balaji Promoters"])   # both Tier 3 candidates discordant (tie)
+def test_mismatch_at_child_sro_is_flagged_and_not_kept(tmp_path, monkeypatch):
+    """A homonym that downloads at the child's SRO but does not match survey/village is not kept."""
+    reg = {
+        (TJ3["sro_id"], "8396/2022"): ROOT_8396,
+        (TJ3["sro_id"], "3086/2007"): dict(villages=["Samayapuram"], surveys=["22/3"],
+                                           ext=_extraction("3086/2007", ["Unrelated Seller"], ["Unrelated Buyer"],
+                                                           ["PR Number/முந்தைய ஆவண எண்:", "77/1990"], "Samayapuram", "22/3")),
+    }
     _install_fakes(monkeypatch, reg)
     lin = _run(tmp_path)
-    d = lin["master_deeds"]["3086/2007"]
-    # deterministic tie-break = cascade order; the choice is flagged, not hidden
-    assert d["verification_status"] == "CITED_PR_GEOGRAPHY_UNCONFIRMED"
-    folder = d["folder"]
-    from ec_run_layout import find_deed_pdf
-    deed = find_deed_pdf(folder, "3086", "2007") or os.path.join(folder, "Deed_3086_2007.pdf")
-    with open(deed, "rb") as fh:
-        assert d["sro_id"].encode() in fh.read(200)  # canonical PDF == retained candidate's PDF
-    prov = json.load(open(os.path.join(folder, "03_lineage_resolution.json"), encoding="utf-8"))
-    assert {e["sro_name"] for e in prov["candidate_evaluations"]} == {"Manachanallur", "Srirangam"}
-    # rejected candidate PDFs are kept out of Engine B's '*.pdf' baseline glob
-    assert not glob.glob(os.path.join(folder, "_sro_candidates", "*.pdf"))
-    assert glob.glob(os.path.join(folder, "_sro_candidates", "*.pdf.candidate"))
-    baseline_pdfs = glob.glob(os.path.join(str(tmp_path), "deeds", "**", "*.pdf"), recursive=True)
-    assert all(os.path.basename(p).startswith("Deed_") or os.path.basename(p) == "official_encumbrance_certificate.pdf"
-               for p in baseline_pdfs)
-    assert any(os.path.basename(p) == "Deed_3086_2007.pdf" for p in baseline_pdfs)
+    rec = next(d for d in lin["missing_documents"] if d["document_id"] == "3086/2007")
+    assert rec["reason"] == "MISMATCH_SURVEY_VILLAGE"
+    assert rec["hint"] == "possible SRO split; check in full EC"
+    assert lin["master_deeds"]["3086/2007"]["verification_status"] == "NOT_GENERATED_INTERNALLY"
 
 
 def test_same_sro_benchmark_behaviour_unchanged(tmp_path, monkeypatch):
@@ -266,17 +270,18 @@ def test_baseline_reproduces_depth_1_abort(tmp_path, monkeypatch):
     assert lin["master_deeds"]["3086/2007"]["sro_name"] == TJ3["sro_name"]  # mis-attributed
 
 
-def test_fixed_engine_traverses_when_homonym_is_last_in_cascade(tmp_path, monkeypatch):
-    _install_fakes(monkeypatch, _registry_homonym_last(["Lakshmi Constructions"]))
+def test_download_failed_reason_when_portal_errors(tmp_path, monkeypatch):
+    _install_fakes(monkeypatch, {(TJ3["sro_id"], "8396/2022"): ROOT_8396})
+    import recursive_pr_engine as rpe
+    orig = rpe.EngineACore.fetch_portal_document
+    def fetch(sro_id, sro_name, doc_no, year, book_no="1", run_folder="", log_callback=None):
+        if f"{doc_no}/{year}" != "8396/2022":
+            return {"success": False, "doc_no": doc_no, "year": year, "sro_id": sro_id,
+                    "sro_name": sro_name, "total_records_found": 0, "error": "CONNECTION_RESET"}
+        return orig(sro_id=sro_id, sro_name=sro_name, doc_no=doc_no, year=year, book_no=book_no,
+                    run_folder=run_folder, log_callback=log_callback)
+    monkeypatch.setattr(rpe.EngineACore, "fetch_portal_document", staticmethod(fetch))
     lin = _run(tmp_path)
-    assert lin["master_deeds"]["3086/2007"]["sro_name"] == "Manachanallur"
-    assert {"1572/2007", "1644/2007", "500/1998"} <= set(lin["master_deeds"])
-    assert [e["to_parent"] for e in lin["lineage_edges"] if e["from_child"] == "3086/2007"] == ["1572/2007", "1644/2007", "1904/2007"]
-
-
-def test_party_continuity_beats_cascade_order_among_discordant_candidates(tmp_path, monkeypatch):
-    # Both candidates geographically discordant; only the genuine one (LAST in cascade) has
-    # chain-of-title party continuity -> it must win over the earlier homonym.
-    _install_fakes(monkeypatch, _base_registry(["Lakshmi Constructions"]))
-    lin = _run(tmp_path)
-    assert lin["master_deeds"]["3086/2007"]["sro_name"] == "Srirangam"
+    rec = next(d for d in lin["missing_documents"] if d["document_id"] == "3086/2007")
+    assert rec["reason"] == "DOWNLOAD_FAILED"
+    assert "CONNECTION_RESET" in json.dumps(rec["tried_sros"])

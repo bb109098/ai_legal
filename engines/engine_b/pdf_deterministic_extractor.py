@@ -32,6 +32,12 @@ _ENGINES_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _ENGINES_DIR not in sys.path:
     sys.path.insert(0, _ENGINES_DIR)
 from identity_utils import apply_remarks_to_schedule, repair_party_list, _should_stitch_party  # noqa: E402
+from sro_availability import (  # noqa: E402
+    is_multi_office_header,
+    parse_block_sro,
+    parse_certificate_sro_header,
+    parse_sro_availability,
+)
 
 if hasattr(sys.stdout, 'reconfigure'):
     try:
@@ -123,7 +129,16 @@ class PDFDeterministicExtractor:
 
             # Base Document Metadata
             metadata = cls._extract_metadata(all_lines, fallback_doc_no, fallback_year, fallback_sro)
+            joined = "\n".join(all_lines)
+            avail = parse_sro_availability(joined)
+            header = parse_certificate_sro_header(joined)
+            if header.get("sro_names"):
+                metadata["sro_names"] = header["sro_names"]
+                metadata["sro_header_raw"] = header.get("sro_header_raw") or metadata.get("sro_name") or ""
+            if avail.get("periods") or avail.get("village") or avail.get("search_period"):
+                metadata["sro_periods"] = avail
             result["document_metadata"] = metadata
+            result["sro_periods"] = avail if (avail.get("periods") or avail.get("search_period")) else {}
 
             # 1. Check if this PDF contains a Multi-Entry Government Survey EC (e.g. APP_8400001_... or Survey Details in header)
             is_survey_ec = any("Survey Details" in l or "சர்ேவ விவரம்" in l or "சர்வே விவரம்" in l for l in all_lines[:35])
@@ -319,6 +334,7 @@ class PDFDeterministicExtractor:
         """
         entries = []
         all_table_rows = []
+        current_block_sro = ""
 
         try:
             import pdfplumber
@@ -332,10 +348,13 @@ class PDFDeterministicExtractor:
                         if p_idx == 0 and t_idx == 0 and len(t) <= 3 and any("Survey Details" in str(c) for r in t for c in r if c):
                             for r in t:
                                 for c in r:
-                                    if c and "S.R.O" in c and not sro_fallback:
-                                        m_sro = re.search(r'S\.R\.O[^\:]*[\:\-]\s*([^\n\r]+)', c)
-                                        if m_sro:
-                                            sro_fallback = m_sro.group(1).strip()
+                                    if c and "S.R.O" in str(c):
+                                        parsed = parse_certificate_sro_header(str(c))
+                                        names = parsed.get("sro_names") or []
+                                        # A single-office header may seed the fallback; a combined
+                                        # "Urayur,Thillai Nagar" header is not an entry SRO.
+                                        if len(names) == 1 and not current_block_sro and not sro_fallback:
+                                            sro_fallback = names[0]
                             continue
 
                         for row in t:
@@ -347,12 +366,13 @@ class PDFDeterministicExtractor:
                                 continue
                             if any(h in row_str for h in ["Date of Execution & Date of Presentation", "Sr. No./", "Name of Executant(s)"]):
                                 continue
-                            if "Zone:" in row_str and "District:" in row_str and "S.R.O:" in row_str:
-                                m_sro = re.search(r'S\.R\.O[\:\-]\s*([^\n\r]+)', row_str)
-                                if m_sro and not sro_fallback:
-                                    sro_fallback = m_sro.group(1).strip()
+                            if "Zone:" in row_str and "S.R.O:" in row_str:
+                                block = parse_block_sro(row_str)
+                                if block:
+                                    current_block_sro = block
                                 continue
-                            all_table_rows.append(row)
+                            all_table_rows.append((current_block_sro or sro_fallback, row))
+
 
             current_entry = None
             current_sched = None
@@ -365,7 +385,7 @@ class PDFDeterministicExtractor:
                 re.I
             )
 
-            for r in all_table_rows:
+            for row_sro, r in all_table_rows:
                 if pending_value_labels:
                     row_has_label = any(c and re.search(r'(?:Value|Number|Details|Remarks|:)', str(c)) for c in r)
                     if not row_has_label:
@@ -412,12 +432,13 @@ class PDFDeterministicExtractor:
                             "document_number": d_no,
                             "registration_year": yr,
                             "document_id": f"{d_no}/{yr}",
+                            "serial_no": (str(r[0]).strip() if r and r[0] and str(r[0]).strip().isdigit() else ""),
                             "nature_of_deed": re.sub(r'\s+', ' ', r[3]).strip() if len(r) > 3 and r[3] else "",
                             "volume_no": vol_no,
                             "page_no": page_no,
                             "vol_page_raw": vol_page_raw,
                             "book_no": "1",
-                            "sro_name": sro_fallback,
+                            "sro_name": row_sro or sro_fallback,
                             "dates": {
                                 "execution_date": dates_list[0] if len(dates_list) > 0 else "",
                                 "presentation_date": dates_list[1] if len(dates_list) > 1 else "",

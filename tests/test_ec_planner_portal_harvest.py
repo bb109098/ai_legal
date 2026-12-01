@@ -394,7 +394,11 @@ def test_parent_deed_pdf_sro_and_village_are_kept(tmp_path):
     villages = set(plan["harvested_envelope"]["villages"])
     assert "Piratiyur" in villages
     assert "WARD -AJ (Piratiyur East)" in villages
-    by = {q["sro_name"]: q for q in plan["union_queries"]}
-    assert "Piratiyur" in by["Woraiyur"]["deed_villages"]
+    # Search uses only the current/latest SRO (root Trichy Joint 1); Woraiyur is observed, not searched.
+    assert len(plan["union_queries"]) == 1
+    assert plan["union_queries"][0]["sro_name"] == "Trichy Joint 1"
+    assert plan["harvested_envelope"]["sro_search_policy"] == "current_latest_only"
+    pred = [s["sro_name"] for s in plan["harvested_envelope"]["predecessor_sros_not_searched"]]
+    assert "Woraiyur" in pred
     woraiyur_meta = [m for m in plan["harvested_envelope"]["sro_meta"] if m["sro"] == "Woraiyur"]
     assert woraiyur_meta and woraiyur_meta[0]["sources"][0]["document_id"] == "3086/2007"
