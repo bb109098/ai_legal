@@ -98,6 +98,134 @@ class ECMatrixPlanner:
             })
         return meta
 
+
+    @staticmethod
+    def deed_text_blob(deed: Dict[str, Any]) -> str:
+        """Concatenated visible/extracted deed text used to verify a name is verbatim."""
+        parts: List[str] = []
+        meta = deed.get("document_metadata") or {}
+        if isinstance(meta, dict):
+            for k, v in meta.items():
+                if k in ("sro_name_provenance",) or k.startswith("search_query"):
+                    continue
+                if isinstance(v, str) and v.strip():
+                    parts.append(v)
+        for page in deed.get("raw_text_by_page") or []:
+            if isinstance(page, dict):
+                parts.append(str(page.get("text") or page.get("raw") or ""))
+            else:
+                parts.append(str(page or ""))
+        # Some extracts store page text only as character counts; also keep schedule fields.
+        for sched in deed.get("schedules") or []:
+            if not isinstance(sched, dict):
+                continue
+            parts.append(str(sched.get("village") or ""))
+            parts.append(str(sched.get("schedule_remarks_full") or ""))
+            rtp = sched.get("raw_table_properties") or {}
+            if isinstance(rtp, dict):
+                parts.extend(str(v) for v in rtp.values())
+            parts.append(json.dumps(sched.get("boundaries") or {}, ensure_ascii=False))
+        if deed.get("raw_text"):
+            parts.append(str(deed.get("raw_text")))
+        return " ".join(" ".join(str(x).split()) for x in parts if str(x).strip())
+
+    @classmethod
+    def name_in_deed_text(cls, deed: Dict[str, Any], name: str) -> bool:
+        name = str(name or "").strip()
+        if not name:
+            return False
+        blob = cls.deed_text_blob(deed).lower()
+        return name.lower() in blob if blob else False
+
+    @classmethod
+    def note_named_source(cls, bucket, name, *, document_id, document_role, source_field, raw_text, provenance="from_deed"):
+        name = str(name or "").strip()
+        if not name or bucket is None:
+            return
+        rec = {
+            "document_id": document_id or "",
+            "document_role": document_role or "",
+            "source_field": source_field or "",
+            "snippet": cls.survey_snippet(raw_text, name, ""),
+            "provenance": provenance,
+        }
+        srcs = bucket.setdefault(name, [])
+        if rec not in srcs:
+            srcs.append(rec)
+
+    @staticmethod
+    def named_meta(source_map, names=None, *, kind: str) -> List[Dict[str, Any]]:
+        keys = list(names) if names is not None else list((source_map or {}).keys())
+        keys = sorted({str(k).strip() for k in keys if str(k).strip()})
+        out = []
+        for name in keys:
+            srcs = list((source_map or {}).get(name, []))
+            # portal_spelling rows may be stored as a single wrapper dict in the list
+            provenance = "from_deed"
+            deed_name = name
+            portal_option = name
+            if srcs and all(s.get("provenance") == "portal_spelling_of_deed_village" for s in srcs if isinstance(s, dict) and s.get("provenance")):
+                provenance = "portal_spelling_of_deed_village"
+                deed_name = srcs[0].get("deed_name") or name
+                portal_option = srcs[0].get("portal_option") or name
+            elif any(s.get("provenance") == "portal_spelling_of_deed_village" for s in srcs if isinstance(s, dict)):
+                # mixed: verbatim on one deed, spelling of another
+                provenance = "from_deed"
+            out.append({
+                kind: name,
+                "provenance": provenance,
+                "deed_name": deed_name,
+                "portal_option": portal_option,
+                "sources": srcs,
+            })
+        return out
+
+    @classmethod
+    def sourced_sro_from_deed(cls, deed: Dict[str, Any]) -> Dict[str, Any]:
+        """Return {name, field, snippet, provenance} if the SRO is on the deed; else unsourced info."""
+        reg = deed.get("registration_particulars") or {}
+        meta = deed.get("document_metadata") or {}
+        role_name = (reg.get("sro_name") or "").strip()
+        meta_name = (meta.get("sro_name") or deed.get("sro_name") or "").strip()
+        meta_prov = (meta.get("sro_name_provenance") or "").strip()
+        if role_name:
+            return {
+                "ok": True,
+                "name": role_name,
+                "source_field": "registration_particulars.sro_name",
+                "snippet": role_name,
+                "provenance": "from_deed",
+            }
+        if meta_name and meta_prov == "cli_fallback":
+            return {
+                "ok": False,
+                "name": meta_name,
+                "source_field": "document_metadata.sro_name",
+                "snippet": meta_name,
+                "provenance": "cli_fallback",
+                "flag": "UNSOURCED_SRO",
+                "reason": "SRO filled from the CLI/--sro fallback; the deed header did not name an SRO.",
+            }
+        if meta_name and (meta_prov == "deed_header" or cls.name_in_deed_text(deed, meta_name)):
+            return {
+                "ok": True,
+                "name": meta_name,
+                "source_field": "document_metadata.sro_name",
+                "snippet": cls.survey_snippet(cls.deed_text_blob(deed) or meta_name, meta_name, ""),
+                "provenance": "from_deed",
+            }
+        if meta_name:
+            return {
+                "ok": False,
+                "name": meta_name,
+                "source_field": "document_metadata.sro_name",
+                "snippet": meta_name,
+                "provenance": meta_prov or "unverified_metadata",
+                "flag": "UNSOURCED_SRO",
+                "reason": "SRO is in document metadata but was not found in the deed text.",
+            }
+        return {"ok": False, "name": "", "flag": "", "reason": "no SRO on this deed"}
+
     @classmethod
     def parse_bare_survey_numbers(cls, text: Any, exclude: Optional[Set[str]] = None) -> List[str]:
         """
@@ -137,6 +265,60 @@ class ECMatrixPlanner:
         if doc_no and year:
             return f"{doc_no}/{year}"
         return ""
+
+
+    @classmethod
+    def flag_portal_only_candidates(cls, plan: Dict[str, Any], candidates: List[Dict[str, Any]]) -> None:
+        """Record portal-only villages/SROs that did not appear on a deed, then drop them from search rows."""
+        if not isinstance(plan, dict):
+            return
+        env = plan.setdefault("harvested_envelope", {})
+        sourced_v = {str(v).strip() for v in (env.get("villages") or []) if str(v).strip()}
+        sourced_s = {str(s.get("sro_name") or "").strip() for s in (env.get("sros_by_era") or []) if s.get("sro_name")}
+        uns_v = list(env.get("unsourced_villages") or [])
+        uns_s = list(env.get("unsourced_sros") or [])
+        seen_v = {(u.get("name"), u.get("document_id"), u.get("source_field")) for u in uns_v}
+        seen_s = {(u.get("name"), u.get("document_id"), u.get("source_field")) for u in uns_s}
+        for entry in candidates or []:
+            if not isinstance(entry, dict):
+                continue
+            reg = entry.get("registration_particulars") or {}
+            doc_id = reg.get("document_id") or ""
+            origin = entry.get("_portal_origin") or "portal"
+            for sched in entry.get("schedules") or []:
+                name = str((sched or {}).get("village") or "").strip()
+                if not name or name in sourced_v:
+                    continue
+                key = (name, doc_id, "portal:" + origin)
+                if key in seen_v:
+                    continue
+                seen_v.add(key)
+                uns_v.append({
+                    "name": name,
+                    "flag": "UNSOURCED_VILLAGE",
+                    "document_id": doc_id,
+                    "source_field": "portal:" + origin,
+                    "snippet": name,
+                    "reason": "Name appears only in portal/lineage data, not in PR or parent deed text.",
+                })
+            sro = str(reg.get("sro_name") or "").strip()
+            if sro and sro not in sourced_s:
+                key = (sro, doc_id, "portal:" + origin)
+                if key not in seen_s:
+                    seen_s.add(key)
+                    uns_s.append({
+                        "name": sro,
+                        "flag": "UNSOURCED_SRO",
+                        "document_id": doc_id,
+                        "source_field": "portal:" + origin,
+                        "snippet": sro,
+                        "reason": "SRO appears only in portal/lineage data or the CLI search, not in deed text.",
+                    })
+        env["unsourced_villages"] = uns_v
+        env["unsourced_sros"] = uns_s
+        for uq in plan.get("union_queries") or []:
+            uq["unsourced_villages"] = uns_v
+            uq["unsourced_sros"] = uns_s
 
     @classmethod
     def deed_entry_from_portal_summary(cls, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -264,11 +446,10 @@ class ECMatrixPlanner:
                     except Exception as e:
                         print(f"[!] Warning: failed reading {p}: {e}")
 
-        # Portal summaries and Engine A lineage portal_data (PR/parent deeds included).
-        # Always merge villages, surveys and SROs from portal data — even when a PDF
-        # extraction already exists for the same document (the PDF may be missing, empty,
-        # or use a later village name such as WARD -AJ while the parent is indexed under
-        # Piratiyur / Piratiyur(East)).
+        # Portal summaries and lineage portal_data are NOT merged into search rows.
+        # Search villages/SROs/surveys must appear on a deed. Portal-only names are
+        # collected and flagged UNSOURCED_* after planning.
+        portal_candidates: List[Dict[str, Any]] = []
         for root, dirs, files in os.walk(run_dir):
             if "ec_engine_full_trace" in root:
                 continue
@@ -280,7 +461,8 @@ class ECMatrixPlanner:
                             data = json.load(fp)
                         entry = cls.deed_entry_from_portal_summary(data)
                         if entry:
-                            cls.merge_portal_deed_entry(extracted_deeds, entry)
+                            entry["_portal_origin"] = "01_portal_summary.json"
+                            portal_candidates.append(entry)
                     except Exception as e:
                         print(f"[!] Warning: failed reading {pth}: {e}")
 
@@ -290,7 +472,8 @@ class ECMatrixPlanner:
                 with open(lineage_path, "r", encoding="utf-8") as fp:
                     lineage = json.load(fp)
                 for entry in cls.deed_entries_from_lineage_graph(lineage):
-                    cls.merge_portal_deed_entry(extracted_deeds, entry)
+                    entry["_portal_origin"] = "master_lineage_graph.json"
+                    portal_candidates.append(entry)
             except Exception as e:
                 print(f"[!] Warning: failed reading {lineage_path}: {e}")
 
@@ -318,17 +501,16 @@ class ECMatrixPlanner:
                         if cf.get("parent_sf"):
                             surveys.append(cf.get("parent_sf"))
 
+                    # Do not invent official village forms from a keyword hit in the dossier.
                     villages = []
-                    md_text = json.dumps(md)
-                    if "Ward -AG" in md_text or "Ward AG" in md_text or "Abishekapuram" in md_text:
-                        villages.append("Ward -AG (K.Abishekapuram)")
-                    if "Piratiyur" in md_text:
-                        villages.append("Piratiyur")
-                    try:
-                        from ec_print_download import expand_village_name_variants
-                        villages = expand_village_name_variants(villages)
-                    except Exception:
-                        pass
+                    for key in ("villages", "village_names", "deed_villages"):
+                        raw = md.get(key) or (md.get("cadastral_family") or {}).get(key) or []
+                        if isinstance(raw, str):
+                            raw = [raw]
+                        for v in raw:
+                            name = str(v or "").strip()
+                            if name and name not in villages:
+                                villages.append(name)
 
                     schedules = []
                     for s_item in surveys:
@@ -361,7 +543,9 @@ class ECMatrixPlanner:
                 except Exception as e:
                     print(f"[!] Warning reading master_dossier.json: {e}")
 
-        return cls.plan_from_deeds(extracted_deeds)
+        plan = cls.plan_from_deeds(extracted_deeds)
+        cls.flag_portal_only_candidates(plan, portal_candidates)
+        return plan
 
     TAMIL_SUBDIVISION_LETTER_MAP = {
         'ஹெச்': 'H', 'எச்': 'H', 'எப்': 'F', 'ஜி': 'G', 'ஜே': 'J', 'கே': 'K',
@@ -448,26 +632,17 @@ class ECMatrixPlanner:
                 yr = int(yr_str)
             except ValueError:
                 yr = current_year
-            sro = (
-                reg_info.get("sro_name") 
-                or d.get("document_metadata", {}).get("sro_name")
-                or d.get("sro_name") 
-                or ""
-            )
+            sro_info = cls.sourced_sro_from_deed(d)
             timeline.append({
                 "year": yr,
                 "document_id": reg_info.get("document_id", ""),
-                "sro_name": sro,
+                "sro_name": sro_info["name"] if sro_info.get("ok") else "",
+                "sro_source": sro_info,
                 "entry": d
             })
 
-        # If any deed in timeline is missing sro_name, inherit from closest known SRO in chain
-        known_sros = [item["sro_name"] for item in timeline if item.get("sro_name")]
-        fallback_sro = known_sros[-1] if known_sros else ""
-        for item in timeline:
-            if not item.get("sro_name"):
-                item["sro_name"] = fallback_sro
-
+        # Do not inherit an SRO from another deed. A parent in a different office
+        # is included only when that deed itself names the SRO.
         timeline.sort(key=lambda x: x["year"])
 
         # 2. Extract unique parameters across all deeds
@@ -478,6 +653,10 @@ class ECMatrixPlanner:
         layout_surveys = set()
         bare_surveys = set()  # (survey_no, "") from schedule survey fields with no subdivision
         survey_sources = {}  # (survey, sub) -> list of deed citations (verbatim only)
+        village_sources = {}  # village name -> citations
+        sro_sources = {}      # sro name -> citations
+        unsourced_villages = []
+        unsourced_sros = []
         tslr_entries = []
         plot_numbers = set()
         flat_numbers = set()
@@ -503,32 +682,69 @@ class ECMatrixPlanner:
             yr = item["year"]
             sro = item["sro_name"]
             is_root_deed = (yr == max_timeline_yr)
-            
-            sro_id = (
-                (d.get("registration_particulars") or {}).get("sro_id")
-                or d.get("sro_id")
-                or ""
-            )
-            if sro and not any(s["sro_name"] == sro for s in sros_by_era):
-                rec_sro = {"sro_name": sro, "first_seen_year": yr, "last_seen_year": yr}
-                if sro_id:
-                    rec_sro["sro_id"] = sro_id
-                sros_by_era.append(rec_sro)
-            else:
-                for s in sros_by_era:
-                    if s["sro_name"] == sro:
-                        s["last_seen_year"] = max(s["last_seen_year"], yr)
-                        s["first_seen_year"] = min(s.get("first_seen_year", yr), yr)
-                        if sro_id and not s.get("sro_id"):
-                            s["sro_id"] = sro_id
+            doc_id = item.get("document_id") or (d.get("registration_particulars") or {}).get("document_id") or ""
+            doc_role = "root" if is_root_deed else "parent"
+
+            sro_src = item.get("sro_source") or cls.sourced_sro_from_deed(d)
+            sro_id = ""
+            if sro_src.get("ok") and sro:
+                cls.note_named_source(
+                    sro_sources, sro,
+                    document_id=doc_id, document_role=doc_role,
+                    source_field=sro_src.get("source_field") or "sro_name",
+                    raw_text=sro_src.get("snippet") or sro,
+                    provenance="from_deed",
+                )
+                # Portal SRO id is a mapping of a deed-written name, not a second office.
+                sro_id = (
+                    (d.get("registration_particulars") or {}).get("sro_id")
+                    or d.get("sro_id")
+                    or ""
+                )
+                if sro and not any(s["sro_name"] == sro for s in sros_by_era):
+                    rec_sro = {"sro_name": sro, "first_seen_year": yr, "last_seen_year": yr}
+                    if sro_id:
+                        rec_sro["sro_id"] = sro_id
+                    sros_by_era.append(rec_sro)
+                else:
+                    for s in sros_by_era:
+                        if s["sro_name"] == sro:
+                            s["last_seen_year"] = max(s["last_seen_year"], yr)
+                            s["first_seen_year"] = min(s.get("first_seen_year", yr), yr)
+                            if sro_id and not s.get("sro_id"):
+                                s["sro_id"] = sro_id
+            elif sro_src.get("flag") == "UNSOURCED_SRO" and sro_src.get("name"):
+                rec_u = {
+                    "name": sro_src["name"],
+                    "flag": "UNSOURCED_SRO",
+                    "document_id": doc_id,
+                    "document_role": doc_role,
+                    "source_field": sro_src.get("source_field") or "",
+                    "snippet": sro_src.get("snippet") or sro_src["name"],
+                    "reason": sro_src.get("reason") or "",
+                }
+                if rec_u not in unsourced_sros:
+                    unsourced_sros.append(rec_u)
 
             sched_list = d.get("schedules", [])
             for sched in sched_list:
-                # 1. Harvest Village
+                # 1. Harvest Village (verbatim deed fields only)
                 v_raw = sched.get("village", "").strip()
                 v_clean = clean_village_name(v_raw)
                 if v_clean:
                     villages.add(v_clean)
+                    table_v = (
+                        (sched.get("raw_table_properties") or {}).get("Village & Street/கிராமம் மற்றும் ெதரு")
+                        or (sched.get("raw_table_properties") or {}).get("Village & Street")
+                        or v_raw
+                    )
+                    cls.note_named_source(
+                        village_sources, v_clean,
+                        document_id=doc_id, document_role=doc_role,
+                        source_field="schedules[].village",
+                        raw_text=str(table_v or v_raw),
+                        provenance="from_deed",
+                    )
 
                 # Check schedule remarks / boundaries for additional village references
                 rem_txt = str(sched.get("schedule_remarks_full", "")) + " " + json.dumps(sched.get("boundaries", {}))
@@ -536,6 +752,13 @@ class ECMatrixPlanner:
                     v_found = clean_village_name(v_m.group(1).strip())
                     if len(v_found) >= 4 and not any(kw in v_found.lower() for kw in ['road', 'street', 'salai', 'lane', 'plot']):
                         villages.add(v_found)
+                        cls.note_named_source(
+                            village_sources, v_found,
+                            document_id=doc_id, document_role=doc_role,
+                            source_field="schedules[].schedule_remarks_full",
+                            raw_text=rem_txt,
+                            provenance="from_deed",
+                        )
 
                 # 1b. Urban TSLR classification (deterministic). Done BEFORE survey harvesting so an
                 # explicitly declared Town Survey number is never planned as a rural S.F. number.
@@ -712,14 +935,32 @@ class ECMatrixPlanner:
         search_jobs = []
         job_seq = 1
 
-        # Restore spelling/punctuation variants already present (e.g. a Ward form
-        # also queries the inner revenue name). Never invent a Ward form.
-        # primary_village stays an originally harvested name so a hyphen/dot
-        # variant does not displace it on single-village jobs.
+        # Portal spelling of a deed-written village is allowed (punctuation,
+        # or the revenue name already written inside a Ward form). Never invent
+        # a Ward form from a bare revenue name, and never add an unrelated village.
         original_villages = set(villages)
         try:
             from ec_print_download import expand_village_name_variants
-            villages = set(expand_village_name_variants(villages))
+            for original in list(original_villages):
+                orig_src = (village_sources.get(original) or [{}])[0]
+                for variant in expand_village_name_variants([original]):
+                    spelling = {
+                        "provenance": "portal_spelling_of_deed_village",
+                        "deed_name": original,
+                        "portal_option": variant,
+                        "document_id": orig_src.get("document_id", ""),
+                        "document_role": orig_src.get("document_role", ""),
+                        "source_field": "portal_spelling",
+                        "snippet": orig_src.get("snippet", original),
+                    }
+                    if variant not in villages:
+                        villages.add(variant)
+                        village_sources[variant] = [spelling]
+                    elif variant != original and all(
+                        s.get("provenance") == "portal_spelling_of_deed_village" for s in (village_sources.get(variant) or [])
+                    ):
+                        if spelling not in village_sources[variant]:
+                            village_sources[variant].append(spelling)
         except Exception:
             pass
 
@@ -968,6 +1209,10 @@ class ECMatrixPlanner:
                     "track": "COUNT_FIRST_UNION",
                     "sro_name": sro_name,
                     "deed_villages": sorted(villages),
+                    "village_meta": cls.named_meta(village_sources, villages, kind="village"),
+                    "sro_meta": cls.named_meta(sro_sources, [sro_name] if sro_name else [], kind="sro"),
+                    "unsourced_villages": unsourced_villages,
+                    "unsourced_sros": unsourced_sros,
                     "surveys": [[a, b] for a, b in union_pairs],
                     "survey_meta": survey_meta,
                     "date_start": cls.SYSTEM_START_DATE,
@@ -983,6 +1228,10 @@ class ECMatrixPlanner:
             "harvested_envelope": {
                 "sros_by_era": sros_by_era,
                 "villages": list(villages),
+                "village_meta": cls.named_meta(village_sources, villages, kind="village"),
+                "sro_meta": cls.named_meta(sro_sources, [s["sro_name"] for s in sros_by_era], kind="sro"),
+                "unsourced_villages": unsourced_villages,
+                "unsourced_sros": unsourced_sros,
                 "primary_surveys": [f"{s}/{sub}" if sub else s for s, sub in sorted(primary_surveys)],
                 "parent_surveys": [f"{s}/{sub}" if sub else s for s, sub in sorted(parent_surveys)],
                 "layout_surveys": [f"{s}/{sub}" if sub else s for s, sub in sorted(layout_surveys)],

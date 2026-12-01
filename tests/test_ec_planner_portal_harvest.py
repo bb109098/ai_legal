@@ -111,21 +111,27 @@ def _run_dir(tmp_path, include_parent_portal=True, include_lineage=True, parent_
 
 
 def test_planner_harvests_parent_portal_villages_into_one_union(tmp_path):
+    """Portal-only parent names are flagged, not searched, unless they appear on a deed."""
     run = _run_dir(tmp_path)
     plan = ECMatrixPlanner.plan_from_engine_a_run(str(run))
     villages = set(plan["harvested_envelope"]["villages"])
     assert "WARD -AJ (Piratiyur East)" in villages
-    assert "Piratiyur" in villages
-    assert "Piratiyur(East)" in villages
+    # Piratiyur / Piratiyur(East) are only in the empty-PDF parent portal summary.
+    assert "Piratiyur" not in villages
+    assert "Piratiyur(East)" not in villages
+    uns_v = {u["name"] for u in plan["harvested_envelope"]["unsourced_villages"]}
+    assert "Piratiyur" in uns_v
+    assert "Piratiyur(East)" in uns_v
+    assert all(u["flag"] == "UNSOURCED_VILLAGE" for u in plan["harvested_envelope"]["unsourced_villages"])
     assert len(plan["union_queries"]) == 1
     uq = plan["union_queries"][0]
     assert set(uq["deed_villages"]) == villages
+    # Root-deed surveys stay; parent portal surveys are not added from an empty PDF.
     assert {tuple(p) for p in uq["surveys"]} >= {("71", "2"), ("94", "1"), ("95", "1")}
-    assert ("19", "") not in {tuple(p) for p in uq["surveys"]}
-    assert uq["sro_name"] == "Trichy Joint 1"
+    assert uq["sro_name"] == "Trichy Joint 1"  # on the root PDF entry particulars
     eras = plan["harvested_envelope"]["sros_by_era"]
     assert eras[0]["sro_name"] == "Trichy Joint 1"
-    assert eras[0]["first_seen_year"] == 2007
+    assert eras[0]["first_seen_year"] == 2022
     assert eras[0]["last_seen_year"] == 2022
 
 
@@ -133,19 +139,25 @@ def test_planner_harvests_from_lineage_graph_alone(tmp_path):
     run = _run_dir(tmp_path, include_parent_portal=False, include_lineage=True)
     plan = ECMatrixPlanner.plan_from_engine_a_run(str(run))
     villages = set(plan["harvested_envelope"]["villages"])
-    assert {"WARD -AJ (Piratiyur East)", "Piratiyur", "Piratiyur(East)"} <= villages
+    assert "WARD -AJ (Piratiyur East)" in villages
+    uns_v = {u["name"] for u in plan["harvested_envelope"]["unsourced_villages"]}
+    assert "Piratiyur" in uns_v
+    assert "Piratiyur" not in villages
 
 
 def test_planner_harvests_old_sro_from_parent_portal(tmp_path):
+    """A parent SRO is searched only when the parent deed itself names it, not from portal data."""
     run = _run_dir(tmp_path, parent_sro="Woraiyur")
     plan = ECMatrixPlanner.plan_from_engine_a_run(str(run))
     sros = [s["sro_name"] for s in plan["harvested_envelope"]["sros_by_era"]]
     assert "Trichy Joint 1" in sros
-    assert "Woraiyur" in sros
-    assert len(plan["union_queries"]) == 2
-    by = {q["sro_name"]: q for q in plan["union_queries"]}
-    assert "Piratiyur" in by["Woraiyur"]["deed_villages"]
-    assert "WARD -AJ (Piratiyur East)" in by["Trichy Joint 1"]["deed_villages"]
+    assert "Woraiyur" not in sros
+    uns_s = {u["name"] for u in plan["harvested_envelope"]["unsourced_sros"]}
+    assert "Woraiyur" in uns_s
+    assert all(u["flag"] == "UNSOURCED_SRO" for u in plan["harvested_envelope"]["unsourced_sros"] if u["name"] == "Woraiyur")
+    assert len(plan["union_queries"]) == 1
+    assert plan["union_queries"][0]["sro_name"] == "Trichy Joint 1"
+    assert "WARD -AJ (Piratiyur East)" in plan["union_queries"][0]["deed_villages"]
 
 
 def test_portal_summary_doc_no_year_is_recognised():
@@ -353,3 +365,36 @@ def test_leftover_tslr_already_verified_is_skipped_without_session(monkeypatch, 
     tslr = [o for o in out["window_outcomes"] if o.get("job_id") == "JOB_01_TSLR_WAJ_B2_TS19"]
     assert tslr and tslr[0]["outcome"] == "NIL_VERIFIED" and tslr[0].get("resumed") is True
     assert inits == []
+
+def test_parent_deed_pdf_sro_and_village_are_kept(tmp_path):
+    """A parent deed is included because the deed itself names the village and SRO."""
+    run = _run_dir(tmp_path, include_parent_portal=False, include_lineage=False)
+    parent = {
+        "success": True,
+        "entries": [{
+            "registration_particulars": {
+                "document_number": "3086", "registration_year": "2007",
+                "document_id": "3086/2007", "sro_name": "Woraiyur",
+            },
+            "schedules": [{
+                "village": "Piratiyur",
+                "survey_number": {"raw": "71/2"},
+                "schedule_remarks_full": "",
+                "raw_table_properties": {"Village & Street": "Piratiyur", "Survey No.": "71/2"},
+                "ward_no": "", "block_no": "", "plot_no": "", "flat_no": "", "boundaries": {},
+            }],
+        }],
+    }
+    (run / "deeds" / "02_PR_Doc_3086_2007" / "02_pdf_detailed_extraction.json").write_text(
+        __import__("json").dumps(parent), encoding="utf-8")
+    plan = ECMatrixPlanner.plan_from_engine_a_run(str(run))
+    sros = [s["sro_name"] for s in plan["harvested_envelope"]["sros_by_era"]]
+    assert "Trichy Joint 1" in sros
+    assert "Woraiyur" in sros
+    villages = set(plan["harvested_envelope"]["villages"])
+    assert "Piratiyur" in villages
+    assert "WARD -AJ (Piratiyur East)" in villages
+    by = {q["sro_name"]: q for q in plan["union_queries"]}
+    assert "Piratiyur" in by["Woraiyur"]["deed_villages"]
+    woraiyur_meta = [m for m in plan["harvested_envelope"]["sro_meta"] if m["sro"] == "Woraiyur"]
+    assert woraiyur_meta and woraiyur_meta[0]["sources"][0]["document_id"] == "3086/2007"

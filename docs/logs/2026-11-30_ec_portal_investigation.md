@@ -2091,3 +2091,140 @@ today, Phase 2 may trip `ACK_COUNT_MISMATCH` immediately — in that
 case stop and wait for a fresh portal day rather than spending the
 rest of the budget.
 
+## 24. Verbatim-only villages and SROs (1 Dec 2026, Asia/Calcutta)
+
+Offline only. No portal hits. Owner rule t92u / pt92u: apply the same
+verbatim-only logic already used for survey rows (t91u, §23) to
+**village** and **SRO**. EC search uses only villages and SROs that
+appear on the PR deed and the parent deeds in the lineage. No inferred,
+mapped, or guessed offices or villages, except mapping a deed-written
+village name to the portal dropdown spelling of that **same** village.
+
+Work was in `/workspace/ai_legal` and then fast-forwarded into
+`D:\ai_legal_clean`. No CloudAgent. Leftover probe files were left
+untracked.
+
+### 24.1 Audit: where the planner used to get village(s) and SRO(s)
+
+There is **no** separate village-to-SRO lookup table inventing offices.
+
+Village sources that were in play:
+
+- Deed schedules (`schedules[].village`) and the schedule table column
+  “Village & Street”.
+- Remarks text (name matches).
+- `expand_village_name_variants`: a Ward form also yields the inner
+  revenue name and hyphen/dot punctuation variants. A bare revenue name
+  does **not** invent a Ward form.
+- Portal summaries and `master_lineage_graph.json` were previously
+  **merged** into the deed list (`merge_portal_deed_entry`), so a parent
+  with an empty PDF could still contribute portal-listed villages
+  (e.g. Piratiyur on 8396-style fixtures).
+- The hardcoded master-dossier fallback could invent
+  `Ward -AG (K.Abishekapuram)` from any “Abishekapuram” keyword and
+  `Piratiyur` from “Piratiyur”.
+
+SRO sources that were in play:
+
+- `registration_particulars.sro_name` when the extractor parsed it from
+  the deed header (the document-wise 1579 and 2776 PDFs have a **blank**
+  `S.R.O /சா.ப.அ:` line; particulars stay empty).
+- `document_metadata.sro_name` filled from the Engine A CLI
+  `--sro "Trichy Joint 1"` fallback when the header was empty. The
+  extractor did not previously record that this was a fallback.
+- `01_portal_summary.json` and `master_lineage_graph.json` also carry
+  that CLI SRO and `sro_id` `20445:1`. The planner used to merge those
+  into PDF entries when particulars were blank.
+- Timeline inheritance: a deed with a missing SRO inherited the office
+  from another deed in the chain.
+- CLI `--sro` / `--sro_id` at Engine A invocation. That is still needed
+  to *open* the portal, but it is not deed text.
+
+### 24.2 1579/2021 (parent 2776/1983): each search row and its source
+
+From the saved run `output/run_20261201_154853_Doc_1579_2021_Trichy_Joint_1`
+extracts and document-wise PDFs (no secrets; schedule/header fields
+only). Re-planned offline with the new planner against those facts.
+
+**Surveys** (unchanged from t91u):
+
+| Search row | Verdict | Source |
+|---|---|---|
+| **173/2H** | Keep | 1579/2021 schedule `Survey No./புல எண்` and `survey_number.raw` are literally `173/2H`. Also in that deed's remarks as `173/2எச்`. |
+| **173/2** | Keep | 2776/1983 schedule `Survey No./புல எண்` and `survey_number.raw` are literally `173/2`. The 1579 remarks also cite `சர்வே எண் 173/2-க்கு உட்பிரிவின்படி`. |
+| **173** (bare) | Already dropped in t91u | Hierarchy expansion; not a standalone survey on either deed. |
+
+**Villages** (all three stay; all are the same village, now provenanced):
+
+| Search village | Provenance | Source |
+|---|---|---|
+| **Ward -AG (K.Abishekapuram)** | `from_deed` | 1579/2021 `schedules[].village` / table “Village & Street”. Snippet: `Ward -AG (K.Abishekapuram),`. |
+| **K-Abishekapuram** | `from_deed` | 2776/1983 `schedules[].village` / table “Village & Street”. Snippet: `K-Abishekapuram,`. |
+| **K.Abishekapuram** | `portal_spelling_of_deed_village` | Portal dropdown spelling of the same village. Supported by 2776’s `K-Abishekapuram` and by the parenthetical revenue name already written inside 1579’s `Ward -AG (K.Abishekapuram)`. The plan records both deed names, their snippets, and the matched portal option. |
+
+Nothing village-wise was dropped for 1579 itself. The planner no longer
+invents a Ward form from a bare revenue name, and no longer invents
+Abishekapuram / Piratiyur from dossier keywords.
+
+**SROs:**
+
+| Name / id | Verdict | Source |
+|---|---|---|
+| **Trichy Joint 1** | **Dropped**, flagged `UNSOURCED_SRO` | Not in extractable PDF text of 1579/2021 or 2776/1983 (`S.R.O /சா.ப.அ:` is blank). `document_metadata.sro_name` was filled from CLI `--sro`. Also present on `01_portal_summary.json` and `master_lineage_graph.json` from that same fallback. |
+| **20445:1** | **Dropped** | Came with the portal/lineage/CLI merge, not from deed text. |
+
+`sros_by_era` is therefore empty. The union query has `sro_name` `""`.
+That is intentional: the CLI value is not sneaked back in. A parent
+deed in a *different* office is included only when that deed itself
+names the office (particulars or header text), not by inheritance.
+
+**Live-run implication (do not run yet):** a TNREGINET EC search cannot
+be submitted without an SRO. The verbatim plan for these two
+document-wise PDFs has no sourced SRO, so a new 1579 count-first run
+must not proceed on this plan until a deed that actually names the
+office is in the harvest, or the operator makes a later, explicit
+decision about another deed-text source. Do not treat `--sro` or
+portal_summary as that source.
+
+### 24.3 Code changes
+
+- `pdf_deterministic_extractor.py` (engines A, B, and C): after the
+  header parse, set `document_metadata.sro_name_provenance` to
+  `deed_header` when a name was parsed, or `cli_fallback` when
+  `--sro` filled an empty header.
+- `ec_matrix_planner.py`:
+  - Search villages and SROs are harvested only from deed text
+    (PR + parents): schedules, table Village & Street, remarks, and
+    registration particulars / a header-parsed metadata SRO.
+  - CLI-fallback and unverified metadata SROs are flagged
+    `UNSOURCED_SRO` and are not searched.
+  - Timeline no longer inherits a missing SRO from another deed.
+  - `plan_from_engine_a_run` no longer merges portal summaries or the
+    lineage graph into PDF deeds. Names that appear only there are
+    collected as candidates and flagged `UNSOURCED_VILLAGE` /
+    `UNSOURCED_SRO`.
+  - `expand_village_name_variants` may still add a missing portal
+    spelling of a deed-written village, tagged
+    `portal_spelling_of_deed_village`, with the deed snippet and the
+    matched portal option (and every supporting deed name).
+  - The master-dossier fallback no longer invents Ward -AG or
+    Piratiyur from keyword hits.
+  - The plan envelope and each union query record `village_meta`,
+    `sro_meta`, `unsourced_villages`, and `unsourced_sros`. Those
+    fields are also written through to `ec_query_plan.json`.
+- `ec_count_first.py`: copies the new provenance fields onto saved
+  and resume query records, alongside `survey_meta`.
+
+### 24.4 Tests, and what not to run yet
+
+Full suite: **313 passed** (was 310; added
+`tests/test_ec_village_sro_provenance.py` and a parent-deed-PDF SRO
+case; rewrote the 8396-style portal-harvest tests so portal-only
+Piratiyur / Woraiyur are asserted as `UNSOURCED_*`, not as search
+rows).
+
+Do not hit the portal until the user says go. Do not `--resume_run`
+the 154853 plan (invented bare 173, unsourced SRO, and counts against
+the three-row query). A new count-first command is not recommended
+until the SRO gap in §24.2 is resolved.
+

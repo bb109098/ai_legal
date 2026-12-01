@@ -934,8 +934,12 @@ class PDFDeterministicExtractor:
             cand = sro_m.group(1).strip()
             if cand and not cand.startswith('Date') and not cand.startswith('நாள்'):
                 meta["sro_name"] = cand
-        if not meta["sro_name"]:
+        meta["sro_name_provenance"] = ""
+        if meta["sro_name"]:
+            meta["sro_name_provenance"] = "deed_header"
+        elif fb_sro:
             meta["sro_name"] = fb_sro
+            meta["sro_name_provenance"] = "cli_fallback"
 
         # Date
         date_m = re.search(r'(?:Date\s*\/[^\:]*|நாள்)[\:\-]\s*([0-9]{1,2}\s*[\-\/\.][A-Za-z0-9]+\s*[\-\/\.][0-9]{4})', full_text)
