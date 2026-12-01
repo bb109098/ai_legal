@@ -36,6 +36,16 @@ cmd.exe:
 
   set AI_LEGAL_EC_LIVE_EXPERIMENT=1
   python scripts/ec_live_experiment.py --go --out output/ec_live_experiment_1579
+
+Mirror-manual (Bala's Survey Wise fill: Ward -AG, survey 173, blank
+subdivision, 01-Nov-2005 .. 30-Nov-2026, Trichy Joint 1). Dry-run by
+default; live needs both --go and AI_LEGAL_EC_LIVE_EXPERIMENT=1.
+Hit budget is 5. Do not run live until explicitly approved.
+
+  python scripts/ec_live_experiment.py --mirror-manual --out output/mirror_manual_ward_ag_173
+
+  $env:AI_LEGAL_EC_LIVE_EXPERIMENT = "1"
+  python scripts/ec_live_experiment.py --mirror-manual --go --out output/mirror_manual_ward_ag_173
 """
 from __future__ import annotations
 
@@ -76,6 +86,21 @@ WINDOW_FULL = {"start": "01-Jan-1975", "end": "30-Nov-2026", "count": 206,
 # plus sessions / getVillageDetails / captcha).
 STEP_BUDGETS = {0: 10, 1: 12, 2: 10, 3: 25}
 TOTAL_BUDGET = sum(STEP_BUDGETS.values())  # 57
+
+# Isolation test matching the 1 Dec 2026 manual Survey Wise / Registration Village fill.
+MIRROR_MANUAL_BUDGET = 5
+MIRROR_MANUAL = {
+    "label": "mirror_manual_ward_ag_173",
+    "sro_name": SRO_NAME,
+    "sro_id": SRO_ID,
+    "district_id": DISTRICT_ID,
+    "village": "Ward -AG (K.Abishekapuram)",
+    "survey_no": "173",
+    "subdivision_no": "",
+    "date_start": "01-Nov-2005",
+    "date_end": "30-Nov-2026",
+    "hit_budget": MIRROR_MANUAL_BUDGET,
+}
 
 
 def expected_outcomes(window_a: dict, window_b: dict) -> Dict[str, Any]:
@@ -853,6 +878,175 @@ class Experiment:
         return 0
 
 
+
+def mirror_manual_plan() -> Dict[str, Any]:
+    """Describe the single-row manual-fill query. Never hits the portal."""
+    q = dict(MIRROR_MANUAL)
+    return {
+        "experiment": q["label"],
+        "live_requires": ["--go", "AI_LEGAL_EC_LIVE_EXPERIMENT=1"],
+        "hit_budget": q["hit_budget"],
+        "query": {
+            "sro_name": q["sro_name"],
+            "village": q["village"],
+            "survey_no": q["survey_no"],
+            "subdivision_no": q["subdivision_no"],
+            "date_start": q["date_start"],
+            "date_end": q["date_end"],
+            "search_mode": "SURVEY_WISE",
+            "notes": (
+                "Single village as typed (no automatic K-Abishekapuram variant), "
+                "bare survey 173 with a blank subdivision, dates 01-Nov-2005 to "
+                "30-Nov-2026. Isolation test only — not the 4-step 1579 experiment."
+            ),
+        },
+    }
+
+
+def run_mirror_manual(out: Path, live: bool) -> int:
+    """Dry-run by default. Live path requires the same dual gate as the 1579 script."""
+    out.mkdir(parents=True, exist_ok=True)
+    plan = mirror_manual_plan()
+    plan["live"] = bool(live)
+    write_json(out / "mirror_manual_plan.json", plan)
+    print(f"Output: {out}")
+    print(f"Live: {live}")
+    print(f"Mirror-manual hit budget: {MIRROR_MANUAL_BUDGET}")
+    print("Plan written to", out / "mirror_manual_plan.json")
+    if not live:
+        write_json(out / "summary.json", {
+            "experiment": plan["experiment"],
+            "live": False,
+            "status": "DRY_RUN",
+            "hit_budget": MIRROR_MANUAL_BUDGET,
+            "query": plan["query"],
+        })
+        (out / "summary.txt").write_text(
+            "mirror-manual DRY_RUN (no portal calls).\n"
+            f"Query: {plan['query']['village']}, survey {plan['query']['survey_no']}, "
+            f"subdiv blank, {plan['query']['date_start']} to {plan['query']['date_end']}, "
+            f"{plan['query']['sro_name']}. Budget {MIRROR_MANUAL_BUDGET}.\n"
+            "Pass --go and set AI_LEGAL_EC_LIVE_EXPERIMENT=1 to run against the portal.\n",
+            encoding="utf-8",
+        )
+        print("Dry-run only. Pass --go and set AI_LEGAL_EC_LIVE_EXPERIMENT=1 to run against the portal.")
+        return 0
+
+    from ec_request_ledger import RequestLedger, default_ledger_path
+    from ec_portal_client import ECPortalClient
+    from ec_timing import sleep_jitter
+    from engine_a_core import EngineACore
+
+    q = MIRROR_MANUAL
+    ledger = RequestLedger(default_ledger_path(str(ROOT / "output")))
+    hits = {"n": 0}
+
+    def hook(cat, n=1):
+        hits["n"] += int(n or 1)
+        try:
+            snap = ledger.record(cat, n)
+            if hits["n"] >= MIRROR_MANUAL_BUDGET or not ledger.can_afford(1):
+                EngineACore.mark_daily_limit()
+            return snap
+        except Exception:
+            return None
+
+    def log(m):
+        print(m)
+
+    if not ledger.can_afford(1):
+        write_json(out / "summary.json", {
+            "experiment": plan["experiment"], "live": True,
+            "status": "REFUSED", "error": "BUDGET_EXHAUSTED",
+            "hit_budget": MIRROR_MANUAL_BUDGET,
+        })
+        print("Mirror-manual refused: request ledger cannot afford a session.")
+        return 1
+
+    with StayAwake():
+        sleep_jitter()
+        session = ECPortalClient.create_session()
+        health = ECPortalClient.health_get(session, log_callback=log)
+        if not health.get("ok"):
+            write_json(out / "summary.json", {
+                "experiment": plan["experiment"], "live": True,
+                "status": "INCONCLUSIVE", "error": "portal health failed",
+                "health": health, "hits_used": hits["n"],
+            })
+            return 1
+        ss = ECPortalClient.init_ec_session(session, log_callback=log, max_attempts=3, ledger=ledger)
+        try:
+            hook("session")
+        except Exception:
+            pass
+        sro = ECPortalClient.resolve_sro_hierarchy(q["sro_name"], return_details=True)
+        sro_info = sro[0] if isinstance(sro, tuple) else (sro or {})
+        sro_info.setdefault("sro_id", q["sro_id"])
+        sro_info.setdefault("sro_name", q["sro_name"])
+        sro_info.setdefault("district_id", q["district_id"])
+        # Single village as typed — no automatic K-Abishekapuram variant in this isolation test.
+        matched = ECPortalClient.match_villages_with_dual_registry(
+            session=session, csrf_token=ss["csrf_token"],
+            sro_info=sro_info, village_names=[q["village"]], log_callback=log,
+        )
+        villages = matched.get("matched_villages") or []
+        if not villages:
+            write_json(out / "summary.json", {
+                "experiment": plan["experiment"], "live": True,
+                "status": "FAILED", "error": "village not matched",
+                "matched": {k: matched.get(k) for k in ("unresolved_villages",) if k in (matched or {})},
+                "hits_used": hits["n"],
+            })
+            print("Mirror-manual failed: village not matched.")
+            return 1
+        vid, vname = villages[0]
+        items = [{
+            "village_id": str(vid), "village_name": vname,
+            "survey_no": q["survey_no"], "subdivision_no": q["subdivision_no"],
+        }]
+        if hits["n"] >= MIRROR_MANUAL_BUDGET:
+            write_json(out / "summary.json", {
+                "experiment": plan["experiment"], "live": True,
+                "status": "REFUSED", "error": "hit budget exhausted before search",
+                "hits_used": hits["n"], "hit_budget": MIRROR_MANUAL_BUDGET,
+            })
+            return 1
+        out_pdf = str(out / "mirror_manual_EC.pdf")
+        res = ECPortalClient.execute_ec_search(
+            session=session,
+            auth_token=ss["auth_token"],
+            csrf_token=ss["csrf_token"],
+            captcha_code=ss["captcha_code"],
+            sro_info=sro_info,
+            survey_items=items,
+            start_date=q["date_start"],
+            end_date=q["date_end"],
+            output_pdf_path=out_pdf,
+            base_form_fields=ss.get("base_form_fields"),
+            log_callback=log,
+            max_records=190,
+            count_only=False,
+            print_attempts=1,
+            rejected_pdf_dir=str(out / "rejected"),
+            request_hook=hook,
+        )
+        slim = {k: (res or {}).get(k) for k in (
+            "success", "nil", "pdf_status", "portal_record_count",
+            "entries_found", "overflow", "split_needed", "transient", "error",
+        )}
+        status = "PASS" if (res or {}).get("success") else "FAILED"
+        write_json(out / "summary.json", {
+            "experiment": plan["experiment"],
+            "live": True,
+            "status": status,
+            "hit_budget": MIRROR_MANUAL_BUDGET,
+            "hits_used": hits["n"],
+            "query": plan["query"],
+            "result": slim,
+        })
+        return 0 if status == "PASS" else 1
+
+
 def parse_window(values, default: dict) -> dict:
     if not values:
         return dict(default)
@@ -868,6 +1062,10 @@ def main(argv=None) -> int:
                    help="Override window A (default 01-Jan-1975 15-Dec-2000 83)")
     p.add_argument("--window-b", nargs=3, metavar=("START", "END", "COUNT"),
                    help="Override window B (default 16-Dec-2000 30-Nov-2026 123)")
+    p.add_argument("--mirror-manual", action="store_true",
+                   help="Single-row query matching the manual Survey Wise fill "
+                        "(Ward -AG, survey 173, blank subdiv, 01-Nov-2005..30-Nov-2026, "
+                        "Trichy Joint 1). Dry-run by default.")
     args = p.parse_args(argv)
 
     live = bool(args.go) and os.environ.get("AI_LEGAL_EC_LIVE_EXPERIMENT") == "1"
@@ -876,9 +1074,13 @@ def main(argv=None) -> int:
         return 2
 
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    out = Path(args.out) if args.out else (ROOT / "output" / f"ec_live_experiment_{ts}")
+    default_name = "mirror_manual_ward_ag_173_" + ts if args.mirror_manual else f"ec_live_experiment_{ts}"
+    out = Path(args.out) if args.out else (ROOT / "output" / default_name)
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
+
+    if args.mirror_manual:
+        return run_mirror_manual(out, live)
 
     windows = {"A": parse_window(args.window_a, WINDOW_A), "B": parse_window(args.window_b, WINDOW_B)}
     exp = Experiment(out, windows, live)

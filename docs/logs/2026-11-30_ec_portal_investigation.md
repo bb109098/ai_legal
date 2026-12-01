@@ -1610,3 +1610,119 @@ committed. A later `--resume_run` of that folder, on a day when the
 portal will issue certificates, can retry the counted window without
 re-counting.
 
+## 21. Offline two-step print hardening, village variants, auto captcha, and mirror-manual (1 Dec 2026, Asia/Calcutta)
+
+No live portal calls were made for this work. Cookies, CSRF, captcha values,
+and session ids are not recorded here.
+
+This follows the 1 Dec check-only comparison (§20 / t85u) and implements
+the agreed first increment (t86u) plus the captcha default change (t88u)
+in the same commit.
+
+### 21.1 Two-step print / download (Engine B and Engine A)
+
+Root gap on the 1 Dec 1579 run: step-1 `directPrintDwnLoad` HTML was never
+saved, and any `dwnLoadPdf` href was logged as "Acknowledgement received".
+Today's 8442-byte rejected file was the **download** step's Error Page, not
+a misclassified acknowledgement.
+
+Changes:
+
+- Shared helpers in `engines/engine_b/ec_print_download.py` (used by Engine B
+  print and by Engine A `download_official_ec_pdf`; both `engine_a_core.py`
+  copies stay in sync).
+- Every print saves a **sanitized** step-1 HTML file
+  (`{stem}.print_step1_{n}.html`) and a sanitized href-pattern file
+  (`{stem}.download_href_{n}.txt`). Secret query/input values (`_csrf`,
+  captcha, cookie, token fields) are redacted.
+- "Acknowledgement received" is logged only when visible text contains
+  "PDF has been generated successfully".
+- Download URLs are joined with `urljoin` against the portal origin / base
+  so a href that already starts with `/portal/` is not doubled to
+  `/portal/portal/`. `onclick` and form `action` are parsed as well as
+  `href`.
+- Classification:
+  - `PORTAL_ERROR_AT_GENERATE` — step-1 is a portal error page; the
+    download link is **not** followed.
+  - `PORTAL_ERROR_AT_DOWNLOAD` — step-2 body is an error page / not a
+    certificate.
+  - `ACK_MISSING` — no acknowledgement phrase and no download link.
+  - `LINK_WITHOUT_ACK_PHRASE` — a `dwnLoadPdf` target is still followed
+    (so existing bare-link fixtures keep working) but is not logged as an
+    acknowledgement.
+- Window outcome stays `FAILED` for these cases; `pdf_status` keeps the
+  specific code (no longer collapsed to a bare `PRINT_FAILED`).
+
+### 21.2 Village name variants
+
+`expand_village_name_variants` restores names already implied by the deed
+or a prior harvest:
+
+- `Ward -AG (K.Abishekapuram)` also queries `K.Abishekapuram` and
+  `K-Abishekapuram`.
+- A bare revenue name does **not** invent a Ward form.
+- A trailing qualifier such as `Piratiyur(East)` does **not** become a
+  village called `East`.
+
+Applied to the planner's harvested envelope and `deed_villages` (and the
+`master_dossier.json` fallback) so both sides of a union query stay
+consistent. Hierarchy expansion rows stay tagged as before. This is the
+best explanation of the 30 Nov count 206 (two village names) vs the 1 Dec
+count 134 (only the Ward form).
+
+### 21.3 Captcha: auto first, human fallback (t88u)
+
+`AI_LEGAL_CAPTCHA_MODE` is now `auto` (default) | `ocr` | `manual`.
+Aliases: `human` → `manual`; `human_then_ocr` → `auto`.
+
+- **auto:** up to 5 OCR attempts, each a **fresh** official SimpleCaptcha
+  image verified with `checkCaptcha`. After 5 failed OCR attempts, the
+  typed prompt is shown (Tk in the desktop app, CLI otherwise). If there
+  is no display and no interactive terminal (and no installed solver),
+  the session fails cleanly as `CAPTCHA_UNSOLVED` — it does not hang.
+- **ocr:** OCR only; `CAPTCHA_UNSOLVED` if those attempts fail.
+- **manual:** typed prompt only, fresh image per attempt.
+
+The same pluggable `solve_and_verify_session_captcha` path is used by
+Engine B (`init_ec_session`) and Engine A (`fetch_portal_document`).
+An installed `set_captcha_solver()` is honoured as the typed-prompt
+solver (tests, later extension/mobile). Captcha retries call
+`note_captcha_retry` and **never** increment the search/print circuit
+breaker. Logs record attempt counts only; captcha values, cookies, and
+CSRF are never logged.
+
+### 21.4 Mirror-manual isolation script (not run live)
+
+`scripts/ec_live_experiment.py --mirror-manual` plans a single-row query
+matching Bala's 1 Dec manual Survey Wise fill:
+
+- SRO: Trichy Joint 1
+- Village: `Ward -AG (K.Abishekapuram)` only (no automatic
+  `K-Abishekapuram` in this isolation test)
+- Survey 173, blank subdivision
+- Dates: 01-Nov-2005 .. 30-Nov-2026
+- Hit budget: 5
+
+Dry-run by default. Live execution still requires both `--go` and
+`AI_LEGAL_EC_LIVE_EXPERIMENT=1`. **Not run in this increment.**
+
+Dry-run:
+
+```
+python scripts/ec_live_experiment.py --mirror-manual --out output/mirror_manual_ward_ag_173
+```
+
+Later live command (PowerShell, after explicit approval), from
+`D:\ai_legal_clean`:
+
+```
+$env:AI_LEGAL_EC_LIVE_EXPERIMENT = "1"
+python scripts/ec_live_experiment.py --mirror-manual --go --out output/mirror_manual_ward_ag_173
+```
+
+### 21.5 Still not in this increment
+
+Live 1579 retry, remaining 8396 windows, parent deed 3086/2007, a
+village-to-SRO table, Playwright install, Engine C scrutiny, and running
+`--mirror-manual` live.
+

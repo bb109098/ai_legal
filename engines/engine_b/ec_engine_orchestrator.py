@@ -198,6 +198,7 @@ class ECEngineOrchestrator:
             mode = FETCH_MODE_AUTO
         repo_output = os.path.abspath(os.path.join(engine_a_run_dir, os.pardir))
         ledger = RequestLedger(default_ledger_path(repo_output))
+        ECPortalClient._active_ledger = ledger
         snap0 = ledger.snapshot()
         log(f"  + Request ledger {snap0['day']}: used {snap0['total']}/{snap0['budget']} "
             f"(session={snap0['session']} village={snap0['getVillageDetails']} search={snap0['search']} print={snap0['print']})")

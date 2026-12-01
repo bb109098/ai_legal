@@ -32,9 +32,10 @@ The box holds the git checkout used to develop and test.
 
 Full EC generation (count-first search, certified PDF, PDF → JSON) must run the
 TNREGINET session **on the user's device** so the ~100 request/day limit attaches
-to their IP, not a central server. The official captcha image is shown in a local
-prompt (desktop Tk or CLI); the cookie jar stays in that process. OCR is an
-optional lab fallback only (`AI_LEGAL_CAPTCHA_MODE=ocr`). Certified historical
+to their IP, not a central server. By default the session tries OCR first (up to 5 fresh official images,
+`checkCaptcha` each time) and falls back to a local prompt (desktop Tk or CLI).
+`AI_LEGAL_CAPTCHA_MODE` is `auto` (default), `ocr`, or `manual`. The cookie jar
+stays in that process. Certified historical
 windows can be reused from a device-local cache. User-downloaded PDFs can be
 ingested with window dates and Phase-1 counts (`scripts/ec_ingest_client_pdfs.py`)
 and merged into `FINAL_OUTPUT/Master_Property_EC_*.pdf` and `Final_EC_Ledger.json`.

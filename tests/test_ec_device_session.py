@@ -12,11 +12,14 @@ from pathlib import Path
 import pytest
 
 from ec_captcha import (
+    CAPTCHA_UNSOLVED,
     FixedSolver,
+    OCR_MAX_ATTEMPTS,
     captcha_mode,
     fetch_captcha_image,
     sanitize_captcha_text,
     set_captcha_solver,
+    solve_and_verify_session_captcha,
     verify_captcha,
 )
 from ec_count_first import CERTIFIED, ECCountFirstRunner, INCOMPLETE_COUNT_MISMATCH
@@ -59,7 +62,13 @@ def test_sanitize_captcha_and_mode(monkeypatch):
     monkeypatch.setenv("AI_LEGAL_CAPTCHA_MODE", "ocr")
     assert captcha_mode() == "ocr"
     monkeypatch.setenv("AI_LEGAL_CAPTCHA_MODE", "")
-    assert captcha_mode() == "human"
+    assert captcha_mode() == "auto"
+    monkeypatch.setenv("AI_LEGAL_CAPTCHA_MODE", "human")
+    assert captcha_mode() == "manual"
+    monkeypatch.setenv("AI_LEGAL_CAPTCHA_MODE", "human_then_ocr")
+    assert captcha_mode() == "auto"
+    monkeypatch.setenv("AI_LEGAL_CAPTCHA_MODE", "manual")
+    assert captcha_mode() == "manual"
 
 
 def test_verify_captcha_does_not_require_logging_the_code():
@@ -287,3 +296,82 @@ def test_app_budget_line_reads_ledger(tmp_path, monkeypatch):
     line = app.portal_budget_line(tmp_path)
     assert "Portal hits today" in line
     assert "/ " in line
+
+
+class _SessNth:
+    """Accept checkCaptcha only after `fail_first` posts."""
+    def __init__(self, image=b"\x89PNG-official", fail_first=0):
+        self.image = image
+        self.fail_first = fail_first
+        self.posts = []
+        self.gets = []
+
+    def get(self, url, **kwargs):
+        self.gets.append(url)
+        return _Resp(content=self.image, status_code=200)
+
+    def post(self, url, data=None, **kwargs):
+        self.posts.append({"url": url, "data": data})
+        ok = len(self.posts) > self.fail_first
+        return _Resp(text="#true#" if ok else "#false#")
+
+
+def test_auto_ocr_succeeds_on_first_attempt(monkeypatch):
+    monkeypatch.setenv("AI_LEGAL_CAPTCHA_MODE", "auto")
+    logs = []
+    sess = _SessNth(fail_first=0)
+    code = solve_and_verify_session_captcha(
+        sess, "csrf-token", log_callback=logs.append,
+        ocr_fn=lambda img: "AB12CD",
+        human=FixedSolver("SHOULDNOTUSE"),
+    )
+    assert code == "AB12CD"
+    assert len(sess.gets) == 1 and len(sess.posts) == 1
+    blob = "\n".join(logs)
+    assert "AB12CD" not in blob and "csrf-token" not in blob
+    assert "OCR" in blob and "accepted" in blob.lower()
+
+
+def test_auto_five_ocr_then_human(monkeypatch, tmp_path):
+    monkeypatch.setenv("AI_LEGAL_CAPTCHA_MODE", "auto")
+    logs = []
+    ocr_calls = {"n": 0}
+
+    def fake_ocr(img):
+        ocr_calls["n"] += 1
+        return "XXXXXX"
+
+    human = FixedSolver("AB12CD")
+    sess = _SessNth(fail_first=OCR_MAX_ATTEMPTS)
+    led = RequestLedger(str(tmp_path / "ec_request_ledger.json"), budget=20)
+    code = solve_and_verify_session_captcha(
+        sess, "csrf-token", log_callback=logs.append,
+        ocr_fn=fake_ocr, human=human, ledger=led,
+    )
+    assert code == "AB12CD"
+    assert ocr_calls["n"] == OCR_MAX_ATTEMPTS
+    assert human.calls == 1
+    assert led.get_breaker() is None
+    assert led._failure_count() == 0
+    blob = "\n".join(logs)
+    assert "AB12CD" not in blob and "XXXXXX" not in blob
+    assert "typed" in blob.lower() or "falling back" in blob.lower()
+
+
+def test_auto_no_display_after_ocr_is_unsolved(monkeypatch, tmp_path):
+    monkeypatch.setenv("AI_LEGAL_CAPTCHA_MODE", "auto")
+    monkeypatch.setattr("ec_captcha.display_available", lambda: False)
+    logs = []
+    led = RequestLedger(str(tmp_path / "ec_request_ledger.json"), budget=20)
+    sess = _SessNth(fail_first=99)
+    set_captcha_solver(None)
+    code = solve_and_verify_session_captcha(
+        sess, "csrf-token", log_callback=logs.append,
+        ocr_fn=lambda img: "XXXXXX", ledger=led,
+    )
+    assert code is None
+    blob = "\n".join(logs)
+    assert CAPTCHA_UNSOLVED in blob
+    assert "XXXXXX" not in blob
+    assert led.get_breaker() is None
+    assert led._failure_count() == 0

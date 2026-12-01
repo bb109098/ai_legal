@@ -268,6 +268,11 @@ class ECMatrixPlanner:
                         villages.append("Ward -AG (K.Abishekapuram)")
                     if "Piratiyur" in md_text:
                         villages.append("Piratiyur")
+                    try:
+                        from ec_print_download import expand_village_name_variants
+                        villages = expand_village_name_variants(villages)
+                    except Exception:
+                        pass
 
                     schedules = []
                     for s_item in surveys:
@@ -609,9 +614,30 @@ class ECMatrixPlanner:
         search_jobs = []
         job_seq = 1
 
+        # Restore spelling/punctuation variants already present (e.g. a Ward form
+        # also queries the inner revenue name). Never invent a Ward form.
+        # primary_village stays an originally harvested name so a hyphen/dot
+        # variant does not displace it on single-village jobs.
+        original_villages = set(villages)
+        try:
+            from ec_print_download import expand_village_name_variants
+            villages = set(expand_village_name_variants(villages))
+        except Exception:
+            pass
+
         # Prioritize ward-specific / urban village name if present in schedules
         ward_villages = [v for v in villages if "ward" in v.lower()]
-        primary_village = ward_villages[0] if ward_villages else (sorted(list(villages))[-1] if villages else "")
+        orig_wards = [v for v in ward_villages if v in original_villages]
+        if orig_wards:
+            primary_village = orig_wards[0]
+        elif ward_villages:
+            primary_village = ward_villages[0]
+        elif original_villages:
+            primary_village = sorted(original_villages)[-1]
+        elif villages:
+            primary_village = sorted(list(villages))[-1]
+        else:
+            primary_village = ""
 
         # --- TRACK 0: URBAN WARD / BLOCK / TSLR SEARCH (Priority 0) ---
         # When an urban ward and Town Survey (TS) number are detected, prioritize municipal search

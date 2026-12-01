@@ -5,7 +5,15 @@ prompt). The cookie jar and the typed code stay in this process. Solvers and
 callers must never log, print, or write the code, cookies, or CSRF values.
 
 An extension or mobile shell can install its own solver with set_captcha_solver().
-OCR remains an optional fallback (AI_LEGAL_CAPTCHA_MODE=ocr or human_then_ocr).
+
+AI_LEGAL_CAPTCHA_MODE:
+  auto   (default) — OCR first (fresh image + checkCaptcha, up to 5 attempts),
+          then the typed prompt (Tk / CLI) if a display or TTY is available.
+  ocr    — OCR only; CAPTCHA_UNSOLVED if those attempts fail.
+  manual — typed prompt only (Tk in the desktop app, CLI otherwise).
+
+Aliases: human → manual; human_then_ocr → auto. Captcha retries never trip
+the search/print circuit breaker. Never log the code, cookies, or CSRF.
 """
 from __future__ import annotations
 
@@ -17,8 +25,12 @@ from typing import Callable, Optional, Protocol
 
 CAPTCHA_URL = "https://tnreginet.gov.in/portal/SimpleCaptcha"
 CHECK_ACTION = "checkCaptcha"
-# Mode: human (default) | ocr | human_then_ocr
+# Mode: auto (default) | ocr | manual
 MODE_ENV = "AI_LEGAL_CAPTCHA_MODE"
+OCR_MAX_ATTEMPTS = 5
+HUMAN_MAX_ATTEMPTS = 5
+CAPTCHA_UNSOLVED = "CAPTCHA_UNSOLVED"
+_MODE_ALIASES = {"human": "manual", "human_then_ocr": "auto"}
 
 _installed_solver: Optional["CaptchaSolver"] = None
 
@@ -42,9 +54,10 @@ def get_captcha_solver() -> Optional[CaptchaSolver]:
 
 def captcha_mode() -> str:
     raw = (os.environ.get(MODE_ENV) or "").strip().lower().replace("-", "_")
-    if raw in ("human", "ocr", "human_then_ocr"):
+    raw = _MODE_ALIASES.get(raw, raw)
+    if raw in ("auto", "ocr", "manual"):
         return raw
-    return "human"
+    return "auto"
 
 
 def sanitize_captcha_text(raw: Optional[str]) -> str:
@@ -202,8 +215,7 @@ def resolve_solver() -> CaptchaSolver:
         return _installed_solver
     mode = captcha_mode()
     if mode == "ocr":
-        # Placeholder: init_ec_session calls ocr_solve_on_session directly in this mode.
-        return CliCaptchaSolver()
+        return CliCaptchaSolver()  # unused; auto/ocr call ocr_solve_image instead
     return human_solver()
 
 
@@ -231,3 +243,139 @@ def verify_captcha(session, csrf: str, code: str, timeout: int = 10, base_url: s
     resp = session.post(url, data={"_csrf": csrf or ""}, timeout=timeout, verify=False)
     text = getattr(resp, "text", "") or ""
     return "#true" in text
+
+def ocr_solve_image(image_bytes: bytes) -> Optional[str]:
+    """Single-shot RapidOCR on an already-fetched official image. Never verifies or logs the code."""
+    if not image_bytes:
+        return None
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+        import cv2
+        import numpy as np
+    except ImportError:
+        return None
+    try:
+        ocr = RapidOCR()
+        nparr = np.frombuffer(image_bytes, np.uint8)
+        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if img is None:
+            return None
+        scaled = cv2.resize(img, (img.shape[1] * 3, img.shape[0] * 3), interpolation=cv2.INTER_CUBIC)
+        gray = cv2.cvtColor(scaled, cv2.COLOR_BGR2GRAY)
+        _, bin_inv = cv2.threshold(gray, 120, 255, cv2.THRESH_BINARY_INV)
+        for prep in (scaled, gray, bin_inv):
+            res, _ = ocr(prep, use_det=False)
+            if res and res[0]:
+                clean = sanitize_captcha_text(res[0][0])
+                if clean:
+                    return clean
+    except Exception:
+        return None
+    return None
+
+
+def _note_captcha_retry(ledger) -> None:
+    if ledger is None:
+        return
+    try:
+        if hasattr(ledger, "note_captcha_retry"):
+            ledger.note_captcha_retry()
+    except Exception:
+        return
+
+
+def _fetch_and_solve(session, csrf: str, solver_fn, log, attempt: int, total: int, label: str, ledger=None) -> Optional[str]:
+    """Fresh official image, solver_fn(image_bytes)->code, checkCaptcha. Never logs the code."""
+    log(f"[*] Captcha {label} attempt {attempt}/{total}...")
+    try:
+        image = fetch_captcha_image(session)
+    except Exception:
+        log(f"[!] Could not fetch the official captcha image (attempt {attempt}/{total}).")
+        _note_captcha_retry(ledger)
+        return None
+    if not image:
+        log(f"[!] Empty captcha image (attempt {attempt}/{total}).")
+        _note_captcha_retry(ledger)
+        return None
+    try:
+        raw = solver_fn(image)
+    except Exception:
+        log(f"[!] Captcha {label} solver failed (attempt {attempt}/{total}).")
+        _note_captcha_retry(ledger)
+        return None
+    code = sanitize_captcha_text(raw)
+    if not code:
+        log(f"[!] No captcha code from {label} (attempt {attempt}/{total}).")
+        _note_captcha_retry(ledger)
+        return None
+    try:
+        if verify_captcha(session, csrf, code):
+            log(f"[+] Captcha accepted ({label}, attempt {attempt}/{total}).")
+            return code
+    except Exception:
+        log(f"[!] Captcha verification request failed (attempt {attempt}/{total}).")
+        _note_captcha_retry(ledger)
+        return None
+    log(f"[!] Captcha not accepted ({label}, attempt {attempt}/{total}); loading a new official image.")
+    _note_captcha_retry(ledger)
+    return None
+
+
+def solve_and_verify_session_captcha(
+    session,
+    csrf: str,
+    log_callback: Optional[Callable[[str], None]] = None,
+    captcha_solver: Optional[CaptchaSolver] = None,
+    ledger=None,
+    ocr_fn: Optional[Callable[[bytes], Optional[str]]] = None,
+    human: Optional[CaptchaSolver] = None,
+) -> Optional[str]:
+    """Device-side captcha: auto (OCR then human), ocr only, or manual prompt.
+
+    An installed/injected solver is used as the typed-prompt solver (and, in
+    manual mode, as the only solver). Returns the accepted code, or None
+    (caller should treat that as CAPTCHA_UNSOLVED). Never logs the code.
+    """
+    def log(m):
+        if log_callback:
+            log_callback(m)
+        else:
+            print(m)
+
+    mode = captcha_mode()
+    installed = captcha_solver or get_captcha_solver()
+    ocr = ocr_fn or ocr_solve_image
+    typed = human or installed or human_solver()
+
+    # Injected solver in tests / extension: honour it as the human (typed) solver.
+    # auto still tries OCR first unless the caller is in manual mode.
+    if mode == "manual" and installed is not None:
+        typed = installed
+
+    if mode in ("auto", "ocr"):
+        log(f"[*] Captcha mode: {mode} (OCR first, up to {OCR_MAX_ATTEMPTS} attempt(s); codes are not logged).")
+        for attempt in range(1, OCR_MAX_ATTEMPTS + 1):
+            code = _fetch_and_solve(session, csrf, ocr, log, attempt, OCR_MAX_ATTEMPTS, "OCR", ledger)
+            if code:
+                return code
+        if mode == "ocr":
+            log(f"[!] CAPTCHA_UNSOLVED: OCR failed after {OCR_MAX_ATTEMPTS} attempt(s).")
+            return None
+        log(f"[*] OCR did not succeed after {OCR_MAX_ATTEMPTS} attempt(s); falling back to a typed prompt.")
+
+    if mode == "manual":
+        log("[*] Captcha mode: manual (typed official image; codes are not logged).")
+
+    if not display_available() and human is None and installed is None:
+        log("[!] CAPTCHA_UNSOLVED: no display or interactive terminal for a typed captcha.")
+        return None
+
+    for attempt in range(1, HUMAN_MAX_ATTEMPTS + 1):
+        def _human_fn(image, _s=typed):
+            return _s.solve(image)
+        log("[*] Official TNREGINET captcha loaded. Type the code in the prompt — it is not written to the log.")
+        code = _fetch_and_solve(session, csrf, _human_fn, log, attempt, HUMAN_MAX_ATTEMPTS, "typed", ledger)
+        if code:
+            return code
+    log(f"[!] CAPTCHA_UNSOLVED: typed prompt did not succeed after {HUMAN_MAX_ATTEMPTS} attempt(s).")
+    return None

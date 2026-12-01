@@ -4,10 +4,12 @@
 The window itself makes no portal calls. It only validates inputs and starts
 `run_scrutiny_pipeline.py` with the same CLI flags a user would type.
 
-When the pipeline opens a new portal session it shows the official TNREGINET
-captcha image in a local prompt (a Tk dialog on the desktop, or a CLI prompt).
-Type the code and press OK. Cookies stay in that local process and are not
-written to the log. Each Phase-2 window needs a fresh session and a new code.
+When the pipeline opens a new portal session it first tries OCR on the official
+TNREGINET captcha (up to 5 fresh images). If that does not succeed, it shows the
+image in a local prompt (a Tk dialog on the desktop, or a CLI prompt). Type the
+code and press OK. Cookies stay in that local process and are not written to the
+log. Set AI_LEGAL_CAPTCHA_MODE=manual to skip OCR, or ocr to skip the prompt.
+Each Phase-2 window needs a fresh session and a new code.
 """
 from __future__ import annotations
 

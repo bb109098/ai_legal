@@ -98,12 +98,12 @@ def test_error_page_is_transient_retried_same_window_never_split(tmp_path, monke
     res = ECPortalClient.execute_ec_search(session=sess, output_pdf_path=str(out), **_SEARCH_KW)
     assert res["split_needed"] is False and res["overflow"] is False
     assert res["transient"] is True and res["success"] is False
-    assert res["pdf_status"] == "PRINT_FAILED"
+    assert res["pdf_status"] == "PORTAL_ERROR_AT_DOWNLOAD"
     assert res["portal_record_count"] == 3          # HTML count, never the 206 from the error page
     assert sess.gets == ECPortalClient.PRINT_MAX_ATTEMPTS
     assert not out.exists()
     v = ECEngineOrchestrator.classify_window_result(res)
-    assert v["outcome"] == "FAILED" and "PRINT_FAILED" in v["reason"]
+    assert v["outcome"] == "FAILED" and "PORTAL_ERROR_AT_DOWNLOAD" in v["reason"]
 
 
 def test_error_page_then_real_certificate_on_retry_is_saved(tmp_path, monkeypatch):
@@ -290,3 +290,66 @@ def test_survey_ec_rows_offline(tmp_path, monkeypatch):
     assert b["financials"]["consideration_value_num"] == 40320.0
     assert b["financials"]["market_value_num"] == 50400.0
     assert [d["formatted"] for d in b["pr_lineage"]["pr_documents"]] == ["5351/1973"]
+
+
+def test_step1_html_saved_ack_logged_only_on_phrase(tmp_path, monkeypatch):
+    """Sanitized step-1 HTML is always saved; 'Acknowledgement received' only if the official phrase is visible."""
+    monkeypatch.setattr(portal_mod.time, "sleep", lambda s: None)
+    logs = []
+    ack = (
+        "<html><body><p>Your PDF has been generated successfully</p>"
+        '<a href="webHP?requestType=ApplicationRH&actionVal=dwnLoadPdf&id=1&_csrf=SECRETTOKEN">Click here</a>'
+        "</body></html>"
+    )
+
+    class _AckSess(_FakeSession):
+        def post(self, url, data=None, **kw):
+            if "directPrintDwnLoad" in (url or ""):
+                return _Resp(ack)
+            return super().post(url, data=data, **kw)
+
+    good = _cert_pdf(tmp_path / "good.pdf", [
+        "Certificate of Encumbrance on Property",
+        "S.R.O /சா.ப.அ: Trichy Joint 1 Date / நாள்: 12-Nov-2026",
+        "Village /கிராமம்:K-Abishekapuram Survey Details /சர்ேவ விவரம்: 173/2",
+        "Search Period /தேடுதல் காலம்: 22-Aug-1975 To 22-Aug-1975",
+        "Number of Entries: 3",
+    ])
+    sess = _AckSess(open(good, "rb").read(), html_count=3, bad_prints=0)
+    out = tmp_path / "EC_ack.pdf"
+    kw = dict(_SEARCH_KW)
+    kw["log_callback"] = logs.append
+    res = ECPortalClient.execute_ec_search(session=sess, output_pdf_path=str(out), identify=False, **kw)
+    assert res["pdf_status"] == "CERTIFIED" and out.exists()
+    step1 = tmp_path / "EC_ack.print_step1_1.html"
+    hrefp = tmp_path / "EC_ack.download_href_1.txt"
+    assert step1.is_file() and hrefp.is_file()
+    html = step1.read_text(encoding="utf-8")
+    assert "SECRETTOKEN" not in html
+    assert "dwnLoadPdf" in html
+    assert "SECRETTOKEN" not in hrefp.read_text(encoding="utf-8")
+    blob = "\n".join(logs)
+    assert "Acknowledgement received" in blob
+    assert "SECRETTOKEN" not in blob
+
+
+def test_bare_download_link_is_followed_without_ack_log(tmp_path, monkeypatch):
+    monkeypatch.setattr(portal_mod.time, "sleep", lambda s: None)
+    logs = []
+    good = _cert_pdf(tmp_path / "good.pdf", [
+        "Certificate of Encumbrance on Property",
+        "S.R.O /சா.ப.அ: Trichy Joint 1 Date / நாள்: 12-Nov-2026",
+        "Village /கிராமம்:K-Abishekapuram Survey Details /சர்ேவ விவரம்: 173/2",
+        "Search Period /தேடுதல் காலம்: 22-Aug-1975 To 22-Aug-1975",
+        "Number of Entries: 3",
+    ])
+    sess = _FakeSession(open(good, "rb").read(), html_count=3, bad_prints=0)
+    out = tmp_path / "EC_bare.pdf"
+    kw = dict(_SEARCH_KW)
+    kw["log_callback"] = logs.append
+    res = ECPortalClient.execute_ec_search(session=sess, output_pdf_path=str(out), identify=False, **kw)
+    assert res["pdf_status"] == "CERTIFIED" and out.exists()
+    blob = "\n".join(logs)
+    assert "Acknowledgement received" not in blob
+    step1 = tmp_path / "EC_bare.print_step1_1.html"
+    assert step1.is_file()

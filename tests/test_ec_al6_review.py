@@ -267,6 +267,48 @@ def test_ec_live_experiment_go_without_env_is_refused(tmp_path):
     assert "AI_LEGAL_EC_LIVE_EXPERIMENT" in (r.stderr or "") + (r.stdout or "")
 
 
+
+def test_ec_live_experiment_mirror_manual_is_dry_run_by_default(tmp_path):
+    """--mirror-manual does not hit the portal and does not run the 4-step 1579 experiment."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path as P
+    script = P(__file__).resolve().parents[1] / "scripts" / "ec_live_experiment.py"
+    out = tmp_path / "mirror"
+    r = subprocess.run(
+        [sys.executable, str(script), "--mirror-manual", "--out", str(out)],
+        capture_output=True, text=True, check=False,
+    )
+    assert r.returncode == 0, r.stdout + "\n" + r.stderr
+    plan = json.loads((out / "mirror_manual_plan.json").read_text(encoding="utf-8"))
+    summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+    assert plan["hit_budget"] == 5
+    assert plan["query"]["village"] == "Ward -AG (K.Abishekapuram)"
+    assert plan["query"]["survey_no"] == "173"
+    assert plan["query"]["subdivision_no"] == ""
+    assert plan["query"]["date_start"] == "01-Nov-2005"
+    assert plan["query"]["date_end"] == "30-Nov-2026"
+    assert summary["live"] is False and summary["status"] == "DRY_RUN"
+    assert not (out / "expected_outcomes.json").exists()
+
+
+def test_ec_live_experiment_mirror_manual_go_without_env_is_refused(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path as P
+    script = P(__file__).resolve().parents[1] / "scripts" / "ec_live_experiment.py"
+    env = dict(os.environ)
+    env.pop("AI_LEGAL_EC_LIVE_EXPERIMENT", None)
+    r = subprocess.run(
+        [sys.executable, str(script), "--mirror-manual", "--go", "--out", str(tmp_path / "mirror")],
+        capture_output=True, text=True, check=False, env=env,
+    )
+    assert r.returncode != 0
+    assert "AI_LEGAL_EC_LIVE_EXPERIMENT" in (r.stderr or "") + (r.stdout or "")
+
+
 def test_classify_window_entries_date_sorted():
     from ec_pdf_guards import classify_window_entries
     entries = [

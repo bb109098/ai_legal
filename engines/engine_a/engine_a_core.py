@@ -24,6 +24,10 @@ import pypdf
 warnings.filterwarnings('ignore')
 urllib3.disable_warnings()
 
+_EB = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "engine_b"))
+if _EB not in sys.path:
+    sys.path.insert(0, _EB)
+
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
@@ -70,7 +74,16 @@ class EngineACore:
 
     @classmethod
     def solve_captcha(cls, session: requests.Session, csrf: str, max_attempts: int = 10, log_callback=None) -> Optional[str]:
-        """Solves SimpleCaptcha using local RapidOCR and verifies with actionVal=checkCaptcha."""
+        """Solve the official captcha via the shared auto/ocr/manual loop.
+
+        Tests may patch this method. The RapidOCR implementation remains the
+        ImportError fallback and the single-shot OCR function inside the loop.
+        """
+        try:
+            from ec_captcha import solve_and_verify_session_captcha
+            return solve_and_verify_session_captcha(session, csrf, log_callback=log_callback)
+        except ImportError:
+            pass
         try:
             from rapidocr_onnxruntime import RapidOCR
             import cv2
@@ -172,8 +185,8 @@ class EngineACore:
 
             captcha_code = cls.solve_captcha(session, csrf, log_callback=_log)
             if not captcha_code:
-                _log("[-] Captcha solving failed after maximum attempts.")
-                result["error"] = "CAPTCHA_SOLVE_FAILED"
+                _log("[-] CAPTCHA_UNSOLVED: official image was not accepted after OCR and/or a typed prompt.")
+                result["error"] = "CAPTCHA_UNSOLVED"
                 return result
 
             payload = {
@@ -374,18 +387,61 @@ class EngineACore:
                 timeout=30
             )
 
+            from ec_print_download import (
+                PORTAL_ERROR_AT_GENERATE, PORTAL_ERROR_AT_DOWNLOAD,
+                build_download_url, classify_step1_html, is_acknowledgement_html,
+                is_portal_error_html, parse_download_link,
+                save_download_href_pattern, save_sanitized_html, step1_debug_paths,
+            )
+            step_html = dl_resp.text or ""
+            debug_root = os.path.join(run_folder, "_debug", "deed") if run_folder else ""
+            debug_paths = step1_debug_paths(os.path.join(debug_root, "deed.pdf") if debug_root else "", "", 1)
+            if debug_paths.get("html"):
+                save_sanitized_html(debug_paths["html"], step_html)
+
             pdf_bytes = None
             if dl_resp.content.startswith(b'%PDF'):
                 pdf_bytes = dl_resp.content
             else:
-                m = re.search(r'href=[\'"]([^\'"]*actionVal=dwnLoadPdf[^\'"]*)[\'"]', dl_resp.text)
-                if m:
-                    pdf_rel = m.group(1).replace('&amp;', '&')
-                    pdf_full_url = f"https://tnreginet.gov.in/portal/{pdf_rel}"
-                    _log(f"[*] Downloading official government EC PDF binary from portal...")
-                    pdf_resp = session.get(pdf_full_url, verify=False, timeout=30)
+                kind = classify_step1_html(step_html)
+                link = parse_download_link(step_html)
+                pdf_full_url = ""
+                if link and link.get("href"):
+                    pdf_full_url = build_download_url(link["href"], cls.BASE_URL)
+                    if debug_paths.get("href"):
+                        save_download_href_pattern(debug_paths["href"], link, pdf_full_url)
+                if kind == PORTAL_ERROR_AT_GENERATE:
+                    _log("[-] Portal error at deed/PDF generate; not following a download link.")
+                elif is_acknowledgement_html(step_html):
+                    _log("[+] Acknowledgement received from TNREGINET: official PDF ready.")
+                    if pdf_full_url:
+                        _log("[*] Downloading official government document PDF binary from portal...")
+                        if (link or {}).get("method", "GET").upper() == "POST":
+                            pdf_resp = session.post(pdf_full_url, verify=False, timeout=30)
+                        else:
+                            pdf_resp = session.get(pdf_full_url, verify=False, timeout=30)
+                        if pdf_resp.content.startswith(b'%PDF'):
+                            pdf_bytes = pdf_resp.content
+                        else:
+                            body = (pdf_resp.content or b"").decode("utf-8", errors="ignore")
+                            if is_portal_error_html(body):
+                                _log("[-] Portal error at deed/PDF download (PORTAL_ERROR_AT_DOWNLOAD).")
+                            else:
+                                _log("[-] Government portal did not return a valid PDF binary after the acknowledgement link.")
+                elif pdf_full_url:
+                    _log("[i] Print response has a dwnLoadPdf link but not the official acknowledgement phrase; following the link.")
+                    if (link or {}).get("method", "GET").upper() == "POST":
+                        pdf_resp = session.post(pdf_full_url, verify=False, timeout=30)
+                    else:
+                        pdf_resp = session.get(pdf_full_url, verify=False, timeout=30)
                     if pdf_resp.content.startswith(b'%PDF'):
                         pdf_bytes = pdf_resp.content
+                    else:
+                        body = (pdf_resp.content or b"").decode("utf-8", errors="ignore")
+                        if is_portal_error_html(body):
+                            _log("[-] Portal error at deed/PDF download (PORTAL_ERROR_AT_DOWNLOAD).")
+                else:
+                    _log("[-] Government portal did not return a valid PDF binary.")
 
             if pdf_bytes:
                 os.makedirs(run_folder, exist_ok=True)

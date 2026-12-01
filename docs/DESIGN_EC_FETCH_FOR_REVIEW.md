@@ -385,3 +385,31 @@ log §17. Follow-up (Job 05 forensic, `PDF_EXCEEDS_COUNT`, orchestrated live pla
 - JSON schema enrichment (Q10), a PyMuPDF second extractor, caching certified windows across flats, and queue UX.
 
 **Expected hits for 1579/2021** (206 → two leaves, e.g. 83+123): still **3 count searches + 2 download searches + 2 prints**, plus 1 count session and 2 download sessions, because the first contact overflows and is reused as the Phase 1 root count.
+
+## 10. 1 Dec 2026 offline increment (print step-1, village variants, auto captcha)
+
+No live portal calls were made for this note. Implementation details and
+the later live command are in `docs/logs/2026-11-30_ec_portal_investigation.md` §21.
+
+- **Two-step print:** `directPrintDwnLoad` is step 1 (acknowledgement HTML).
+  The red "Click here" `dwnLoadPdf` request is step 2. Sanitized step-1 HTML
+  and the href pattern are saved on every print. "Acknowledgement received"
+  is logged only when visible text contains "PDF has been generated successfully".
+  Download URLs are joined with `urljoin` (no `/portal/portal/` doubling).
+  `onclick` and form actions are parsed as well as hrefs. Failures are
+  classified as `PORTAL_ERROR_AT_GENERATE`, `PORTAL_ERROR_AT_DOWNLOAD`, or
+  `ACK_MISSING`. Shared helpers live in `ec_print_download.py` and are used
+  by Engine B and Engine A deed download.
+- **Village variants:** a Ward form such as `Ward -AG (K.Abishekapuram)` also
+  queries `K.Abishekapuram` and `K-Abishekapuram`. A bare revenue name does
+  not invent a Ward form. Applied consistently to the harvested envelope and
+  `deed_villages`.
+- **Captcha:** `AI_LEGAL_CAPTCHA_MODE=auto` (default) tries OCR first (5
+  fresh images + `checkCaptcha`), then a typed Tk/CLI prompt. `ocr` and
+  `manual` skip the other half. No display/TTY → `CAPTCHA_UNSOLVED`.
+  Captcha retries never trip the search/print breaker.
+- **Mirror-manual:** `scripts/ec_live_experiment.py --mirror-manual` is a
+  single-row isolation query (Ward -AG, survey 173, blank subdiv,
+  01-Nov-2005..30-Nov-2026, Trichy Joint 1, budget 5). Dry-run by default;
+  live still needs `--go` and `AI_LEGAL_EC_LIVE_EXPERIMENT=1`. Not run live
+  in this increment.

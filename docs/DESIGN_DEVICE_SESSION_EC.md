@@ -17,7 +17,7 @@ Implemented on `fix/pr-lineage-citation-traversal-and-urban-tslr` (fine-tune on 
 | Item | Status | Where |
 |---|---|---|
 | This design document | committed | `docs/DESIGN_DEVICE_SESSION_EC.md` |
-| Pluggable captcha solver; official image shown for manual entry (Tk + CLI); OCR optional fallback only | done | `engines/engine_b/ec_captcha.py`, hooked in `ECPortalClient.init_ec_session`; desktop note in `ai_legal_app.py` |
+| Pluggable captcha solver; default auto (OCR then Tk/CLI); official image shown for typed fallback | done | `engines/engine_b/ec_captcha.py`, hooked in `ECPortalClient.init_ec_session`; desktop note in `ai_legal_app.py` |
 | Device-local hit ledger (used / 100, refuse to exceed) | done | `ec_request_ledger.py` (`record` refuses over budget, `status_line`); shown in the desktop app |
 | Certified-window cache (`date_end` < `as_on_date`, in-window CERTIFIED only, sha256) | done | `engines/engine_b/ec_window_cache.py`, used by `ec_count_first.py` |
 | PDF extractor: ZWSP, `pdf_sha256`, `parse_quality`, NIL/இல்லை PR empty | done | `pdf_deterministic_extractor.py` (engines A/B/C copies kept in sync) |
@@ -26,7 +26,7 @@ Implemented on `fix/pr-lineage-citation-traversal-and-urban-tslr` (fine-tune on 
 | Request jitter | already present | `ec_timing.sleep_jitter` (used before a new session in the orchestrator) |
 | Skip Engine B if the root deed was not fetched | already present | `run_scrutiny_pipeline.py` exits before Engine B when the deed fetch fails |
 
-Default captcha mode is **human** (Tk window when a display is available, otherwise a CLI prompt). Set `AI_LEGAL_CAPTCHA_MODE=ocr` only for lab unattended runs. A process-level `set_captcha_solver()` lets an extension or mobile shell supply its own prompt later. The cookie jar stays in the local process; nothing is relayed to a server.
+Default captcha mode is **auto**: OCR first (fresh official image + `checkCaptcha`, up to 5 attempts), then the typed prompt (Tk when a display is available, otherwise a CLI prompt). After 5 failed OCR attempts, if there is no display and no interactive terminal, the session fails cleanly as `CAPTCHA_UNSOLVED`. Set `AI_LEGAL_CAPTCHA_MODE=ocr` for OCR only, or `manual` to skip OCR and go straight to the typed prompt. A process-level `set_captcha_solver()` lets an extension or mobile shell supply its own prompt later. Captcha retries never trip the search/print circuit breaker; logs record attempt counts only. The cookie jar stays in the local process; nothing is relayed to a server.
 
 ## 1. Captcha-flow verdict (the other folder)
 
