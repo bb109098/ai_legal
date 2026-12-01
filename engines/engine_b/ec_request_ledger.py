@@ -86,16 +86,35 @@ class RequestLedger:
     def can_afford(self, n: int = 1, day: Optional[str] = None) -> bool:
         return self.remaining(day) >= max(0, int(n))
 
+    def status_line(self, day: Optional[str] = None) -> str:
+        """One-line budget for the desktop app / CLI. No secrets."""
+        snap = self.snapshot(day)
+        return (
+            f"Portal hits today (IST {snap['day']}): "
+            f"{snap['total']} / {snap['budget']} ({snap['remaining']} remaining)"
+        )
+
     def record(self, category: str, n: int = 1, day: Optional[str] = None) -> Dict[str, int]:
+        """Increment a category. Refuses (no write) when the hit would exceed the daily budget."""
         if category not in CATEGORIES:
             raise ValueError(f"Unknown ledger category {category!r}")
         day = day or today_ist()
+        n = int(n)
         with _LOCK:
             data = load_ledger(self.path)
             days = data.setdefault("days", {})
             rec = _empty_day()
             rec.update(days.get(day) or {})
-            rec[category] = int(rec.get(category) or 0) + int(n)
+            rec["total"] = sum(int(rec.get(k) or 0) for k in CATEGORIES)
+            if rec["total"] + max(0, n) > self.budget:
+                snap = dict(rec)
+                snap["budget"] = self.budget
+                snap["remaining"] = max(0, self.budget - rec["total"])
+                snap["day"] = day
+                snap["accepted"] = False
+                snap["refused"] = True
+                return snap
+            rec[category] = int(rec.get(category) or 0) + n
             rec["total"] = sum(int(rec.get(k) or 0) for k in CATEGORIES)
             days[day] = {k: int(rec.get(k) or 0) for k in list(CATEGORIES) + ["total"]}
             save_ledger(self.path, data)
@@ -103,6 +122,8 @@ class RequestLedger:
             snap["budget"] = self.budget
             snap["remaining"] = max(0, self.budget - snap["total"])
             snap["day"] = day
+            snap["accepted"] = True
+            snap["refused"] = False
             return snap
 
 

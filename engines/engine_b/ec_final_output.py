@@ -126,20 +126,30 @@ def _authentic_survey_ec(path: str) -> bool:
 
 def _list_certified_pdfs(run_dir: str) -> List[str]:
     """Authentic survey EC certificates only — never deed copies or a leftover Master built from them."""
-    downloads = os.path.join(run_dir, "ec_engine_full_trace", "downloaded_ec_pdfs")
-    if not os.path.isdir(downloads):
-        return []
+    from ec_run_layout import downloads_dir
+    dirs = [
+        downloads_dir(run_dir),
+        os.path.join(run_dir, "ec_engine_full_trace", "downloaded_ec_pdfs"),
+    ]
     out = []
-    for f in sorted(os.listdir(downloads)):
-        if not f.lower().endswith(".pdf"):
+    seen = set()
+    for downloads in dirs:
+        if not os.path.isdir(downloads):
             continue
-        if f.startswith("Master_"):
-            continue
-        if _is_deed_copy_name(f):
-            continue
-        path = os.path.join(downloads, f)
-        if _authentic_survey_ec(path):
-            out.append(path)
+        for f in sorted(os.listdir(downloads)):
+            if not f.lower().endswith(".pdf"):
+                continue
+            if f.startswith("Master_"):
+                continue
+            if _is_deed_copy_name(f):
+                continue
+            path = os.path.join(downloads, f)
+            key = os.path.basename(path)
+            if key in seen:
+                continue
+            if _authentic_survey_ec(path):
+                seen.add(key)
+                out.append(path)
     return out
 
 

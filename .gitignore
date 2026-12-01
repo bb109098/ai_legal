@@ -16,6 +16,8 @@ ENV/
 .deed_cache/
 .ocr_cache/
 .tngis_cache/
+.ec_window_cache/
+.portal_cache/
 *.zip
 *.tar.gz
 

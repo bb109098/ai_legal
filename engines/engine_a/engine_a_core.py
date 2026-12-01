@@ -110,7 +110,7 @@ class EngineACore:
                             )
                             c_res = session.post(check_url, data={'_csrf': csrf}, verify=False, timeout=8)
                             if '#true' in c_res.text:
-                                if log_callback: log_callback(f"[+] Captcha verified successfully: '{c}' (Attempt {attempt})")
+                                if log_callback: log_callback(f"[+] Captcha verified successfully (Attempt {attempt})")
                                 return c
             except Exception as e:
                 if log_callback: log_callback(f"[-] Captcha error: {e}")

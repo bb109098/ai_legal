@@ -3,6 +3,11 @@
 
 The window itself makes no portal calls. It only validates inputs and starts
 `run_scrutiny_pipeline.py` with the same CLI flags a user would type.
+
+When the pipeline opens a new portal session it shows the official TNREGINET
+captcha image in a local prompt (a Tk dialog on the desktop, or a CLI prompt).
+Type the code and press OK. Cookies stay in that local process and are not
+written to the log. Each Phase-2 window needs a fresh session and a new code.
 """
 from __future__ import annotations
 
@@ -29,6 +34,19 @@ SRO_MASTER_CANDIDATES = (
 DOC_RE = re.compile(r"^\d{1,7}$")
 YEAR_RE = re.compile(r"^(19|20)\d{2}$")
 SANDBOX_RE = re.compile(r"Run Sandbox\s*:\s*(.+)$", re.I | re.M)
+
+
+def portal_budget_line(root: Optional[Path] = None) -> str:
+    """Hits used today vs the 100-request device ledger. Safe if the ledger is missing."""
+    root = Path(root) if root else REPO_ROOT
+    try:
+        bdir = str(root / "engines" / "engine_b")
+        if bdir not in sys.path:
+            sys.path.insert(0, bdir)
+        from ec_request_ledger import RequestLedger, default_ledger_path
+        return RequestLedger(default_ledger_path(str(root / OUTPUT_SUBDIR))).status_line()
+    except Exception:
+        return "Portal hits today: ledger unavailable"
 
 
 # ---------------------------------------------------------------------------
@@ -325,7 +343,7 @@ def _build_window() -> "AiLegalApp":
             frm = ttk.Frame(self.root, padding=10)
             frm.pack(fill="both", expand=True)
 
-            ttk.Label(frm, text="Enter a registered document and run the existing pipeline. This window does not call the portal itself.",
+            ttk.Label(frm, text="Enter a registered document and run the existing pipeline. This window does not call the portal itself. When a session starts, type the official TNREGINET captcha in the prompt that appears — the code stays on this computer and is not logged.",
                       wraplength=800).grid(row=0, column=0, columnspan=4, sticky="w", **pad)
 
             ttk.Label(frm, text="Doc No").grid(row=1, column=0, sticky="e", **pad)
@@ -381,7 +399,9 @@ def _build_window() -> "AiLegalApp":
             self.open_btn.pack(side="left", padx=4)
 
             self.status_var = tk.StringVar(value="Ready. Fill the form and click Run.")
-            ttk.Label(frm, textvariable=self.status_var).grid(row=8, column=0, columnspan=4, sticky="w", **pad)
+            ttk.Label(frm, textvariable=self.status_var).grid(row=8, column=0, columnspan=2, sticky="w", **pad)
+            self.budget_var = tk.StringVar(value=portal_budget_line())
+            ttk.Label(frm, textvariable=self.budget_var).grid(row=8, column=2, columnspan=2, sticky="e", **pad)
 
             ttk.Label(frm, text="Live log").grid(row=9, column=0, columnspan=4, sticky="w", padx=8)
             log_frame = ttk.Frame(frm)
@@ -542,6 +562,7 @@ def _build_window() -> "AiLegalApp":
             self.run_btn.configure(state="normal")
             self.stop_btn.configure(state="disabled")
             self.open_btn.configure(state="normal" if self.run_dir else "disabled")
+            self.budget_var.set(portal_budget_line())
             self.proc = None
 
         def _persist_gui_log(self) -> None:

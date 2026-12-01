@@ -63,7 +63,7 @@ class ECPortalClient:
         return s
 
     @classmethod
-    def init_ec_session(cls, session: requests.Session, log_callback=None, max_attempts: int = 3) -> Dict[str, Any]:
+    def init_ec_session(cls, session: requests.Session, log_callback=None, max_attempts: int = 3, captcha_solver=None) -> Dict[str, Any]:
         """Initializes the EC Search page, extracts tokens, and solves the captcha with network retry."""
         def log(m):
             if log_callback: log_callback(m)
@@ -84,7 +84,7 @@ class ECPortalClient:
                 csrf_m = re.search(r"var\s+csrf\s*=\s*['\"]([a-f0-9\-]+)['\"]", resp.text)
                 csrf_token = csrf_m.group(1) if csrf_m else ''
 
-                log(f"[+] Session established (CSRF={csrf_token[:8]}..., AuthToken={auth_token[:8]}...)")
+                log("[+] Session established (tokens held in this process only).")
 
                 # Harvest full base form fields from EncumbranceCertificateForm
                 base_form_fields = []
@@ -100,8 +100,11 @@ class ECPortalClient:
                             val = opt.get('value', '') if opt else ''
                         base_form_fields.append((name, val))
 
-                # Solve captcha
-                captcha_code = EngineACore.solve_captcha(session, csrf_token, max_attempts=12, log_callback=log_callback)
+                # Device-side captcha: official image, user types the code (cookie jar stays here).
+                captcha_code = cls._solve_session_captcha(
+                    session, csrf_token, log_callback=log_callback,
+                    captcha_solver=captcha_solver,
+                )
                 if not captcha_code:
                     raise RuntimeError("Failed to resolve live TNREGINET captcha after multiple attempts.")
 
@@ -122,6 +125,71 @@ class ECPortalClient:
                     time.sleep(backoff)
                 else:
                     raise RuntimeError(f"Failed to initialize live TNREGINET EC session after {max_attempts} attempts: {last_err}")
+
+
+    @classmethod
+    def _solve_session_captcha(cls, session, csrf_token: str, log_callback=None, captcha_solver=None):
+        """Show the official captcha (or use an installed / OCR fallback). Never log the code."""
+        def log(m):
+            if log_callback:
+                log_callback(m)
+            else:
+                print(m)
+
+        from ec_captcha import (
+            captcha_mode, display_available, fetch_captcha_image, get_captcha_solver,
+            ocr_solve_on_session, resolve_solver, sanitize_captcha_text, verify_captcha,
+        )
+
+        installed = captcha_solver or get_captcha_solver()
+        mode = captcha_mode()
+        # Product default is human. OCR is used only when requested, or when there is
+        # no display/TTY and OCR is already present (unattended lab).
+        use_ocr_only = mode == "ocr" or (
+            mode == "human" and installed is None and not display_available()
+        )
+        if use_ocr_only:
+            log("[*] Captcha mode: OCR fallback (no human prompt in this process).")
+            return ocr_solve_on_session(session, csrf_token, log_callback=log_callback)
+
+        solver = installed or resolve_solver()
+        last = None
+        for attempt in range(1, 6):
+            try:
+                image = fetch_captcha_image(session)
+            except Exception as e:
+                last = e
+                log(f"[!] Could not fetch the official captcha image (attempt {attempt}/5).")
+                continue
+            if not image:
+                log(f"[!] Empty captcha image (attempt {attempt}/5).")
+                continue
+            log("[*] Official TNREGINET captcha loaded. Type the code in the prompt — it is not written to the log.")
+            try:
+                raw = solver.solve(image)
+            except Exception as e:
+                last = e
+                log("[!] Captcha prompt failed; retrying with a new image.")
+                continue
+            code = sanitize_captcha_text(raw)
+            if not code:
+                log("[!] No captcha code entered; retrying with a new image.")
+                continue
+            try:
+                if verify_captcha(session, csrf_token, code):
+                    log("[+] Captcha accepted.")
+                    return code
+            except Exception as e:
+                last = e
+                log("[!] Captcha verification request failed; retrying with a new image.")
+                continue
+            log("[!] Captcha not accepted; loading a new official image.")
+        if mode == "human_then_ocr" or (mode == "human" and not display_available()):
+            log("[*] Falling back to OCR after the human prompt did not succeed.")
+            return ocr_solve_on_session(session, csrf_token, log_callback=log_callback)
+        if last:
+            log("[!] Captcha session init ended without an accepted code.")
+        return None
 
     # SRO City Aliases and Tamil Transliteration Mapping (Tier 1)
     SRO_ALIASES = {

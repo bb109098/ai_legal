@@ -27,7 +27,23 @@ The live portal is reachable from the Windows workstation
 (`D:\ai_legal_clean` on DESKTOP-CDU07D5), not from the shared agent box.
 The box holds the git checkout used to develop and test.
 
-## Current goal (as of 30 Nov 2026, 13:49 IST (Asia/Calcutta))
+
+## Device-side portal session (1 Dec 2026)
+
+Full EC generation (count-first search, certified PDF, PDF → JSON) must run the
+TNREGINET session **on the user's device** so the ~100 request/day limit attaches
+to their IP, not a central server. The official captcha image is shown in a local
+prompt (desktop Tk or CLI); the cookie jar stays in that process. OCR is an
+optional lab fallback only (`AI_LEGAL_CAPTCHA_MODE=ocr`). Certified historical
+windows can be reused from a device-local cache. User-downloaded PDFs can be
+ingested with window dates and Phase-1 counts (`scripts/ec_ingest_client_pdfs.py`)
+and merged into `FINAL_OUTPUT/Master_Property_EC_*.pdf` and `Final_EC_Ledger.json`.
+
+A PWA in an ordinary browser tab cannot call the portal (CORS). A Chrome
+extension with host permissions, or a native Android/iOS HTTP stack, can.
+Design: `docs/DESIGN_DEVICE_SESSION_EC.md`.
+
+## Current goal (as of 1 Dec 2026, 11:30 IST (Asia/Calcutta))
 
 The pipeline's **current** goal is to **fetch and download every EC entry**
 and to convert the official certificate **PDF to JSON faithfully**. Engine C

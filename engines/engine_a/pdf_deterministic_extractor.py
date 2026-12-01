@@ -74,6 +74,7 @@ class PDFDeterministicExtractor:
         """
         if not text:
             return ""
+        text = re.sub('[​‌‍﻿]', '', text)
         swapped = re.sub(r'([\u0BC6\u0BC7\u0BC8])([\u0B95-\u0BB9])', r'\2\1', text)
         # Compose split two-part vowel signs (e.g. 'ே'+'ா' -> 'ோ') so "ரோடு" matches standard text.
         return unicodedata.normalize("NFC", swapped)
@@ -87,6 +88,7 @@ class PDFDeterministicExtractor:
         result = {
             "success": False,
             "pdf_source": pdf_path,
+            "pdf_sha256": "",
             "document_metadata": {},
             "entries": [],
             "raw_text_by_page": [],
@@ -98,6 +100,9 @@ class PDFDeterministicExtractor:
             return result
 
         try:
+            import hashlib
+            with open(pdf_path, "rb") as _hf:
+                result["pdf_sha256"] = hashlib.sha256(_hf.read()).hexdigest()
             reader = pypdf.PdfReader(pdf_path)
             all_lines: List[str] = []
 
@@ -812,7 +817,32 @@ class PDFDeterministicExtractor:
                 parties[role] = repair_party_list(parties[role])
         entry["parties"] = parties
         entry["schedules"] = [cls._finalize_schedule(s) for s in (entry.get("schedules") or [])]
+        entry["parse_quality"] = cls._parse_quality(entry)
         return entry
+
+
+    @classmethod
+    def _parse_quality(cls, entry: Dict[str, Any]) -> Dict[str, Any]:
+        """Coarse completeness flags for one extracted instrument (deed or EC row)."""
+        parties = entry.get("parties") or {}
+        scheds = entry.get("schedules") or []
+        bounds = (scheds[0].get("boundaries") or {}) if scheds else {}
+        extent = (scheds[0].get("extent") or {}) if scheds else {}
+        pr = (entry.get("pr_lineage") or {}).get("pr_raw") or (entry.get("pr_lineage") or {}).get("pr_list")
+        pq = {
+            "all_boundaries_found": bool(bounds.get("east") and bounds.get("west")),
+            "all_parties_found": bool(parties.get("executants") and parties.get("claimants")),
+            "pr_found": bool(pr),
+            "extent_found": bool((extent.get("sqft") or 0) or (extent.get("raw") or "")),
+            "warnings": [],
+        }
+        if not pq["all_parties_found"]:
+            pq["warnings"].append("PARTIES_INCOMPLETE: executants or claimants missing")
+        if not pq["pr_found"]:
+            pq["warnings"].append("PR_MISSING: No PR citation found — verify if root deed")
+        if not pq["extent_found"]:
+            pq["warnings"].append("EXTENT_MISSING: Property extent not extracted")
+        return pq
 
     @staticmethod
     def _split_party_cell(cell: str) -> List[str]:
@@ -1832,6 +1862,9 @@ class PDFDeterministicExtractor:
         """
         pr_list: List[Dict[str, str]] = []
         if not pr_str:
+            return pr_list
+        lowered = str(pr_str).strip().lower()
+        if lowered in ("nil", "none", "n/a", "na", "-") or lowered in ("இல்லை", "இல்ல", "பூர்வீக") or re.match(r'^[\-\s]+$', str(pr_str).strip()):
             return pr_list
         max_year = datetime.date.today().year + 1
         excl = re.sub(r'\s+', '', str(exclude_doc_id or ""))

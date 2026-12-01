@@ -6,6 +6,8 @@ import os
 os.environ.setdefault("AI_LEGAL_EC_PRINT_BACKOFF_S", "0")
 os.environ.setdefault("AI_LEGAL_EC_JITTER_S", "0")
 os.environ.setdefault("AI_LEGAL_EC_SKIP_HEALTH", "1")
+# Device window cache must not leak across tests (same SRO/village/survey fixtures).
+os.environ.setdefault("AI_LEGAL_EC_WINDOW_CACHE", "0")
 import sys
 import subprocess
 import importlib.util

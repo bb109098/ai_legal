@@ -48,6 +48,7 @@ from ec_constants import (
     MIN_DATE_SPAN_DAYS, ABSOLUTE_MIN_SPAN_DAYS,
 )
 from ec_timing import pin_as_on_date, now_ist
+from ec_window_cache import ECWindowCache
 
 PLAN_FILENAME = "ec_query_plan.json"
 
@@ -927,6 +928,7 @@ class ECCountFirstRunner:
                 f"in={compare} search={count}  {os.path.basename(pdf)}"
             )
             self._note_sp_success()
+            self._cache_store(rec, w, pdf, count, identity)
         else:
             w["status"] = INCOMPLETE_COUNT_MISMATCH
             w["reason"] = f"PDF in-window {compare} != Phase-1 count {count} (pdf unique={n_pdf})"
@@ -1057,6 +1059,15 @@ class ECCountFirstRunner:
             self._save()
             return
         out_pdf = self._pdf_path(qid, start, end)
+        cached = self._cache_lookup(rec, start, end, out_pdf)
+        if cached and os.path.exists(out_pdf):
+            self.user_log(f"CACHE_HIT  {qid}  {start} .. {end}  (0 portal hits)")
+            self._apply_pdf_count(
+                rec, qid, w, out_pdf, count,
+                cached.get("identity") or {"pdf_sha256": cached.get("pdf_sha256", "")},
+                {"cache_hit": True, "pdf_sha256": cached.get("pdf_sha256", "")},
+            )
+            return
         fn = self.download_fn or self.search_fn
         backoffs = print_backoffs()
         n_try = max(1, int(self.error_print_attempts or 1))
@@ -1115,6 +1126,37 @@ class ECCountFirstRunner:
         rec["warnings"].append({"type": "PRINT_FAILED_NO_SPLIT", "date_start": start, "date_end": end,
                                 "failed_at_count": count, "threshold": self.threshold, "status": status})
         self._save()
+
+
+    def _cache_lookup(self, rec, start, end, dest_pdf):
+        try:
+            cache = ECWindowCache()
+            return cache.get(
+                rec.get("sro_id") or rec.get("sro_name") or "",
+                rec.get("villages") or [],
+                rec.get("surveys") or [],
+                start, end, dest_pdf,
+                as_on_date=self.plan.get("as_on_date") or self.as_on_date or "",
+            )
+        except Exception:
+            return None
+
+    def _cache_store(self, rec, w, pdf, count, identity):
+        try:
+            ECWindowCache().put(
+                rec.get("sro_id") or rec.get("sro_name") or "",
+                rec.get("villages") or w.get("villages") or [],
+                rec.get("surveys") or w.get("surveys") or [],
+                w.get("date_start") or "",
+                w.get("date_end") or "",
+                pdf,
+                phase1_count=count,
+                as_on_date=self.plan.get("as_on_date") or self.as_on_date or "",
+                identity=identity or {},
+                status=w.get("status") or "",
+            )
+        except Exception:
+            return None
 
     def _split(self, rec, qid, start, end, done, depth, count, reason, surveys=None) -> Optional[int]:
         surveys = [list(p) for p in (surveys if surveys is not None else rec.get("surveys") or [])]
