@@ -430,7 +430,8 @@ class Experiment:
         sro_info.setdefault("district_id", DISTRICT_ID)
         matched = Client.match_villages_with_dual_registry(
             session=session, csrf_token=ss["csrf_token"],
-            sro_info=sro_info, village_names=VILLAGES, log_callback=log,
+            sro_id=sro_info.get("sro_id") or SRO_ID,
+            deed_villages=VILLAGES, log_callback=log,
         ) if hasattr(Client, "match_villages_with_dual_registry") else {"matched_villages": [], "unresolved_villages": VILLAGES}
         items = []
         villages = matched.get("matched_villages") or []
@@ -974,7 +975,8 @@ def run_mirror_manual(out: Path, live: bool) -> int:
                 "health": health, "hits_used": hits["n"],
             })
             return 1
-        ss = ECPortalClient.init_ec_session(session, log_callback=log, max_attempts=3, ledger=ledger)
+        # One init attempt: a 5-hit budget cannot afford three full auto captcha cycles.
+        ss = ECPortalClient.init_ec_session(session, log_callback=log, max_attempts=1, ledger=ledger)
         try:
             hook("session")
         except Exception:
@@ -985,9 +987,11 @@ def run_mirror_manual(out: Path, live: bool) -> int:
         sro_info.setdefault("sro_name", q["sro_name"])
         sro_info.setdefault("district_id", q["district_id"])
         # Single village as typed — no automatic K-Abishekapuram variant in this isolation test.
+        # Official matcher kwargs are sro_id + deed_villages (not sro_info / village_names).
         matched = ECPortalClient.match_villages_with_dual_registry(
             session=session, csrf_token=ss["csrf_token"],
-            sro_info=sro_info, village_names=[q["village"]], log_callback=log,
+            sro_id=sro_info.get("sro_id") or q["sro_id"],
+            deed_villages=[q["village"]], log_callback=log,
         )
         villages = matched.get("matched_villages") or []
         if not villages:

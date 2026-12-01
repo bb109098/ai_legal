@@ -447,3 +447,16 @@ def test_provenance_tags_survive_merge_and_from_deed_wins():
     assert "from_deed" in tagged2["provenance_tags"]
     assert tagged2["recorded_directly_on_subject_survey"] is True
 
+
+
+def test_live_experiment_village_match_uses_official_kwargs():
+    """Live experiment must call match_villages_with_dual_registry with sro_id + deed_villages."""
+    import inspect
+    from pathlib import Path as P
+    from ec_portal_client import ECPortalClient
+    sig = inspect.signature(ECPortalClient.match_villages_with_dual_registry)
+    assert "sro_id" in sig.parameters and "deed_villages" in sig.parameters
+    assert "sro_info" not in sig.parameters and "village_names" not in sig.parameters
+    src = (P(__file__).resolve().parents[1] / "scripts" / "ec_live_experiment.py").read_text(encoding="utf-8")
+    assert "sro_info=sro_info, village_names=" not in src
+    assert "deed_villages=" in src and "sro_id=" in src
