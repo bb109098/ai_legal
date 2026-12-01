@@ -556,3 +556,20 @@ def test_orchestrator_daily_limit_marks_run(monkeypatch, tmp_path):
 def test_default_threshold_is_190():
     assert CF.default_threshold() == 190
     assert CF.ECCountFirstRunner(search_fn=lambda **k: {}).threshold == 190
+
+
+def test_blank_sro_is_not_sent_to_resolver_and_blockers_are_deduped():
+    from ec_engine_orchestrator import ECEngineOrchestrator
+    b = ECEngineOrchestrator.sro_resolution_blocker("")
+    assert b["type"] == "UNKNOWN_SEARCH_SRO"
+    assert b["deed_sro"] == ""
+    assert "blank" in b["reason"].lower() or "Blank" in b["reason"]
+    nine = [dict(b) for _ in range(9)]
+    assert len(ECEngineOrchestrator.dedupe_audit_blockers(nine)) == 1
+    mixed = nine + [ECEngineOrchestrator.sro_resolution_blocker("Unknown Office", 0.1, ["A"])]
+    assert len(ECEngineOrchestrator.dedupe_audit_blockers(mixed)) == 2
+    info, score, top, blocker = ECEngineOrchestrator.resolve_search_sro("")
+    assert info is None
+    assert blocker["type"] == "UNKNOWN_SEARCH_SRO"
+    assert top == []
+

@@ -2377,3 +2377,91 @@ and asserts predecessor offices are not searched.
 Do not hit the portal until the user says go. Do not `--resume_run`
 the 154853 plan. A new 1579 count-first run is still not started in
 this increment.
+
+## 26. 12/2025 Thillai Nagar run: blank search SRO and inconclusive Engine C (1 Dec 2026, Asia/Calcutta)
+
+Offline diagnosis of
+`D:\ai_legal_clean\output\run_20261201_182040_Doc_12_2025_Thillai_Nagar`
+(started 18:20:40 IST, Engine B at 18:22:42 IST). No portal hits in this
+increment. The process started on commit `0f46688` (t92u), before/while
+`eb9b792` was being synced; Engine A/B/C therefore ran the verbatim-SRO
+planner without `portal_confirmed_pr_fetch`.
+
+### 26.1 Root cause
+
+Every document-wise PDF in the chain has a blank `S.R.O /சா.ப.அ:` header.
+The extractor filled `document_metadata.sro_name` from the CLI/app
+`--sro` and tagged it `cli_fallback`. t92u correctly refused to search
+a CLI fallback, so `sros_by_era` was empty, the union query was
+`UQ_01_SRO` with `sro_name: ""`, and all 9 search jobs also had a blank
+SRO (6 PARENT_SURVEY, 2 URBAN_TSLR, 1 MASTER_SRO_BATCH).
+
+Count-first then called the SRO resolver with `''` (score 0.00), fell
+back to the per-job plan, and emitted **9 identical**
+`UNRESOLVED_SRO` blockers (`deed_sro: ''`). The search track paused.
+Hits stayed at 53/100 (no EC window was searched). Engine C then ran
+on a 0-record ledger and issued `HIGH_RISK_DEFECT` / `BROKEN` from
+deed-chain name mismatches as if they were a final title conclusion,
+plus an active-mortgage alert for 1856/2023 that had not been checked
+against any EC.
+
+`engine_a_missing_documents.json` was **not written** (this Engine A
+was pre-t96u). All cited deeds were in fact downloaded, via the older
+mother-SRO cascade for the Joint III parents.
+
+Replaying the current planner offline on this same folder now yields
+`search_sro = Thillai Nagar (22594:1)`, `sro_search_policy =
+current_latest_only`, and union query `UQ_01_Thillai_Nagar`. That is
+the t93u–t96u `portal_confirmed_pr_fetch` path, which this live run
+did not have in memory.
+
+### 26.2 SRO each deed was actually downloaded from
+
+Confirmed from each deed's `01_portal_summary.json` (and
+`03_lineage_resolution.json`):
+
+| Deed | Fetched from | Portal id | Notes |
+|---|---|---|---|
+| **12/2025** (PR/root) | Thillai Nagar | 22594:1 | CLI/app office; official PDF saved |
+| **2064/2024** | Thillai Nagar | 22594:1 | Child SRO |
+| **1856/2023** | Thillai Nagar | 22594:1 | Child SRO |
+| **1858/2015** | Trichi Joint III | 20440:1 | Old Tier-2 mother-SRO cascade (not remarks-only) |
+| **666/2013** | Trichi Joint III | 20440:1 | Child was already Joint III |
+| **1331/1975** | Trichi Joint III | 20440:1 | Same |
+| 1912/1978, 2216/1979, 2217/1979 | Trichi Joint III | 20440:1 | Extra PR citations also fetched |
+
+EC search should use only the current office **Thillai Nagar**; the
+portal includes linked predecessors. A fresh Engine A (post-t93u) that
+retries 1858/2015 only at Thillai Nagar may list it in
+`engine_a_missing_documents.json` unless remarks name Joint III. Prefer
+`--resume_run` on this folder so the already-fetched deeds are reused.
+
+### 26.3 Code changes
+
+- Planner: if the PR fetch confirms the current office, that is the
+  search SRO (`portal_confirmed_pr_fetch` upgrade is also applied when
+  particulars already carry a CLI name). If no sourced search SRO
+  exists, the plan records one `UNKNOWN_SEARCH_SRO` blocker with a
+  clear reason. Jobs may still be planned, but a blank name is not
+  treated as a resolvable office.
+- Orchestrator: never calls `resolve_sro_hierarchy` with `''`. Blank
+  or unresolvable names become one `UNKNOWN_SEARCH_SRO` /
+  `UNRESOLVED_SRO` blocker. Identical blockers are deduped. Subsequent
+  deed fetches also refuse a blank SRO (no silent fallback to 20445:1).
+- Engine C: when coverage is INCOMPLETE and the EC ledger has 0
+  records, the opinion is `INCONCLUSIVE_EC_MISSING` (not
+  `HIGH_RISK_DEFECT`). Published chain status is also
+  `INCONCLUSIVE_EC_MISSING`, not `BROKEN`. Deed-chain name mismatches
+  are kept as unverified observations. A mortgage found only on the
+  deed set is kept but marked `UNVERIFIED_NO_EC_SEARCH`.
+
+### 26.4 Tests, and what not to run yet
+
+Full suite: **326 passed** (was 322). Added a 12/2025-shaped
+portal-confirmed plan test, an UNKNOWN_SEARCH_SRO flag test, blocker
+dedupe / blank-resolver unit tests, and an Engine C empty-ledger
+inconclusive test.
+
+Do not hit the portal until the user says go. The exact resume command
+(Engine A reused; Engine B will search the EC and will use portal hits)
+is in the increment report.

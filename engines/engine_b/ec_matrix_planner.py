@@ -308,15 +308,16 @@ class ECMatrixPlanner:
                 continue
             meta = entry.setdefault("document_metadata", {})
             # Do not override a deed-header SRO; do upgrade CLI fallback / blank.
-            if (reg.get("sro_name") or "").strip() and (meta.get("sro_name_provenance") or "") == "deed_header":
+            if (meta.get("sro_name_provenance") or "") == "deed_header" and (
+                (reg.get("sro_name") or "").strip() or (meta.get("sro_name") or "").strip()
+            ):
                 continue
-            if not (reg.get("sro_name") or "").strip():
-                meta["sro_name"] = sro
-                meta["sro_name_provenance"] = "portal_confirmed_pr_fetch"
-                if sro_id:
-                    meta["sro_id"] = sro_id
-                    reg["sro_id"] = sro_id
-                    entry["sro_id"] = sro_id
+            meta["sro_name"] = sro
+            meta["sro_name_provenance"] = "portal_confirmed_pr_fetch"
+            if sro_id:
+                meta["sro_id"] = sro_id
+                reg["sro_id"] = sro_id
+                entry["sro_id"] = sro_id
 
     @classmethod
     def select_search_sro(cls, sros_by_era: List[Dict[str, Any]], timeline: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1083,11 +1084,28 @@ class ECMatrixPlanner:
 
         # t94u: EC search uses only the current/latest SRO. The portal automatically
         # includes linked predecessor offices; do not add them as separate search SROs.
+        # Never emit a job or union query with a blank sro_name (the resolver treats
+        # '' as unresolved and would pause every track).
         search_sro_info = cls.select_search_sro(sros_by_era, timeline)
-        if search_sro_info and search_sro_info.get("sro_name"):
+        named = str((search_sro_info or {}).get("sro_name") or "").strip()
+        if named:
             search_sro_list = [search_sro_info]
         else:
-            search_sro_list = sros_by_era if sros_by_era else [{"sro_name": "", "first_seen_year": 1975, "last_seen_year": current_year}]
+            search_sro_list = [s for s in (sros_by_era or []) if str(s.get("sro_name") or "").strip()]
+        plan_blockers: List[Dict[str, Any]] = []
+        if not search_sro_list:
+            plan_blockers.append({
+                "type": "UNKNOWN_SEARCH_SRO",
+                "deed_sro": "",
+                "reason": (
+                    "No deed-sourced or portal-confirmed PR SRO is available for the EC search. "
+                    "The document-wise PDF header did not name an office, and the PR fetch did not confirm one. "
+                    "A blank SRO will not be submitted to the portal resolver."
+                ),
+            })
+            # Keep a placeholder so TSLR / survey jobs can still be planned; execution
+            # is blocked by UNKNOWN_SEARCH_SRO and the orchestrator will not resolve ''.
+            search_sro_list = [{"sro_name": "", "first_seen_year": 1975, "last_seen_year": current_year}]
         predecessor_sros_not_searched = [
             s for s in sros_by_era
             if s.get("sro_name") and s.get("sro_name") != (search_sro_info or {}).get("sro_name")
@@ -1368,7 +1386,10 @@ class ECMatrixPlanner:
             },
             "total_search_jobs": len(search_jobs),
             "search_jobs": search_jobs,
-            "union_queries": union_queries
+            "union_queries": union_queries,
+            "audit_blockers": plan_blockers,
         }
+        if plan_blockers:
+            plan["audit_status"] = "INCOMPLETE_UNRESOLVED_PARCEL"
 
         return plan

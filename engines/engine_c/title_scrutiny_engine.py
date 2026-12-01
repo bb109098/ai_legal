@@ -33,11 +33,13 @@ class TitleRiskStatus:
     CLEAR = "CLEAR"
     CONDITIONAL_CLEAR = "CONDITIONAL_CLEAR"
     INCOMPLETE_EC_COVERAGE = "INCOMPLETE_EC_COVERAGE"   # never CLEAR while Engine B coverage is open
+    INCONCLUSIVE_EC_MISSING = "INCONCLUSIVE_EC_MISSING"  # no EC ledger; do not treat deed-chain mismatches as final
     HIGH_RISK_DEFECT = "HIGH_RISK_DEFECT"
 
 class ChainContinuityStatus:
     INTACT = "INTACT"
     BROKEN = "BROKEN"
+    INCONCLUSIVE_EC_MISSING = "INCONCLUSIVE_EC_MISSING"
     JOINT_OWNER_GAP = "JOINT_OWNER_GAP"
     UNVERIFIED_LINK = "UNVERIFIED_LINK"
     BRIDGED_WITH_LEGAL_HEIR = "BRIDGED_WITH_LEGAL_HEIR"
@@ -255,6 +257,8 @@ class TitleScrutinyEngine:
         log("\n[PHASE 2] Link graph & identity trace over the full EC ledger...")
         raw_transactions = master_ledger_data.get("transactions", [])
         log(f"  + Ledger records: {len(raw_transactions)}")
+        coverage_ok_early = coverage["coverage_verdict"] in ("COMPLETE", "COMPLETE_WITHIN_POLICY")
+        ec_search_missing = (not coverage_ok_early) and len(raw_transactions) == 0
 
         tx_lookup: Dict[str, Dict[str, Any]] = {}
         for tx in raw_transactions:
@@ -433,20 +437,33 @@ class TitleScrutinyEngine:
                             requisitions.append(f"Produce the sale certificate / auction confirmation and authority for {succ_id}; verify statutory compliance and possession.")
                     elif acc["any_matched"]:
                         step.update(continuity=ChainContinuityStatus.JOINT_OWNER_GAP, legal_bridge=ChainContinuityStatus.JOINT_OWNER_GAP)
-                        high_risk_reasons.append(f"Joint-owner gap {pred_id} -> {succ_id}: {', '.join(step['unaccounted_predecessor_owners'])} did not execute {succ_id} and no release / heirship / POA is on record (possible partial conveyance).")
+                        _gap_msg = f"Joint-owner gap {pred_id} -> {succ_id}: {', '.join(step['unaccounted_predecessor_owners'])} did not execute {succ_id} and no release / heirship / POA is on record (possible partial conveyance)."
+                        if ec_search_missing:
+                            step["unverified_pending_ec"] = True
+                            conditions.append("Observed on the deed chain (unverified; no EC was searched): " + _gap_msg)
+                        else:
+                            high_risk_reasons.append(_gap_msg)
                         requisitions.append(f"Explain how the share of {', '.join(step['unaccounted_predecessor_owners'])} passed (release deed, heirship, POA) before {succ_id}.")
                     else:
                         step.update(continuity=ChainContinuityStatus.BROKEN, legal_bridge=ChainContinuityStatus.BROKEN)
-                        high_risk_reasons.append(f"Unexplained ownership break {pred_id} -> {succ_id}: executants of {succ_id} are not the owners under {pred_id}.")
+                        _brk_msg = f"Unexplained ownership break {pred_id} -> {succ_id}: executants of {succ_id} are not the owners under {pred_id}."
+                        if ec_search_missing:
+                            step["unverified_pending_ec"] = True
+                            conditions.append("Observed on the deed chain (unverified; no EC was searched): " + _brk_msg)
+                        else:
+                            high_risk_reasons.append(_brk_msg)
             if step_rank.get(step["continuity"], 0) > step_rank.get(worst, 0):
                 worst = step["continuity"]
             chain_continuity_steps.append(step)
-            log(f"  + Link {pred_id} -> {succ_id}: {step['continuity']}")
+            _link_note = (" (observed on deeds; not a final conclusion — no EC was searched)" if ec_search_missing else "")
+            log(f"  + Link {pred_id} -> {succ_id}: {step['continuity']}{_link_note}")
             if pred_id not in tx_lookup:
                 requisitions.append(f"Parent document {pred_id} is cited but not present in the EC ledger / deed set; obtain its certified copy.")
         chain_status = worst if worst not in ("INTACT_WITH_RELEASE",) else ChainContinuityStatus.INTACT
         if chain_status == "UNVERIFIED_LINK":
             chain_status = ChainContinuityStatus.UNVERIFIED_LINK
+        if ec_search_missing:
+            chain_status = ChainContinuityStatus.INCONCLUSIVE_EC_MISSING
 
         # alterations (first-class records)
         alterations: List[Dict[str, Any]] = []
@@ -661,7 +678,16 @@ class TitleScrutinyEngine:
                     if any(c["checks"].get("cites_mortgage") and not c["accepted"] for c in considered):
                         rec["mandatory_requisitions"].append("A receipt / release citing this mortgage exists but failed party / property / extent verification; produce it for review.")
                     active_mortgages.append(rec)
-                    log(f"  [!] ACTIVE MORTGAGE {d_id} in favour of {lender_str}: no verified discharge on the EC")
+                    if ec_search_missing:
+                        rec["ec_unverified"] = True
+                        rec["status"] = "UNVERIFIED_NO_EC_SEARCH"
+                        rec["verification_note"] = "Unverified because no EC was searched; this alert is from the deed set only."
+                        rec["mandatory_requisitions"] = [
+                            "EC was not searched; this mortgage has not been verified against a 1975–present EC."
+                        ] + list(rec.get("mandatory_requisitions") or [])
+                        log(f"  [!] MORTGAGE {d_id} in favour of {lender_str}: observed on the deed set; UNVERIFIED (no EC was searched)")
+                    else:
+                        log(f"  [!] ACTIVE MORTGAGE {d_id} in favour of {lender_str}: no verified discharge on the EC")
             elif cat in ("LEASE", "COURT_ORDER"):
                 text = (T.normalize_text(cls._tx_nature(tx)) + " " + cls._tx_text(tx)).lower()
                 is_release = cat == "COURT_ORDER" and re.search(r'release|rais|withdraw|lifted|விடுவி|நீக்க', text)
@@ -772,7 +798,17 @@ class TitleScrutinyEngine:
         last_link = (chain_continuity_steps[-1]["continuity"] if chain_continuity_steps else "NO_PARENT_CITED")
         chain_txt = f"Title chain {' -> '.join(full_title_chain)} ({chain_status})"
 
-        if high_risk_reasons:
+        if ec_search_missing:
+            overall_title_risk = TitleRiskStatus.INCONCLUSIVE_EC_MISSING
+            head = (
+                "INCONCLUSIVE — EC WAS NOT SEARCHED (0 ledger records). "
+                "Deed-chain ownership breaks or joint-owner gaps are observations only, not a final title conclusion. "
+                + ((qualifications[0] + " ") if qualifications else "")
+                + ((" ".join(conditions) + " ") if conditions else "")
+            )
+            if any(m.get("encumbrance_type") == "MORTGAGE" for m in active_mortgages):
+                head += "Mortgage alerts are unverified because no EC was searched."
+        elif high_risk_reasons:
             overall_title_risk = TitleRiskStatus.HIGH_RISK_DEFECT
             head = "HIGH RISK / DEFECTIVE TITLE. " + " ".join(high_risk_reasons)
         elif not coverage_ok:
@@ -1041,7 +1077,11 @@ class TitleScrutinyEngine:
         risk_status = audit["overall_title_risk"]
 
         risk_badge_class = "badge-success" if risk_status == TitleRiskStatus.CLEAR else (
-            "badge-warning" if risk_status in (TitleRiskStatus.CONDITIONAL_CLEAR, TitleRiskStatus.INCOMPLETE_EC_COVERAGE) else "badge-danger"
+            "badge-warning" if risk_status in (
+                TitleRiskStatus.CONDITIONAL_CLEAR,
+                TitleRiskStatus.INCOMPLETE_EC_COVERAGE,
+                TitleRiskStatus.INCONCLUSIVE_EC_MISSING,
+            ) else "badge-danger"
         )
 
         # Build Flowchart Steps

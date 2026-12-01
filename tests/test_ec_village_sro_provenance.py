@@ -59,7 +59,9 @@ def test_1579_villages_are_deed_backed_and_cli_sro_is_unsourced():
     uns = env["unsourced_sros"]
     assert uns and all(u["flag"] == "UNSOURCED_SRO" and u["name"] == "Trichy Joint 1" for u in uns)
     assert {u["document_id"] for u in uns} >= {"1579/2021", "2776/1983"}
-    assert plan["union_queries"][0]["sro_name"] == ""
+    uqs = plan["union_queries"]
+    assert not uqs or uqs[0]["sro_name"] == ""
+    assert any(b.get("type") == "UNKNOWN_SEARCH_SRO" for b in (plan.get("audit_blockers") or []))
 
 
 def test_sro_on_parent_deed_is_kept_and_not_inherited_onto_a_blank_deed():
@@ -138,3 +140,52 @@ def test_plan_passes_through_engine_a_missing_documents(tmp_path):
     assert plan["missing_documents"][0]["document_id"] == "1858/2015"
     assert plan["missing_documents"][0]["hint"] == "possible SRO split; check in full EC"
     assert plan["union_queries"][0]["missing_documents"][0]["reason"] == "NOT_GENERATED_INTERNALLY"
+
+
+def test_12_2025_cli_fallback_pr_fetch_becomes_thillai_nagar_search_sro(tmp_path):
+    """Live 12/2025 run shape: blank deed header, CLI fallback, PR PDF saved at Thillai Nagar."""
+    import json
+    run = tmp_path / "run_12_2025"
+    root = run / "deeds" / "01_Root_Doc_12_2025"
+    root.mkdir(parents=True)
+    entry = _deed(
+        "12/2025", "", "WARD D (NEW WARD M )", "136/1",
+        raw_text="S.R.O /சா.ப.அ: Date / நாள்: 01-Dec-2026",
+        meta_sro="Thillai Nagar", meta_prov="cli_fallback",
+    )
+    (root / "02_pdf_detailed_extraction.json").write_text(
+        json.dumps({"success": True, "entries": [entry], "document_metadata": {
+            "sro_name": "Thillai Nagar", "sro_name_provenance": "cli_fallback",
+        }}), encoding="utf-8")
+    (root / "01_portal_summary.json").write_text(json.dumps({
+        "success": True, "doc_no": "12", "year": "2025",
+        "sro_name": "Thillai Nagar", "sro_id": "22594:1",
+        "official_pdf_saved": str(root / "Deed_12_2025.pdf"),
+        "total_records_found": 1,
+    }), encoding="utf-8")
+    (root / "Deed_12_2025.pdf").write_bytes(b"%PDF-1.4\n")
+    plan = ECMatrixPlanner.plan_from_engine_a_run(str(run))
+    env = plan["harvested_envelope"]
+    assert env["search_sro"]["sro_name"] == "Thillai Nagar"
+    assert env["sro_search_policy"] == "current_latest_only"
+    assert plan["union_queries"] and plan["union_queries"][0]["sro_name"] == "Thillai Nagar"
+    assert plan["search_jobs"]
+    assert all(j.get("sro_name") == "Thillai Nagar" for j in plan["search_jobs"])
+    assert not any(b.get("type") in ("UNKNOWN_SEARCH_SRO", "UNRESOLVED_SRO") and b.get("deed_sro") == ""
+                   for b in (plan.get("audit_blockers") or []))
+
+
+def test_unsourced_cli_sro_flags_unknown_search_sro():
+    """Without a portal-confirmed PR fetch, flag the search office as unknown (do not treat CLI fallback as sourced)."""
+    d = _deed(
+        "12/2025", "", "WARD D (NEW WARD M )", "136",
+        raw_text="S.R.O /சா.ப.அ: Date / நாள்: 01-Dec-2026",
+        meta_sro="Thillai Nagar", meta_prov="cli_fallback",
+    )
+    plan = ECMatrixPlanner.plan_from_deeds([d])
+    blockers = plan.get("audit_blockers") or []
+    assert any(b.get("type") == "UNKNOWN_SEARCH_SRO" for b in blockers)
+    assert (plan.get("harvested_envelope") or {}).get("search_sro", {}).get("sro_name") in ("", None)
+    # Jobs may be planned, but every SRO on them is blank and must not be resolved.
+    assert all(not (j.get("sro_name") or "").strip() for j in plan["search_jobs"])
+

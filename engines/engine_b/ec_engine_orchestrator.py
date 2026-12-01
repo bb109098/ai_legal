@@ -121,6 +121,65 @@ class ECEngineOrchestrator:
     WINDOW_TRANSIENT_BACKOFF_S = 20
 
     @staticmethod
+    def dedupe_audit_blockers(blockers: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Collapse identical audit blockers (e.g. nine copies of a blank UNRESOLVED_SRO)."""
+        out: List[Dict[str, Any]] = []
+        seen = set()
+        for b in blockers or []:
+            if not isinstance(b, dict):
+                out.append(b)
+                continue
+            key = json.dumps(b, sort_keys=True, default=str, ensure_ascii=False)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(b)
+        return out
+
+    @staticmethod
+    def sro_resolution_blocker(sro_name: str, score: float = 0.0, top_3: Optional[List[Any]] = None) -> Dict[str, Any]:
+        """One clear blocker for a missing or unresolvable SRO. Blank names are not 'unresolved in the hierarchy'."""
+        name = str(sro_name or "").strip()
+        if not name:
+            return {
+                "type": "UNKNOWN_SEARCH_SRO",
+                "deed_sro": "",
+                "confidence_score": 0.0,
+                "top_3_candidates": [],
+                "reason": (
+                    "Blank SRO was not submitted to the portal resolver. "
+                    "Use the current/latest office confirmed by the PR deed fetch, or record that the SRO is unknown."
+                ),
+            }
+        return {
+            "type": "UNRESOLVED_SRO",
+            "deed_sro": name,
+            "confidence_score": score,
+            "top_3_candidates": list(top_3 or []),
+        }
+
+    @classmethod
+    def resolve_search_sro(cls, sro_name: str, log=None):
+        """Resolve a job/query SRO. Never calls the hierarchy resolver with a blank name.
+
+        Returns (sro_info, score, top_3, blocker_or_None).
+        """
+        name = str(sro_name or "").strip()
+        if not name:
+            if log:
+                log("  [!] No SRO name on this query/job; not calling the SRO resolver with a blank string.")
+            return None, 0.0, [], cls.sro_resolution_blocker("")
+        result = ECPortalClient.resolve_sro_hierarchy(name, return_details=True)
+        if isinstance(result, tuple) and len(result) == 3:
+            info, score, top = result
+        else:
+            info, score, top = result, 0.0, []
+        if not info:
+            return None, score, top, cls.sro_resolution_blocker(name, score, top)
+        return info, score, top, None
+
+
+    @staticmethod
     def classify_window_result(res: Optional[Dict[str, Any]], reason: str = "") -> Dict[str, Any]:
         """
         Deterministic verdict for one portal search window.
@@ -240,7 +299,7 @@ class ECEngineOrchestrator:
         log("\n[STAGE 2] Executing Live Search Matrix & Adaptive Date Windows on TNREGINET...")
         collected_pdf_paths = []
         collected_survey_records = []
-        audit_blockers = []
+        audit_blockers = list(plan.get("audit_blockers") or [])
 
         # Collect existing official PDFs from Engine A as baseline
         existing_pdfs = glob.glob(os.path.join(engine_a_run_dir, "deeds", "**", "*.pdf"), recursive=True)
@@ -725,9 +784,10 @@ class ECEngineOrchestrator:
                     f"(planner emitted {len(plan.get('union_queries') or [])}; extras are new villages/surveys/SROs)")
 
             for uq in union_to_run:
-                sro_info_q, sro_score_q, sro_top_q = ECPortalClient.resolve_sro_hierarchy(uq["sro_name"], return_details=True)
+                sro_info_q, sro_score_q, sro_top_q, sro_blocker_q = ECEngineOrchestrator.resolve_search_sro(uq.get("sro_name"), log=log)
                 if not sro_info_q:
-                    log(f"  [!] Count-first: unresolved SRO '{uq['sro_name']}' (score {sro_score_q:.2f}); falling back to per-job plan.")
+                    audit_blockers.append(sro_blocker_q)
+                    log(f"  [!] Count-first: unresolved SRO '{uq.get('sro_name')}' (score {sro_score_q:.2f}); falling back to per-job plan.")
                     continue
                 if EngineACore.DAILY_LIMIT_HIT:
                     _job_skipped({"job_id": uq["query_id"], "date_start": uq["date_start"], "date_end": uq["date_end"]}, "PORTAL_DAILY_LIMIT")
@@ -843,24 +903,29 @@ class ECEngineOrchestrator:
             if EngineACore.DAILY_LIMIT_HIT:
                 _job_skipped(job, "PORTAL_DAILY_LIMIT")
                 continue
-            sro_info, sro_score, sro_top_3 = ECPortalClient.resolve_sro_hierarchy(job["sro_name"], return_details=True)
+            sro_info, sro_score, sro_top_3, sro_blocker = ECEngineOrchestrator.resolve_search_sro(job.get("sro_name"), log=log)
             if not sro_info:
+                already = any(
+                    isinstance(b, dict)
+                    and b.get("type") == sro_blocker.get("type")
+                    and b.get("deed_sro") == sro_blocker.get("deed_sro")
+                    for b in audit_blockers
+                )
+                if already:
+                    continue
                 log("\n" + "=" * 76)
-                log("CRITICAL AUDIT BLOCKER: UNRESOLVED SRO")
+                log("CRITICAL AUDIT BLOCKER: " + sro_blocker["type"])
                 log("=" * 76)
-                log(f"  Deed SRO Query: '{job['sro_name']}'")
+                log(f"  Deed SRO Query: '{job.get('sro_name') or ''}'")
+                if sro_blocker.get("reason"):
+                    log(f"  Reason: {sro_blocker['reason']}")
                 log(f"  Confidence Score: {sro_score:.2f} (< 0.80)")
                 log("  Top 3 Closest Candidate Suggestions in 575+ SRO Hierarchy:")
                 for c_idx, c_name in enumerate(sro_top_3, 1):
                     log(f"    {c_idx}. '{c_name}'")
                 log("  ACTION REQUIRED: Pausing search track to prevent false clean title opinion.")
                 log("=" * 76 + "\n")
-                audit_blockers.append({
-                    "type": "UNRESOLVED_SRO",
-                    "deed_sro": job["sro_name"],
-                    "confidence_score": sro_score,
-                    "top_3_candidates": sro_top_3
-                })
+                audit_blockers.append(sro_blocker)
                 continue
 
             if track == "MASTER_SRO_BATCH":
@@ -1054,9 +1119,17 @@ class ECEngineOrchestrator:
                 log(f"  [!] PORTAL_DAILY_LIMIT: subsequent deed {d_id} not fetched.")
                 audit_blockers.append({"type": "SUBSEQUENT_DEED_NOT_FETCHED", "document_id": d_id, "reason": "PORTAL_DAILY_LIMIT"})
                 continue
+            if not str(s_name or "").strip():
+                audit_blockers.append(ECEngineOrchestrator.sro_resolution_blocker(""))
+                log(f"  [!] Subsequent deed {d_id} has no SRO; not calling the resolver with a blank name.")
+                continue
             sro_info = ECPortalClient.resolve_sro_hierarchy(s_name)
-            sro_id = sro_info["sro_id"] if sro_info else "20445:1"
-            sro_name = sro_info["sro_name"] if sro_info else s_name
+            if not sro_info:
+                audit_blockers.append(ECEngineOrchestrator.sro_resolution_blocker(s_name))
+                log(f"  [!] Subsequent deed {d_id}: could not resolve SRO '{s_name}'.")
+                continue
+            sro_id = sro_info["sro_id"]
+            sro_name = sro_info["sro_name"]
             
             sub_folder_name = f"{idx:02d}_Subsequent_Doc_{d_no}_{yr}"
             sub_folder = os.path.join(deeds_dir, sub_folder_name)
@@ -1205,10 +1278,12 @@ class ECEngineOrchestrator:
         log("\n[STAGE 3] Reconciling All EC PDFs into Master Property Ledger (1975-2026)...")
         
         # Save final audit status in plan
+        audit_blockers = ECEngineOrchestrator.dedupe_audit_blockers(audit_blockers)
         if EngineACore.DAILY_LIMIT_HIT:
             audit_status = "PORTAL_DAILY_LIMIT"
             audit_blockers.append({"type": "PORTAL_DAILY_LIMIT", "reason": "TNREGINET 'Maximum Limit of 100 request' page; "
                                    "remaining searches were not run. Not evidence of no records - rerun with --resume_run."})
+            audit_blockers = ECEngineOrchestrator.dedupe_audit_blockers(audit_blockers)
         else:
             audit_status = "INCOMPLETE_UNRESOLVED_PARCEL" if audit_blockers else "VERIFIED_EXHAUSTIVE"
         plan["audit_status"] = audit_status

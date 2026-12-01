@@ -326,3 +326,30 @@ def test_normalize_text_is_idempotent_on_standard_tamil():
     std = "வெங்கட்ராமன் பேங்க்"
     assert T.normalize_text(std) == std
     assert T.normalize_text(T.normalize_text("ெவங்கட்ராமன்")) == "வெங்கட்ராமன்"
+
+
+def test_incomplete_coverage_with_empty_ledger_is_inconclusive_not_high_risk(tmp_path):
+    """Deed-chain name mismatches must not be a final HIGH_RISK_DEFECT / BROKEN opinion when no EC was searched."""
+    parent = ent("1331/1975", "Sale", ["Raman"], ["Lakshmi"], date="10-Mar-1975", plot="", survey="171/5", sqft=2000)
+    mid = ent("1856/2023", "Deposit of Title Deeds", ["Kumar"], ["Test Finance Bank"], pr=["1331/1975"],
+              date="01-Jul-2023", plot="8", survey="136", sqft=457.5)
+    root = ent("12/2025", "Sale", ["Sita"], ["Bala"], pr=["1856/2023"], date="05-Jan-2025",
+               plot="8", survey="136", sqft=457.5)
+    blockers = [{"type": "UNKNOWN_SEARCH_SRO", "deed_sro": "", "reason": "blank SRO"}]
+    run = write_run(tmp_path, [root, mid, parent], [], "12/2025",
+                    audit_status="INCOMPLETE_UNRESOLVED_PARCEL", blockers=blockers,
+                    windows=[])
+    a = scrut(run)["title_scrutiny_audit"]
+    assert a["overall_title_risk"] == TitleRiskStatus.INCONCLUSIVE_EC_MISSING
+    assert a["chain_continuity_status"] == ChainContinuityStatus.INCONCLUSIVE_EC_MISSING
+    assert a["coverage_assessment"]["coverage_verdict"] == "INCOMPLETE"
+    summary = a["legal_opinion_summary"]
+    assert "INCONCLUSIVE" in summary
+    assert "HIGH RISK / DEFECTIVE TITLE" not in summary
+    # Mortgage from the deed set is kept but marked unverified.
+    mort = [m for m in a["active_encumbrances"] if m.get("encumbrance_type") == "MORTGAGE"]
+    assert mort and mort[0]["mortgage_document_id"] == "1856/2023"
+    assert mort[0]["status"] == "UNVERIFIED_NO_EC_SEARCH"
+    assert mort[0].get("ec_unverified") is True
+    assert "no EC was searched" in (mort[0].get("verification_note") or "").lower() or "unverified" in summary.lower()
+
