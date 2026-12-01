@@ -28,6 +28,7 @@ ACK_PHRASE = "PDF has been generated successfully"
 ACK_MISSING = "ACK_MISSING"
 PORTAL_ERROR_AT_GENERATE = "PORTAL_ERROR_AT_GENERATE"
 PORTAL_ERROR_AT_DOWNLOAD = "PORTAL_ERROR_AT_DOWNLOAD"
+ACK_COUNT_MISMATCH = "ACK_COUNT_MISMATCH"
 
 # Hidden / query keys whose VALUES must never be saved.
 _SECRET_KEY_RE = re.compile(
@@ -85,6 +86,50 @@ def visible_text(html: str) -> str:
     text = re.sub(r"(?s)<[^>]+>", " ", text)
     text = html_lib.unescape(text)
     return " ".join(text.split())
+
+
+
+# Record-count hints on the generate acknowledgement, hidden fields, or an error phrase.
+_COUNT_NO_RECORDS_ATTR_RE = re.compile(
+    r"""(?is)<(?:input|select|textarea)\b[^>]*\bname\s*=\s*['"]countNoRecords['"][^>]*\bvalue\s*=\s*['"](\d+)['"]"""
+)
+_COUNT_NO_RECORDS_VAL_THEN_NAME_RE = re.compile(
+    r"""(?is)<(?:input|select|textarea)\b[^>]*\bvalue\s*=\s*['"](\d+)['"][^>]*\bname\s*=\s*['"]countNoRecords['"]"""
+)
+_EC_NO_OF_RECORDS_RE = re.compile(r"(?i)No\.?\s*Of\s*Records\s*:+\s*(\d+)")
+
+
+def parse_generated_record_count(html: str) -> Optional[int]:
+    """Best-effort record count from a generate (step-1) page or similar HTML.
+
+    Official acknowledgements often have no visible count. When a count is
+    present (hidden countNoRecords, or 'EC No Of Records:: N'), return it so
+    the caller can abort a download that would print the wrong window.
+    """
+    text = html or ""
+    for rx in (_COUNT_NO_RECORDS_ATTR_RE, _COUNT_NO_RECORDS_VAL_THEN_NAME_RE, _EC_NO_OF_RECORDS_RE):
+        m = rx.search(text)
+        if m:
+            try:
+                return int(m.group(1))
+            except (TypeError, ValueError):
+                continue
+    vis = visible_text(text)
+    m = _EC_NO_OF_RECORDS_RE.search(vis)
+    if m:
+        try:
+            return int(m.group(1))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def counts_disagree(got: Optional[int], expected: Optional[int]) -> bool:
+    """True when both values are integers and they are not equal."""
+    try:
+        return got is not None and expected is not None and int(got) != int(expected)
+    except (TypeError, ValueError):
+        return False
 
 
 def is_acknowledgement_html(html: str) -> bool:

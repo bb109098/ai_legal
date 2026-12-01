@@ -90,30 +90,36 @@ _SEARCH_KW = dict(auth_token="t", csrf_token="c", captcha_code="x",
 
 
 def test_error_page_is_transient_retried_same_window_never_split(tmp_path, monkeypatch):
-    """Single-day window: the error page still says 206. That must NOT become an overflow."""
+    """Single-day window: the error page still says 206. That must NOT become an overflow.
+
+    When the error-page count disagrees with the window/HTML count, we abort
+    without further downloads so we do not spend hits reprinting the wrong set.
+    """
     monkeypatch.setattr(portal_mod.time, "sleep", lambda s: None)
     with open(ERROR_PDF, "rb") as f:
         sess = _FakeSession(f.read(), html_count=3)
     out = tmp_path / "EC_JOB_03.pdf"
     res = ECPortalClient.execute_ec_search(session=sess, output_pdf_path=str(out), **_SEARCH_KW)
     assert res["split_needed"] is False and res["overflow"] is False
-    assert res["transient"] is True and res["success"] is False
-    assert res["pdf_status"] == "PORTAL_ERROR_AT_DOWNLOAD"
+    assert res["success"] is False
+    assert res["pdf_status"] == "ACK_COUNT_MISMATCH"
+    assert res["transient"] is False
     assert res["portal_record_count"] == 3          # HTML count, never the 206 from the error page
-    assert sess.gets == ECPortalClient.PRINT_MAX_ATTEMPTS
+    assert sess.gets == 1  # no retry after a count mismatch
     assert not out.exists()
     v = ECEngineOrchestrator.classify_window_result(res)
-    assert v["outcome"] == "FAILED" and "PORTAL_ERROR_AT_DOWNLOAD" in v["reason"]
+    assert v["outcome"] == "FAILED" and "ACK_COUNT_MISMATCH" in v["reason"]
 
 
 def test_error_page_then_real_certificate_on_retry_is_saved(tmp_path, monkeypatch):
+    """A count-less transient error page may be retried; a mismatched count may not."""
     monkeypatch.setattr(portal_mod.time, "sleep", lambda s: None)
     good = _cert_pdf(tmp_path / "good.pdf", ["Certificate of Encumbrance on Property","S.R.O /சா.ப.அ: Trichy Joint 1 Date / நாள்: 12-Nov-2026","Village /கிராமம்:K-Abishekapuram Survey Details /சர்ேவ விவரம்: 173/2","Search Period /தேடுதல் காலம்: 22-Aug-1975 To 22-Aug-1975","Number of Entries: 3"])
-    with open(ERROR_PDF, "rb") as f:
-        err = f.read()
+    err_path = _cert_pdf(tmp_path / "err.pdf", ["Please try after sometime"])
+    err = open(err_path, "rb").read()
     sess = _FakeSession(open(good, "rb").read(), html_count=3, error_bytes=err, bad_prints=0)
     sess.bad_prints = 0
-    # first two prints error, third succeeds
+    # first two prints error (no record-count), third succeeds
     seq = [err, err, open(good, "rb").read()]
     sess.get = lambda url, **kw: _Resp(content=seq.pop(0))
     out = tmp_path / "EC_ok.pdf"

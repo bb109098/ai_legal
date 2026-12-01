@@ -18,6 +18,9 @@ from ec_print_download import (
     save_sanitized_html,
     step1_debug_paths,
     visible_text,
+    parse_generated_record_count,
+    counts_disagree,
+    ACK_COUNT_MISMATCH,
 )
 
 
@@ -150,3 +153,14 @@ def test_expand_village_variants_restores_parenthetical_and_hyphen():
     assert "East" not in east
     assert not any(v.startswith("WARD .") or v.startswith("Ward .") for v in east)
 
+
+
+def test_parse_generated_record_count_and_disagree():
+    hidden = '<input type="hidden" name="countNoRecords" value="606">'
+    assert parse_generated_record_count(hidden) == 606
+    phrase = "Please try after sometime EC No Of Records:: 90"
+    assert parse_generated_record_count(phrase) == 90
+    assert parse_generated_record_count(ACK_HTML) is None
+    assert counts_disagree(606, 90) is True
+    assert counts_disagree(None, 90) is False
+    assert ACK_COUNT_MISMATCH == "ACK_COUNT_MISMATCH"

@@ -42,6 +42,62 @@ class ECMatrixPlanner:
     # Portal constraint: at most 3 VILLAGES per EC search; survey rows per search are unlimited.
     MAX_VILLAGES_PER_QUERY = 3
 
+
+    @staticmethod
+    def survey_snippet(raw_text: str, survey: str, subdivision: str = "", radius: int = 48) -> str:
+        """Short verbatim excerpt around a survey token; empty if there is no text."""
+        text = " ".join(str(raw_text or "").split())
+        if not text:
+            return ""
+        token = f"{survey}/{subdivision}" if subdivision else str(survey)
+        lower = text.lower()
+        needle = token.lower()
+        idx = lower.find(needle)
+        if idx < 0:
+            idx = lower.find(str(survey).lower())
+            needle = str(survey).lower()
+        if idx < 0:
+            return text[:120]
+        start = max(0, idx - radius)
+        end = min(len(text), idx + len(needle) + radius)
+        prefix = "..." if start else ""
+        suffix = "..." if end < len(text) else ""
+        return prefix + text[start:end] + suffix
+
+    @classmethod
+    def note_survey_source(cls, bucket, survey, sub, *, document_id, document_role, source_field, raw_text):
+        """Record one verbatim deed citation for a (survey, subdivision) search row."""
+        survey, sub = str(survey or "").strip(), str(sub or "").strip()
+        if not survey or bucket is None:
+            return
+        rec = {
+            "document_id": document_id or "",
+            "document_role": document_role or "",
+            "source_field": source_field or "",
+            "snippet": cls.survey_snippet(raw_text, survey, sub),
+        }
+        srcs = bucket.setdefault((survey, sub), [])
+        if rec not in srcs:
+            srcs.append(rec)
+
+    @staticmethod
+    def survey_meta_from_sources(source_map, pairs=None):
+        """Build survey_meta for harvested pairs only (no hierarchy expansion)."""
+        keys = list(pairs) if pairs is not None else list(source_map.keys())
+        # stable order
+        keys = sorted({(str(a).strip(), str(b).strip()) for a, b in keys}, key=lambda p: (p[0], p[1]))
+        meta = []
+        for survey, sub in keys:
+            meta.append({
+                "survey": survey,
+                "subdivision": sub,
+                "pair": [survey, sub],
+                "scope": "FROM_DEED",
+                "provenance": "from_deed",
+                "sources": list((source_map or {}).get((survey, sub), [])),
+            })
+        return meta
+
     @classmethod
     def parse_bare_survey_numbers(cls, text: Any, exclude: Optional[Set[str]] = None) -> List[str]:
         """
@@ -421,6 +477,7 @@ class ECMatrixPlanner:
         parent_surveys = set()
         layout_surveys = set()
         bare_surveys = set()  # (survey_no, "") from schedule survey fields with no subdivision
+        survey_sources = {}  # (survey, sub) -> list of deed citations (verbatim only)
         tslr_entries = []
         plot_numbers = set()
         flat_numbers = set()
@@ -517,11 +574,33 @@ class ECMatrixPlanner:
                 if sched.get("survey_subdivision_raw"):
                     bare_src.append(sched["survey_subdivision_raw"])
                 paired_nos = {str(a).strip() for a, b in deed_surveys if str(b).strip()}
+                doc_id_b = item.get("document_id") or (d.get("registration_particulars") or {}).get("document_id") or ""
+                doc_role_b = "root" if is_root_deed else "parent"
                 for b_txt in bare_src:
                     for b_no in cls.parse_bare_survey_numbers(b_txt, exclude=ts_excl | paired_nos):
                         bare_surveys.add((b_no, ""))
+                        cls.note_survey_source(
+                            survey_sources, b_no, "",
+                            document_id=doc_id_b, document_role=doc_role_b,
+                            source_field="schedules[].survey_number.bare",
+                            raw_text=b_txt,
+                        )
 
                 # Deduplicate clean (survey, subdivision) pairs
+                doc_id = item.get("document_id") or (d.get("registration_particulars") or {}).get("document_id") or ""
+                doc_role = "root" if is_root_deed else "parent"
+                sched_raw_bits = []
+                if isinstance(sur_obj, dict) and sur_obj.get("raw"):
+                    sched_raw_bits.append(str(sur_obj["raw"]))
+                elif isinstance(sur_obj, str) and sur_obj.strip():
+                    sched_raw_bits.append(sur_obj)
+                if sched.get("survey_subdivision_raw"):
+                    sched_raw_bits.append(str(sched["survey_subdivision_raw"]))
+                table_sv = ((sched.get("raw_table_properties") or {}).get("Survey No./புல எண்")
+                            or (sched.get("raw_table_properties") or {}).get("Survey No.") or "")
+                if table_sv:
+                    sched_raw_bits.append(str(table_sv))
+                pair_raw = " | ".join(x for x in sched_raw_bits if x)
                 for s_no, sub_no in deed_surveys:
                     s_no = str(s_no).strip()
                     sub_no = str(sub_no).strip()
@@ -538,12 +617,24 @@ class ECMatrixPlanner:
                                 earliest_subdivision_year = min(earliest_subdivision_year, yr)
                             else:
                                 parent_surveys.add((sp_s, sp_sub))
+                            cls.note_survey_source(
+                                survey_sources, sp_s, sp_sub,
+                                document_id=doc_id, document_role=doc_role,
+                                source_field="schedules[].survey_number",
+                                raw_text=pair_raw or f"{sp_s}/{sp_sub}",
+                            )
                     else:
                         if is_root_deed:
                             primary_surveys.add((s_no, sub_no))
                             earliest_subdivision_year = min(earliest_subdivision_year, yr)
                         else:
                             parent_surveys.add((s_no, sub_no))
+                        cls.note_survey_source(
+                            survey_sources, s_no, sub_no,
+                            document_id=doc_id, document_role=doc_role,
+                            source_field="schedules[].survey_number",
+                            raw_text=pair_raw or f"{s_no}/{sub_no}",
+                        )
 
                 # Plot & Flat
                 p_no = sched.get("plot_no", "").strip()
@@ -609,6 +700,13 @@ class ECMatrixPlanner:
                         raw_s_list = layout_m.group(1)
                         for ls_s, ls_sub in cls.parse_survey_subdivision_string(raw_s_list):
                             layout_surveys.add((ls_s, ls_sub))
+                            cls.note_survey_source(
+                                survey_sources, ls_s, ls_sub,
+                                document_id=item.get('document_id') or '',
+                                document_role='root' if is_root_deed else 'parent',
+                                source_field='layout_survey',
+                                raw_text=f'{ls_s}/{ls_sub}' if ls_sub else str(ls_s),
+                            )
 
         # 3. Construct the Search Jobs
         search_jobs = []
@@ -849,34 +947,22 @@ class ECMatrixPlanner:
         # villages go into ONE query per SRO, 01-Jan-1975 to today. The orchestrator counts it first
         # and halves the period only while the count exceeds the record threshold. Villages are
         # grouped 3 per query later (after portal village matching).
+        # Search rows are ONLY survey/subdivision pairs that appear verbatim on a
+        # harvested deed. Do not invent ancestors (173/2H must not add 173/2 or 173
+        # unless those strings themselves appear on a deed).
         harvested_pairs = sorted(set(primary_surveys) | set(parent_surveys) | set(layout_surveys) | set(bare_surveys))
-        try:
-            from ec_survey_hierarchy import annotate_survey_hierarchy, PROVENANCE_HIERARCHY, SCOPE_BROADER_PARENT
-        except ImportError:
-            from engines.engine_b.ec_survey_hierarchy import (  # type: ignore
-                annotate_survey_hierarchy, PROVENANCE_HIERARCHY, SCOPE_BROADER_PARENT,
-            )
-        survey_meta = annotate_survey_hierarchy(harvested_pairs)
-        union_pairs = [(m["survey"], m["subdivision"]) for m in survey_meta]
-        hierarchy_expanded = [m for m in survey_meta if m.get("provenance") == PROVENANCE_HIERARCHY]
+        survey_meta = cls.survey_meta_from_sources(survey_sources, harvested_pairs)
+        union_pairs = list(harvested_pairs)
+        hierarchy_expanded = []  # disabled for search rows; kept empty for plan compatibility
         union_queries = []
         if union_pairs:
             for uq_idx, sro_info in enumerate(sros_by_era if sros_by_era else [{"sro_name": "", "first_seen_year": 1975, "last_seen_year": current_year}], start=1):
                 sro_name = sro_info["sro_name"]
-                n_broader = len(hierarchy_expanded)
                 rationale = (
-                    f"Count-first combined search: every deed-reflected survey and village "
-                    f"in {sro_name or 'the SRO'}, {cls.SYSTEM_START_DATE} to {current_date_str}."
+                    f"Count-first combined search: every verbatim deed survey and village "
+                    f"in {sro_name or 'the SRO'}, {cls.SYSTEM_START_DATE} to {current_date_str}. "
+                    f"Hierarchy expansion is not applied to search rows."
                 )
-                if n_broader:
-                    shown = ", ".join(
-                        (f"{m['survey']}/{m['subdivision']}" if m["subdivision"] else m["survey"])
-                        for m in hierarchy_expanded
-                    )
-                    rationale += (
-                        f" Also includes {n_broader} parent survey level(s) added by hierarchy "
-                        f"expansion (scope={SCOPE_BROADER_PARENT}): {shown}."
-                    )
                 union_queries.append({
                     "query_id": f"UQ_{uq_idx:02d}_{sro_name.replace(' ', '_') or 'SRO'}",
                     "track": "COUNT_FIRST_UNION",

@@ -168,12 +168,13 @@ def identify_ec_pdf(
     """
     Returns {ok, reason, header, serials, mismatches}.
     ok is True only when the file is an authentic-looking EC whose header
-    matches the requested window and whose unique-serial count equals the
-    portal count when one is provided. Property-row (schedule) counts are
-    reported as a diagnostic only — they are not the identity invariant
-    (Q8 did not hold on every available certificate; see investigation log
-    §17). A COUNT mismatch has no tolerance. Empty Search Period on some
-    genuine certificates is not a date mismatch.
+    matches the requested window and, when a portal count is provided, that
+    count equals the PDF's property-row (schedule) count OR its unique-serial
+    count (or the in-window versions of either). The same deed can appear
+    once per survey row, so unique serials may be lower than the portal
+    count while property rows still match. A COUNT mismatch has no
+    tolerance. Empty Search Period on some genuine certificates is not a
+    date mismatch.
     """
     mismatches: List[str] = []
     try:
@@ -202,10 +203,9 @@ def identify_ec_pdf(
             mismatches.append("DATE_RANGE")
 
     serials = count_pdf_serials(pdf_path)
-    # Keep MISMATCH: identity uses unique serials vs portal count. Do not pass
-    # a window just because property_rows happen to equal countNoRecords.
-    # When a window is given, compare *in-window* unique serials to the portal
-    # count (Job 05: 23 in-window + 19 later extras still matches count 23).
+    # COUNT passes when the portal count equals property rows OR unique
+    # serials (or the in-window versions of either). A deed listed once per
+    # survey row inflates property_rows relative to unique serials.
     window_counts = None
     if date_start and date_end:
         try:
@@ -214,12 +214,16 @@ def identify_ec_pdf(
         except Exception:
             window_counts = None
     if portal_count is not None and serials is not None:
-        unique = serials.get("unique")
-        in_win = None
-        if isinstance(window_counts, dict) and isinstance(window_counts.get("in_window_unique"), int):
-            in_win = window_counts["in_window_unique"]
-        compare = in_win if in_win is not None else unique
-        if not isinstance(compare, int) or compare != portal_count:
+        candidates = [
+            serials.get("unique"),
+            serials.get("property_rows"),
+        ]
+        if isinstance(window_counts, dict):
+            for key in ("in_window_unique", "in_window_property_rows", "in_window_rows"):
+                val = window_counts.get(key)
+                if isinstance(val, int):
+                    candidates.append(val)
+        if not any(isinstance(c, int) and c == portal_count for c in candidates):
             mismatches.append("COUNT")
     elif portal_count is not None and serials is None:
         mismatches.append("COUNT_UNREADABLE")

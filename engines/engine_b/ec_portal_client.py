@@ -50,6 +50,43 @@ class ECPortalClient:
 
     HIERARCHY_FILE = os.path.join(os.path.dirname(__file__), "sro_hierarchy.json")
 
+
+    # Per-cookie-jar search counter. A Phase 2 window may be the first (and only)
+    # search posted on a session; getVillageDetails is a prelude, not a search.
+    SESSION_SEARCH_ATTR = "_ai_legal_ec_search_count"
+
+    @classmethod
+    def session_search_count(cls, session) -> int:
+        try:
+            return int(getattr(session, cls.SESSION_SEARCH_ATTR, 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    @classmethod
+    def mark_session_search(cls, session) -> int:
+        n = cls.session_search_count(session) + 1
+        try:
+            setattr(session, cls.SESSION_SEARCH_ATTR, n)
+        except Exception:
+            pass
+        return n
+
+    @classmethod
+    def session_already_searched_result(cls) -> dict:
+        return {
+            "success": False,
+            "overflow": False,
+            "split_needed": False,
+            "nil": False,
+            "transient": False,
+            "error": "SESSION_ALREADY_SEARCHED: a window search was refused because this session already had a search",
+            "pdf_saved": None,
+            "records": [],
+            "pdf_status": "SESSION_ALREADY_SEARCHED",
+            "portal_record_count": None,
+            "count_field_present": False,
+        }
+
     @classmethod
     def create_session(cls) -> requests.Session:
         """Creates a requests session configured with standard browser headers."""
@@ -974,6 +1011,7 @@ class ECPortalClient:
         request_hook=None,
         identify: bool = True,
         expected_count: Optional[int] = None,
+        require_fresh_session: bool = False,
     ) -> Dict[str, Any]:
         """
         max_records: overflow threshold (count > max_records => split_needed, no PDF). Default 190. count_only=True returns right after the count is read.
@@ -988,6 +1026,9 @@ class ECPortalClient:
             else: print(m)
 
         desc = f"SF={survey_no}/{subdivision_no}" if not survey_items else f"{len(survey_items)} survey items"
+        if require_fresh_session and cls.session_search_count(session) > 0:
+            log("      [!] Refusing window search: this session already had a search (SESSION_ALREADY_SEARCHED).")
+            return cls.session_already_searched_result()
         log(f"[*] Querying EC: SRO={sro_info['sro_name']}, {desc}, Period={start_date} to {end_date}...")
 
         def update_or_add(lst, key, val):
@@ -1146,6 +1187,7 @@ class ECPortalClient:
                 request_hook("search")
             except Exception:
                 pass
+        cls.mark_session_search(session)
         if output_pdf_path:
             with open(output_pdf_path + ".search_resp.html", "w", encoding="utf-8") as f:
                 f.write(resp.text)
@@ -1266,6 +1308,11 @@ class ECPortalClient:
         n_print = int(print_attempts) if print_attempts else cls.PRINT_MAX_ATTEMPTS
         backoffs = print_backoffs()
         print_payload, print_meta = build_print_payload(payload, resp.text or "", is_ward_block=is_ward_block)
+        log(
+            f"      [i] Print payload dates={print_meta.get('txt_PeriodStartDt') or ''}.."
+            f"{print_meta.get('txt_PeriodEndDt') or ''} countNoRecords={print_meta.get('count_no_records')!s} "
+            f"appTransId_usable={not print_meta.get('missing_app_trans_id')}"
+        )
         if print_meta.get("missing_app_trans_id"):
             log("      [!] Search result had no usable appTransId; a browser print would have sent the id assigned on the result page.")
         for p_attempt in range(1, n_print + 1):
@@ -1290,14 +1337,17 @@ class ECPortalClient:
                 # dwnLoadPdf only when step-1 is not a clear portal error page.
                 # Do not fall back to template 8400003: printEC() never does.
                 from ec_print_download import (
+                    ACK_COUNT_MISMATCH,
                     ACK_MISSING,
                     PORTAL_ERROR_AT_DOWNLOAD,
                     PORTAL_ERROR_AT_GENERATE,
                     build_download_url,
                     classify_step1_html,
+                    counts_disagree,
                     is_acknowledgement_html,
                     is_portal_error_html,
                     parse_download_link,
+                    parse_generated_record_count,
                     save_download_href_pattern,
                     save_sanitized_html,
                     step1_debug_paths,
@@ -1330,6 +1380,21 @@ class ECPortalClient:
                     log("      [✓] Acknowledgement received from TNREGINET: Official Government EC PDF ready.")
                 elif kind == "LINK_WITHOUT_ACK_PHRASE":
                     log("      [i] Print response has a dwnLoadPdf link but not the official acknowledgement phrase; following the link.")
+
+                # Abort before download if the generate page (or available info) shows a
+                # record count that is not this window's count — saves a wasted hit.
+                ack_count = parse_generated_record_count(step_html)
+                window_count = expected_count if expected_count is not None else rec_count
+                print_meta = dict(print_meta or {})
+                print_meta["ack_record_count"] = ack_count
+                if counts_disagree(ack_count, window_count):
+                    pdf_status = ACK_COUNT_MISMATCH
+                    log(
+                        f"      [!] Generate page count {ack_count} does not match window count "
+                        f"{window_count}. Aborting this window without downloading "
+                        f"(ACK_COUNT_MISMATCH)."
+                    )
+                    break
 
                 if step_bytes.startswith(b"%PDF"):
                     content = step_bytes
@@ -1446,8 +1511,18 @@ class ECPortalClient:
                         with open(rej, "w", encoding="utf-8") as rf:
                             rf.write(sanitize_html(download_html))
                     log(f"      [i] Rejected print bytes saved under _debug ({len(content)} bytes).")
+                window_count = expected_count if expected_count is not None else rec_count
+                if counts_disagree(err_cnt, window_count):
+                    pdf_status = ACK_COUNT_MISMATCH
+                    log(
+                        f"      [!] Portal returned a non-certificate at download ({pdf_status}, "
+                        f"{pdf_inspection.get('reason')}, {len(content)} bytes, error-page text says "
+                        f"{err_cnt} records, window/HTML count={window_count}). Not saved as an EC. "
+                        f"Aborting this window without another download (ACK_COUNT_MISMATCH)."
+                    )
+                    break
                 log(f"      [!] Portal returned a non-certificate at download ({pdf_status}, {pdf_inspection.get('reason')}, {len(content)} bytes"
-                    f"{', error-page text says ' + str(err_cnt) + ' records (ignored; HTML count=' + str(rec_count) + ')' if err_cnt is not None else ''}). "
+                    f"{', error-page text says ' + str(err_cnt) + ' records (HTML count=' + str(rec_count) + ')' if err_cnt is not None else ''}). "
                     f"Not saved as an EC. Retrying same window (attempt {p_attempt}/{n_print}).")
                 if p_attempt < n_print:
                     if backoffs:
@@ -1527,6 +1602,7 @@ class ECPortalClient:
             "PORTAL_TRANSIENT_ERROR", "ERROR_PAGE", "PRINT_FAILED", "IDENTITY_MISMATCH",
             "ACK_MISSING", "PORTAL_ERROR_AT_GENERATE", "PORTAL_ERROR_AT_DOWNLOAD",
             "NOT_A_PDF", "NOT_GENERATED",
+            "ACK_COUNT_MISMATCH", "SESSION_ALREADY_SEARCHED",
         )
         if pdf_status in _PRINT_FAIL:
             return {
@@ -1534,7 +1610,7 @@ class ECPortalClient:
                 "overflow": False,
                 "split_needed": False,
                 "nil": False,
-                "transient": True,
+                "transient": pdf_status not in ("ACK_COUNT_MISMATCH", "SESSION_ALREADY_SEARCHED", "IDENTITY_MISMATCH"),
                 "error": f"Certificate print failed after {n_print} attempt(s) ({pdf_status})",
                 "entries_found": len(all_records),
                 "records": all_records,

@@ -1,8 +1,9 @@
 """Parent survey levels for a TN survey/subdivision number.
 
-173/2H predates as 173/2, then as 173. Older deeds often cite only the
-parent survey. These extra rows are free: the portal allows unlimited
-survey rows per search.
+173/2H predates as 173/2, then as 173. These helpers still compute
+ancestor levels for analysis, but Engine B search rows must NOT include
+hierarchy expansion: only survey/subdivision strings that appear verbatim
+on a harvested deed are searched.
 """
 from __future__ import annotations
 

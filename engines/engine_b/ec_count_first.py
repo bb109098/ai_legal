@@ -196,6 +196,7 @@ def queries_for_resume(
             "deed_villages": villages,
             "villages": villages,
             "surveys": surveys,
+            "survey_meta": list(rec.get("survey_meta") or []),
             "date_start": rec.get("date_start") or "01-Jan-1975",
             "date_end": rec.get("date_end") or "",
             "search_mode": rec.get("search_mode") or "SURVEY_WISE",
@@ -288,6 +289,7 @@ def apply_uncovered_queries_to_saved_plan(
             "sro_name": q.get("sro_name", ""),
             "villages": list(q.get("villages") or q.get("deed_villages") or []),
             "surveys": [list(p) for p in (q.get("surveys") or [])],
+            "survey_meta": list(q.get("survey_meta") or []),
             "date_start": q.get("date_start"),
             "date_end": q.get("date_end"),
             "threshold": saved_plan.get("settings", {}).get("threshold"),
@@ -307,8 +309,8 @@ def count_pdf_records(pdf_path: str) -> Optional[Dict[str, int]]:
     """EC transactions extracted from a certificate PDF.
 
     Returns unique document ids, entry count, and property-row (schedule) count.
-    Identity / CERTIFIED compares unique serials to the portal count; property
-    rows are diagnostic only (Q8 did not hold on every available certificate).
+    Identity / CERTIFIED compares the portal count to property rows OR unique
+    serials (a deed may be listed once per survey row).
     """
     try:
         from pdf_deterministic_extractor import PDFDeterministicExtractor
@@ -579,6 +581,7 @@ class ECCountFirstRunner:
                 "sro_name": query.get("sro_name", ""),
                 "villages": list(query.get("villages") or []),
                 "surveys": [list(p) for p in (query.get("surveys") or [])],
+                "survey_meta": list(query.get("survey_meta") or []),
                 "date_start": query["date_start"],
                 "date_end": query["date_end"],
                 "threshold": self.threshold,
@@ -608,6 +611,7 @@ class ECCountFirstRunner:
             "sro_name": query.get("sro_name", ""),
             "villages": list(query.get("villages") or []),
             "surveys": [list(p) for p in (query.get("surveys") or [])],
+            "survey_meta": list(query.get("survey_meta") or []),
             "date_start": query["date_start"],
             "date_end": query["date_end"],
             "threshold": self.threshold,
@@ -1102,12 +1106,21 @@ class ECCountFirstRunner:
                 self._apply_pdf_count(rec, qid, w, pdf, count, last.get("identity") or {}, last.get("print_meta") or {})
                 return
             # Never split a download window. Retry in a brand-new session (caller must
-            # open one — this loop does not reuse a download session).
+            # open one — this loop does not reuse a download session). Do not retry
+            # when the generate/download count is the wrong window (saves hits).
+            status_now = str(last.get("pdf_status") or "")
+            if status_now in ("ACK_COUNT_MISMATCH", "SESSION_ALREADY_SEARCHED"):
+                break
             if attempt < n_try:
                 delay = backoffs[min(attempt - 1, len(backoffs) - 1)] if backoffs else 0
                 if delay:
                     time.sleep(delay)
-        status = IDENTITY_MISMATCH if last.get("pdf_status") == "IDENTITY_MISMATCH" else PRINT_FAILED
+        if last.get("pdf_status") == "IDENTITY_MISMATCH":
+            status = IDENTITY_MISMATCH
+        elif last.get("pdf_status") in ("ACK_COUNT_MISMATCH", "SESSION_ALREADY_SEARCHED"):
+            status = PRINT_FAILED
+        else:
+            status = PRINT_FAILED
         reason = str(last.get("error") or last.get("pdf_status") or "print failed")
         ident = last.get("identity") or {}
         if ident.get("mismatches"):

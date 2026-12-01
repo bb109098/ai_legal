@@ -1924,3 +1924,170 @@ than this because captcha fetches and Engine A calls are under-counted.
   until that print-window behaviour is understood; repeating Phase 2 on
   the same combined query is likely to burn hits the same way.
 
+
+## 23. Offline diagnosis of 606-on-90, date-split session guards, identity/dedupe, and verbatim survey rows (1 Dec 2026, Asia/Calcutta)
+
+Offline only. No portal hits. Work done on `/workspace/ai_legal` at the
+request of t90u (do not split by survey; date-split only, one clean
+session per window) and t91u (never invent survey numbers).
+
+### 23.1 Why Phase 2 leaf 1 (90 records, 1975–1987) printed 606
+
+Evidence from `output/run_20261201_154853_Doc_1579_2021_Trichy_Joint_1`
+(logs, sanitized search HTML, step-1 acknowledgement, rejected download)
+and from the code:
+
+- Phase 2 **did** open a fresh `requests.Session` (new cookie jar) and a
+  new captcha, twice: 15:55:29 (typed) and 15:56:21 (OCR).
+  `_make_download_fn` already called `_new_cf_session()` before the leaf
+  search. The first-contact 606 search lived in an earlier Phase-1
+  session (15:55:10) and overflow-returned **without** printing.
+- In each Phase 2 session the first (and only) `searchDocYearWise` was
+  the leaf window `01-Jan-1975 .. 24-Dec-1987`, 6 survey items. Saved
+  leaf `search_resp` has `countNoRecords=90`, a later `appTransId` than
+  the 606 first-contact page, and table years 1975–1978. `getVillageDetails`
+  ran immediately before that search **with the same leaf dates**, not
+  the full period. There was no extra count-only or full-period search
+  first in those sessions.
+- Print payload construction already copies the search dates
+  (`txt_PeriodStartDt` / `txt_PeriodEndDt`) and overlays result
+  `appTransId` / `countNoRecords`. The result HTML inputs are empty
+  (the portal fills dates in JS after inject, then **disables** them;
+  official `serializeArray()` would omit disabled date fields). The
+  leaf result JS itself contains `$('#txt_PeriodStartDt').val('01-Jan-1975')`
+  and the matching end date, so the search the portal rendered was the
+  90-row window.
+- Availability / `validVillage`: leaf and first-contact pages both have
+  `validVillage='1'`. Availability text is present as a JS string only;
+  it does not by itself explain a 606 print.
+- Step-1 acknowledgement is a normal Success page: “Your PDF has been
+  generated successfully! The Email has been sent successfully! Click
+  here to download PDF.” The **same visible text** is on the working
+  mirror-manual 134-record acknowledgement. The leaf step-1 page has
+  **no** visible 90 or 606 and no `countNoRecords` field, so a
+  pre-download count check of that page alone would not have caught this.
+- The rejected download is a 12,617-byte PDF whose text is
+  `Please try after sometime EC No Of Records:: 606`.
+
+**Root cause (what we can say from this evidence):** HTTP session
+isolation and the leaf search itself were already correct. The generate
+acknowledgement looked like a normal success, then the **download**
+was the 606-record error page — the print/download was not bound to the
+90-row search just made in that new cookie jar. That is consistent with
+a portal-side print context that still follows the **first search of a
+longer-lived login/IP working set** (this run's first-contact 606 at
+15:55:10), and/or with a print payload difference versus a browser
+`serializeArray()` (we send disabled date/captcha fields; the official
+JS would not). It is **not** explained by Phase 2 reusing the Phase-1
+cookie jar, by a full-period search running first in the Phase-2
+session, or by availability dates rewriting the leaf search (the leaf
+HTML count really is 90).
+
+The earlier “a session prints the FIRST search made in it” still
+holds as a product fact; “session” here may be broader than one
+`JSESSIONID`. The 15:45 mirror-manual query (survey 173 only,
+2005–2026) produced a real 61-page PDF **before** this run's 606
+first-contact; its search-period header was blank (`- - -`), which is
+also consistent with print not always carrying the requested dates.
+
+### 23.2 Code changes (offline)
+
+- Phase 2 still: brand-new session, captcha, then the window search
+  (all verbatim survey rows + both village spelling variants in one
+  form), then print. `_new_cf_session` now **closes** the previous
+  cookie jar first. `execute_ec_search(..., require_fresh_session=True)`
+  refuses a second search on the same jar (`SESSION_ALREADY_SEARCHED`).
+  `getVillageDetails` is the official prelude to that one search, not
+  a prior search. Date-split only; no per-survey print split.
+- After generate and before download, parse the acknowledgement /
+  available HTML for a record count (`countNoRecords` or
+  `EC No Of Records:: N`). If it disagrees with the window count,
+  abort with `ACK_COUNT_MISMATCH` and do not download. If the
+  subsequent error-page PDF shows a disagreeing count (e.g. 606 vs 90),
+  also abort and **do not retry** that window. A count-less transient
+  error page may still be retried.
+- Identity: portal count may match **property rows OR unique serials**
+  (or the in-window versions). The same deed listed once per survey
+  row no longer fails COUNT.
+- Master EC merge/dedupe key is `(doc no, year, SRO)`; registration /
+  execution date is the tie-break (earlier date kept). Book is no
+  longer part of the key.
+- Survey search rows: hierarchy expansion is **disabled**. Only
+  survey/subdivision strings that appear verbatim on a harvested deed
+  are searched. Each row's provenance (document id, role, field,
+  snippet) is written into `survey_meta` on the matrix plan and
+  `ec_query_plan.json`. Village spelling variants of the same village
+  remain allowed.
+
+### 23.3 Where today's 173/2, 173/2H, and 173 came from
+
+From the saved 154853 extracts (no secrets; schedule fields only):
+
+| Search row | Verdict | Source |
+|---|---|---|
+| **173/2H** | Keep | 1579/2021 schedule `Survey No./புல எண்` and `survey_number.raw` are literally `173/2H`. Also cited in that deed's remarks as `173/2எச்`. |
+| **173/2** | Keep | 2776/1983 schedule `Survey No./புல எண்` and `survey_number.raw` are literally `173/2`. The 1579 remarks also cite `சர்வே எண் 173/2-க்கு உட்பிரிவின்படி`. |
+| **173** (bare) | **Remove** | Not a standalone survey on either deed. `bare_surveys` in the matrix plan was empty. Added only by `annotate_survey_hierarchy` (`provenance=hierarchy_expansion`). |
+
+Final search rows for 1579/2021 (with parent 2776/1983): **173/2H**
+(from 1579/2021) and **173/2** (from 2776/1983). TSLR “சர்வே எண் 13”
+in the 1579 remarks stays a town-survey identifier, not a rural search
+row. Village rows stay the portal spelling variants of the same village
+(K.Abishekapuram / K-Abishekapuram and Ward -AG).
+
+Because Phase 1 of run `154853` counted **606** (and the five leaves)
+against the three-row query that included invented `173`, those saved
+counts are not valid for a two-row verbatim query. Phase 2 of that
+folder should not be resumed as-is.
+
+### 23.4 Identity re-check of the mirror-manual PDF (offline)
+
+File:
+`output/mirror_manual_ward_ag_173_2/rejected/mirror_manual_EC.pdf.identity_fail.pdf`
+
+Ran on the PC against the extractor already on disk. Results:
+
+- Portal count **134**, property rows **134**, unique serials **101**.
+- Header: SRO Trichy Joint 1; village Ward -AG (K.Abishekapuram);
+  search period blank (`- - -`, not a date mismatch).
+- Previous rule: `IDENTITY_MISMATCH: COUNT` (unique 101 ≠ 134).
+- New rule: **would certify** (134 property rows = portal 134).
+
+### 23.5 Tests, and what not to run yet
+
+Full suite: **310 passed**.
+
+Do not hit the portal until the user says go. The exact command, after
+`git pull` in `D:\ai_legal_clean`, for a **new** count-first run with
+only the verbatim survey rows (recommended; do not `--resume_run` the
+154853 plan, which still contains bare 173 and the 606 splits):
+
+```
+python -u run_scrutiny_pipeline.py --doc 1579 --year 2021 --sro "Trichy Joint 1" --sro_id "20445:1" --no_browser --output_dir output --fetch-mode direct
+```
+
+Expected hit cost, with about **47 / 100** left on the 1 Dec ledger
+(lower bound; captcha fetches and Engine A are under-counted):
+
+- Engine A (if the new folder re-fetches 1579 and 2776): a few session
+  + print + download hits (this afternoon those three PDFs cost on the
+  order of a handful of uncounted Engine A requests).
+- Phase 1: one new session + `getVillageDetails` + first-contact search;
+  if the two-survey count still overflows (30 Nov was 206 with two
+  surveys), several further counts on the same session (last time, after
+  captcha, the split counts took 13 s and about seven searches).
+- Phase 2: one fresh session per leaf: session + `getVillageDetails` +
+  search + print + download. Five leaves at 5 ledger hits each = **25**
+  if every window certifies; fewer leaves if the new count is smaller.
+  If a window's generate/download still shows the wrong count, the new
+  guard aborts **without** the download hit and without a second
+  session.
+
+A budget of ~30–40 ledger hits for a clean 1579 run is realistic if
+Phase 1 still splits into several windows; it fits in the remaining 47
+only if Engine A is modest and Phase 2 is not retried on mismatches.
+If the portal print is still bound to a 606 first-contact made earlier
+today, Phase 2 may trip `ACK_COUNT_MISMATCH` immediately — in that
+case stop and wait for a fresh portal day rather than spending the
+rest of the budget.
+

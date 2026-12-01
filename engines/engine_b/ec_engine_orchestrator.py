@@ -492,6 +492,16 @@ class ECEngineOrchestrator:
                     br = ledger.get_breaker() or {}
                     log(f"      [!] PORTAL_UNHEALTHY: breaker open until {br.get('earliest_retry')} ({br.get('reason')})")
                     return "PORTAL_UNHEALTHY"
+                # Always drop the previous cookie jar before opening a new one.
+                prev = cf_state.get("session")
+                if prev is not None:
+                    try:
+                        prev.close()
+                    except Exception:
+                        pass
+                cf_state["session"] = None
+                cf_state["ss"] = None
+                cf_state["fresh_needed"] = True
                 for att in range(1, 4):
                     try:
                         if not ledger.can_afford(1):
@@ -665,7 +675,8 @@ class ECEngineOrchestrator:
                             base_form_fields=ss.get("base_form_fields"), log_callback=log,
                             max_records=runner_threshold, count_only=False, print_attempts=1,
                             expected_count=expected_count,
-                            rejected_pdf_dir=rejected_dir, request_hook=_hook)
+                            rejected_pdf_dir=rejected_dir, request_hook=_hook,
+                            require_fresh_session=True)
                     except Exception as e_x:
                         res = {"success": False, "pdf_status": "SEARCH_FAILED", "error": str(e_x), "transient": False}
                     if res.get("daily_limit"):

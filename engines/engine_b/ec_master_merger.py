@@ -110,6 +110,29 @@ class ECMasterMerger:
                 continue
         return None
 
+
+    @classmethod
+    def _deed_dedupe_key(cls, sro: str, d_no: str, yr: str) -> str:
+        """Master-EC dedupe key: (doc no, year, SRO). Book is not part of the key."""
+        return f"{(sro or '').strip()}_{(d_no or '').strip()}_{(yr or '').strip()}"
+
+    @classmethod
+    def _entry_tie_date(cls, entry):
+        """Registration date, else execution date, for duplicate tie-break."""
+        exec_d, reg_d = cls._date_pair(entry)
+        return cls._parse_date(reg_d) or cls._parse_date(exec_d)
+
+    @classmethod
+    def _prefer_by_date(cls, existing, new_entry) -> bool:
+        """True if new_entry should replace existing (earlier or only dated one)."""
+        a = cls._entry_tie_date(existing)
+        b = cls._entry_tie_date(new_entry)
+        if a is None and b is not None:
+            return True
+        if a is not None and b is not None and b < a:
+            return True
+        return False
+
     @classmethod
     def _window_from_source(cls, source: str) -> Optional[Tuple[datetime, datetime]]:
         m = cls._WINDOW_RE.search(str(source or ""))
@@ -404,13 +427,13 @@ class ECMasterMerger:
                 unique_ledger[unique_key] = entry
                 continue
 
-            unique_key = f"{sro}_{d_no}_{yr}_{book_no}"
+            unique_key = cls._deed_dedupe_key(sro, d_no, yr)
             if not sro:
-                cands = [k for k in unique_ledger if k.endswith(f"_{d_no}_{yr}_{book_no}") and not k.startswith("NODOC|") and not k.startswith("_")]
+                cands = [k for k in unique_ledger if k.endswith(f"_{d_no}_{yr}") and not k.startswith("NODOC|") and not k.startswith("_")]
                 if len(cands) == 1:
                     unique_key = cands[0]
                     unique_ledger[unique_key].setdefault("dedup_notes", []).append(
-                        "Merged SRO-less deed certificate by unique doc/year/book match")
+                        "Merged SRO-less deed certificate by unique doc/year/SRO match")
                     duplicates_removed += 1
 
             if unique_key not in unique_ledger:
@@ -420,12 +443,36 @@ class ECMasterMerger:
             else:
                 existing = unique_ledger[unique_key]
                 duplicates_removed += 1
-                cls._merge_source_tags(existing, entry)
-                if src_pdf and src_pdf not in existing.setdefault("source_pdfs", []):
-                    existing["source_pdfs"].append(src_pdf)
-                for s_raw in surv_list:
-                    if s_raw and s_raw not in existing.setdefault("discovered_in_surveys", []):
-                        existing["discovered_in_surveys"].append(s_raw)
+                # Date is the tie-break: keep the earlier-dated entry as the canonical row.
+                if cls._prefer_by_date(existing, entry):
+                    cls._merge_source_tags(entry, existing)
+                    if src_pdf and src_pdf not in entry.setdefault("source_pdfs", []):
+                        entry["source_pdfs"].append(src_pdf)
+                    for s_raw in (existing.get("discovered_in_surveys") or []):
+                        if s_raw and s_raw not in entry.setdefault("discovered_in_surveys", []):
+                            entry["discovered_in_surveys"].append(s_raw)
+                    for s_raw in surv_list:
+                        if s_raw and s_raw not in entry.setdefault("discovered_in_surveys", []):
+                            entry["discovered_in_surveys"].append(s_raw)
+                    for sp in existing.get("source_pdfs") or []:
+                        if sp and sp not in entry.setdefault("source_pdfs", []):
+                            entry["source_pdfs"].append(sp)
+                    entry.setdefault("dedup_notes", [])
+                    entry["dedup_notes"].extend(existing.get("dedup_notes") or [])
+                    entry["dedup_notes"].append(
+                        "Duplicate (doc no, year, SRO) collapsed; earlier date kept as tie-break"
+                    )
+                    unique_ledger[unique_key] = entry
+                else:
+                    cls._merge_source_tags(existing, entry)
+                    if src_pdf and src_pdf not in existing.setdefault("source_pdfs", []):
+                        existing["source_pdfs"].append(src_pdf)
+                    for s_raw in surv_list:
+                        if s_raw and s_raw not in existing.setdefault("discovered_in_surveys", []):
+                            existing["discovered_in_surveys"].append(s_raw)
+                    existing.setdefault("dedup_notes", []).append(
+                        "Duplicate (doc no, year, SRO) collapsed across windows/survey rows"
+                    )
 
         # Ingest direct survey search records from portal
         if survey_records:
@@ -436,7 +483,7 @@ class ECMasterMerger:
                 book_no = "1"
                 if not d_no or not yr:
                     continue
-                unique_key = f"{sro}_{d_no}_{yr}_{book_no}"
+                unique_key = cls._deed_dedupe_key(sro, d_no, yr)
                 if unique_key not in unique_ledger:
                     entry = {
                         "entry_index": len(unique_ledger) + 1,

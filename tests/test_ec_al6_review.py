@@ -143,8 +143,8 @@ def test_as_on_date_saved_and_tail_grew(tmp_path):
     assert CF.TAIL_GREW in statuses or any(w.get("date_end") == "30-Nov-2026" for w in rec2["windows"])
 
 
-def test_hierarchy_expansion_tags_broader_parent():
-    # 173/2H alone must add 173/2 and 173 with BROADER_PARENT_SURVEY / hierarchy_expansion.
+def test_hierarchy_helpers_still_compute_ancestors_but_planner_does_not_search_them():
+    # Helpers may still describe ancestors; search rows must not invent them.
     assert parent_survey_levels("173", "2H") == [("173", "2"), ("173", "")]
     meta = annotate_survey_hierarchy([("173", "2H")])
     by = {(m["survey"], m["subdivision"]): m for m in meta}
@@ -157,12 +157,11 @@ def test_hierarchy_expansion_tags_broader_parent():
         _deed("1579/2021", "Trichy Joint 1", [_sched("K-Abishekapuram", "173/2H")]),
     ])
     pairs = {tuple(p) for p in plan["union_queries"][0]["surveys"]}
-    assert ("173", "2H") in pairs and ("173", "2") in pairs and ("173", "") in pairs
+    assert pairs == {("173", "2H")}
     env = plan["harvested_envelope"]
-    assert "173/2" in env["hierarchy_expanded_surveys"]
-    assert "173" in env["hierarchy_expanded_surveys"]
-    broader = [m for m in env["survey_meta"] if m["scope"] == SCOPE_BROADER_PARENT]
-    assert { (m["survey"], m["subdivision"]) for m in broader } == {("173", "2"), ("173", "")}
+    assert env.get("hierarchy_expanded_surveys") in ([], None)
+    assert all(m.get("provenance") == "from_deed" for m in env["survey_meta"])
+    assert ("173", "2") not in pairs and ("173", "") not in pairs
 
 
 def test_cited_parents_stay_from_deed_not_re_tagged():
