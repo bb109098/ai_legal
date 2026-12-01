@@ -1726,3 +1726,201 @@ Live 1579 retry, remaining 8396 windows, parent deed 3086/2007, a
 village-to-SRO table, Playwright install, Engine C scrutiny, and running
 `--mirror-manual` live.
 
+## 22. Live mirror-manual and 1579/2021 run — 1 Dec 2026, 15:33–15:58 IST
+
+All times are **Asia/Calcutta (UTC+5:30)**. No tokens, captcha codes, CSRF
+values, cookies, or credentials are recorded here. Raw response bodies and
+the downloaded PDFs stay in the local Windows run folders and are not
+committed.
+
+Approved at 15:32 IST (t89u). Checkout at the start was `49d5366`. After a
+live crash in the first mirror-manual attempt, an offline fix was committed
+as `7599687` and the PC was fast-forwarded before the second attempt. Engine
+B was stopped at 15:58:25 during the full 1579 run once Phase-2 downloads
+returned the same class of error page as this morning (see below). No
+front-end timing UI was added; times come from `Get-Date` wrappers and
+timestamped console logs.
+
+Ledger at the start of this afternoon: **21 / 100** (morning 1579 run).
+At the end: **53 / 100**. The search/print breaker was not tripped
+(`consecutive_search_print_failures` stayed 1). Captcha image fetches are
+still not incremented in the ledger `captcha` category (it stayed 0);
+Engine A hits are also historically under-counted. Treat 53 as a lower
+bound on portal traffic today.
+
+### 22.1 Step 2 — mirror-manual live test
+
+Query (as typed in the manual Survey Wise fill): Trichy Joint 1, village
+`Ward -AG (K.Abishekapuram)` only, survey 173, blank subdivision,
+01-Nov-2005 .. 30-Nov-2026. Hit budget 5. Captcha mode `auto`.
+
+**Attempt 1** (`output/mirror_manual_ward_ag_173`), 15:33:33–15:42:59,
+wall **566.4 s**, exit 1.
+
+- Session 1: OCR failed 5/5, then five typed-prompt attempts were not
+  accepted (~9 minutes of this wall time was the prompt). The Tk window
+  title was `TNREGINET captcha`.
+- Session 2: OCR accepted on attempt 2/5.
+- The script then crashed: `TypeError: match_villages_with_dual_registry()
+  got an unexpected keyword argument 'sro_info'`.
+- Hits: ledger 21 → **22** (one `session` recorded). No PDF.
+
+Offline fix (same afternoon, no further portal calls for the fix itself):
+`scripts/ec_live_experiment.py` now calls the matcher with `sro_id` +
+`deed_villages`, and caps mirror-manual session init at one attempt.
+Tests 304 passed. Commit **`7599687`**, pushed, PC fast-forwarded.
+
+**Attempt 2** (`output/mirror_manual_ward_ag_173_2`), 15:45:36–15:46:48,
+wall **71.9 s**, script exit 1 because of an identity COUNT mismatch — but
+the two-step print **worked**.
+
+- OCR accepted on attempt 4/5 (no typed prompt). Captcha solve time about
+  26 s.
+- Search + `directPrintDwnLoad` + `dwnLoadPdf`: acknowledgement **was**
+  received (“PDF has been generated successfully” present in the sanitized
+  step-1 HTML). A real certificate was downloaded.
+- PDF: `%PDF-1.7`, **439,949 bytes**, **61 pages**, authentic
+  (`inspect_ec_pdf` reason OK). Header SRO Trichy Joint 1, village
+  `Ward -AG (K.Abishekapuram)` (and `K.Abishekapuram` in the text; not
+  `K-Abishekapuram`). Not an Error Page.
+- Portal HTML `countNoRecords=134`. Identity check: unique serials **101**,
+  property rows **134**, mismatches `COUNT`. Search-period header on the
+  PDF is `- - -` (blank). Extracted registration dates on the unique set
+  run 27-Feb-2018 .. 02-Jul-2026 (`out_window_unique=0` against the
+  requested 2005–2026 window). The file was therefore not kept as
+  certified; it is
+  `output/mirror_manual_ward_ag_173_2/rejected/mirror_manual_EC.pdf.identity_fail.pdf`.
+- Hits used by this attempt: **5** (budget exactly 5). Ledger 22 → **27**.
+
+Conclusion of step 2: the generate/download path is fixed enough to return
+a real EC PDF. The 1 Dec morning 8442-byte Error Page is not what this
+narrow query received. Proceeded to step 3 as approved.
+
+### 22.2 Step 3 — full 1579/2021 live pipeline
+
+Command (from `D:\ai_legal_clean`):
+
+```
+python -u run_scrutiny_pipeline.py --doc 1579 --year 2021 --sro "Trichy Joint 1" --sro_id "20445:1" --no_browser --output_dir output --fetch-mode direct
+```
+
+Run folder:
+
+`D:\ai_legal_clean\output\run_20261201_154853_Doc_1579_2021_Trichy_Joint_1`
+
+Timing log: `output/_timing_1579_20261201_154853/`.
+
+Started 15:48:53, stopped 15:58:25, wall **572.8 s** (~9.5 min, of which
+about 5.5 min was waiting on a typed captcha). Ledger 27 → **53**.
+
+**Engine A (deed + parent) succeeded**, including the parent deed that
+failed in the morning run:
+
+- 15:48:53–15:48:58 — Doc 1579/2021: OCR accepted 2/5; acknowledgement
+  received; `Deed_1579_2021.pdf` 132,995 bytes (~5 s including captcha).
+- 15:48:59–15:49:06 — a second 1579 fetch (root-deed folder): OCR accepted
+  5/5; acknowledgement received; `deeds/01_Root_Doc_1579_2021/Deed_1579_2021.pdf`
+  147,327 bytes.
+- 15:49:06–15:49:13 — parent **2776/1983**: OCR accepted 2/5;
+  acknowledgement received; `deeds/02_PR_Doc_2776_1983/Deed_2776_1983.pdf`
+  128,995 bytes.
+- Planner villages: `K.Abishekapuram`, `K-Abishekapuram`, and
+  `Ward -AG (K.Abishekapuram)`. Surveys: 173/2H, 173/2, plus hierarchy
+  bare 173. Portal matcher used 2 village rows in one batch (the two
+  hyphen/dot spellings are one portal option; the Ward form is the other).
+- Engine A elapsed **20 s**.
+
+**Engine B count-first (Phase 1)** — first contact needed a second session
+(typed captcha):
+
+- 15:49:13 Engine B start; 73 requests left on the ledger.
+- 15:49:20–15:49:24 first EC session, OCR accepted 3/5 (~4 s).
+- 15:49:30 a further session; OCR failed 5/5; typed prompt from 15:49:36;
+  accepted 15:55:10 (~5 min 34 s wait).
+- 15:55:10–15:55:13 first contact 01-Jan-1975 .. 01-Dec-2026:
+  **count=606**, overflow (threshold 190). This is much higher than the
+  30 Nov full-period 206 (two villages, two surveys) and the morning 134
+  (one village, three survey rows).
+- Proportional split of 606, then one overflowing piece of 270 split
+  again. Count phase after the captcha: **13 s** (15:55:10–15:55:23).
+  Five leaves, children sum to 606:
+
+  | Window | Phase-1 count |
+  |---|---|
+  | 01-Jan-1975 .. 24-Dec-1987 | 90 |
+  | 25-Dec-1987 .. 16-Dec-2000 | 69 |
+  | 17-Dec-2000 .. 09-Dec-2013 | 177 |
+  | 10-Dec-2013 .. 05-Jun-2020 | 151 |
+  | 06-Jun-2020 .. 01-Dec-2026 | 119 |
+
+**Engine B Phase 2 (download) failed on window 1/5** and was then stopped:
+
+- 15:55:23 Phase 2 started on 01-Jan-1975 .. 24-Dec-1987 (count 90).
+- 15:55:29–15:55:43 new session, typed captcha accepted (~14 s).
+- 15:55:43–15:55:46 search + generate: acknowledgement received, then
+  `PORTAL_ERROR_AT_DOWNLOAD` — 12,617-byte Error Page whose text says
+  **606 records** (HTML window count was 90). Same “print ignores the
+  requested window and tries to emit the full 606” behaviour as the older
+  206-record error pages.
+- 15:56:21–15:56:27 a fresh session (OCR accepted 2/5) retried the same
+  window; same acknowledgement, same 12,617-byte Error Page citing 606.
+- 15:58:25 the process was stopped so the remaining four leaves would not
+  spend more of today’s budget on the same error. Those four windows stay
+  `COUNTED` in `ec_query_plan.json` and can be resumed another day. There
+  is **no** `FINAL_OUTPUT` and **no** Master EC PDF or deduplicated JSON
+  from this run.
+
+### 22.3 Timing table (until we stopped; no Master EC yet)
+
+| Stage | Start (IST) | End (IST) | Duration | Notes |
+|---|---|---|---|---|
+| Mirror-manual attempt 1 | 15:33:33 | 15:42:59 | 566.4 s | OCR+typed failed; then crash after OCR success |
+| Offline matcher fix | — | — | — | commit `7599687`; 304 tests; no portal |
+| Mirror-manual attempt 2 (captcha) | 15:45:36 | ~15:46:02 | ~26 s | OCR accepted 4/5 |
+| Mirror-manual attempt 2 (search + generate + download) | ~15:46:02 | 15:46:04 | ~2 s | Ack received; real 61-page PDF |
+| Mirror-manual attempt 2 (identity check + wrap-up) | 15:46:04 | 15:46:48 | ~44 s | COUNT mismatch; file kept under `rejected/` |
+| Mirror-manual attempt 2 **total** | 15:45:36 | 15:46:48 | **71.9 s** | PDF in hand, not certified |
+| Engine A deed 1579/2021 | 15:48:53 | 15:48:58 | ~5 s | OCR 2/5; ack; 132,995-byte PDF |
+| Engine A root-folder 1579 fetch | 15:48:59 | 15:49:06 | ~7 s | OCR 5/5; ack; 147,327-byte PDF |
+| Engine A parent 2776/1983 | 15:49:06 | 15:49:13 | ~7 s | OCR 2/5; ack; 128,995-byte PDF (morning had failed) |
+| Engine A **total** | 15:48:53 | 15:49:13 | **20 s** | 2 unique deeds resolved |
+| Engine B session + first-contact wait | 15:49:13 | 15:55:10 | 5 min 57 s | includes ~5 min 34 s typed-captcha wait |
+| Engine B Phase 1 counts / splits | 15:55:10 | 15:55:23 | **13 s** | 606 → five leaves |
+| Engine B Phase 2 window 1, two print attempts | 15:55:23 | 15:56:27 | 64 s | ack both times; Error Page both times (text says 606) |
+| Idle then stop | 15:56:27 | 15:58:25 | 118 s | stopped to save hits |
+| Step 3 pipeline **total** | 15:48:53 | 15:58:25 | **572.8 s** | no Master EC |
+| Afternoon **start to stop** | 15:33:33 | 15:58:25 | **24 min 52 s** | includes the failed first attempt and typable-captcha waits |
+
+Captcha solves that **accepted** (values never logged): Engine A ×3 (OCR);
+mirror-manual attempt 2 ×1 (OCR); Engine B ×4 (two OCR, two typed). Several
+failed OCR/typed attempts are in the logs as counts only.
+
+Parse / merge / dedupe of a Master EC: **not reached**.
+
+### 22.4 Hits used 1 Dec 2026 (ledger, lower bound)
+
+| Point | Ledger total | Notes |
+|---|---|---|
+| After the morning 1579 run | 21 | session 5, getVillageDetails 4, search 4, print 4, download 4 |
+| After mirror-manual attempt 1 | 22 | +1 session |
+| After mirror-manual attempt 2 | 27 | + session, getVillageDetails, search, print, download |
+| After step 3 (stopped) | **53** | session 11, getVillageDetails 14, search 14, print 7, download 7, captcha 0 |
+
+Remaining on the ledger: **47 / 100**. The portal’s own cap may be tighter
+than this because captcha fetches and Engine A calls are under-counted.
+
+### 22.5 What this means
+
+- The two-step print hardening works for a **narrow** query: we received
+  the official acknowledgement and a real 61-page EC PDF in 72 s (26 s of
+  that was OCR). Identity then rejected it on unique-serials 101 vs portal
+  count 134 (property rows were 134). The PDF search-period header was
+  blank (`- - -`).
+- The **full combined** 1579 query (two portal villages, surveys 173/2 +
+  173/2H + 173, 1975–today) counts **606** and overflows. Printing a 90-row
+  leaf still makes the portal return an Error Page whose text says 606
+  records — the print is not honouring the leaf window. That is why there
+  is no Master EC today. Resume of the five `COUNTED` windows should wait
+  until that print-window behaviour is understood; repeating Phase 2 on
+  the same combined query is likely to burn hits the same way.
+
