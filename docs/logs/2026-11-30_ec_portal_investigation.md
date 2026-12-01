@@ -1443,3 +1443,170 @@ Same command as §18; total hit budget still 57 (10+12+10+25). Step 3 is
 skipped when the print ignores the window, so the 25-hit full run is not
 spent in that case.
 
+## 20. 1579/2021 live production run — 1 Dec 2026, 12:07–12:11 IST
+
+Approved by the user (t83u / pt83u) to run the normal production
+pipeline (Engine A deed + Engine B two-phase EC fetch, same command
+shape as the desktop app) for **1579/2021 Trichy Joint 1**, leave the
+deed-session question for later, and write a reviewable
+`FINAL_OUTPUT` folder. Code was `2e35375` on
+`fix/pr-lineage-citation-traversal-and-urban-tslr` in
+`D:\ai_legal_clean` on DESKTOP-CDU07D5. Already at that commit;
+`git pull --ff-only` was a no-op. The user was remote, so
+`AI_LEGAL_CAPTCHA_MODE=ocr` (RapidOCR already installed; no Tk
+prompt). Cap `--ec-max-searches 30`, `--fetch-mode auto`,
+`--no_browser`. No retries beyond the built-in print backoffs
+(30 s then 120 s, three Phase-2 sessions). The circuit breaker did
+not open. No live credentials, cookies, CSRF, or captcha values are
+recorded here.
+
+Command (working directory `D:\ai_legal_clean`):
+
+```
+set AI_LEGAL_CAPTCHA_MODE=ocr
+python -u run_scrutiny_pipeline.py --doc 1579 --year 2021 --sro "Trichy Joint 1" --sro_id "20445:1" --plot 26 --ec-max-searches 30 --no_browser --fetch-mode auto
+```
+
+Run folder (Asia/Calcutta):
+
+`D:\ai_legal_clean\output\run_20261201_120758_Doc_1579_2021_Trichy_Joint_1`
+
+### 20.1 Result in one paragraph
+
+The pipeline finished at **12:11:55 IST** with process exit 0, but
+**no certified EC PDF was downloaded**, so **no Master EC PDF was
+written**. `FINAL_OUTPUT` is honestly `INCOMPLETE`. Phase 1 counted
+**134** records for one window, 01-Jan-1975 .. 01-Dec-2026 (as-on
+01-Dec-2026), under the 190-record cap, so there was no date split.
+Every certificate print — first-contact plus three Phase-2 fresh
+sessions — returned the portal **Error Page** HTML (~8440–8442
+bytes, visible text: “Sorry! An error has occurred / We are unable
+to process your request due to some error / Please retry after some
+time”), classified `NOT_A_PDF`. The built-in retries stopped there.
+`--fetch-mode auto` did **not** start a Playwright / browser print
+(no such log line). Unique ledger entries: **0**. Duplicates
+removed: **0**. Known-deed recall for 1579/2021 and 2776/1983 did
+**not run** (no deed PDFs were available to load). Engine B portal
+hits recorded in the request ledger: **21 / 100** (79 remaining).
+
+### 20.2 FINAL_OUTPUT
+
+Path:
+`D:\ai_legal_clean\output\run_20261201_120758_Doc_1579_2021_Trichy_Joint_1\FINAL_OUTPUT`
+
+Files written (12:11:55 IST):
+
+| File | Size | Notes |
+|---|---|---|
+| `Final_EC_Ledger.json` | 1089 bytes | Empty ledger; `audit_status=INCOMPLETE_UNRESOLVED_PARCEL`; 0 transactions |
+| `EC_Coverage_Reconciliation.json` | 1630 bytes | One window, status `PRINT_FAILED` |
+| `EC_Coverage_Reconciliation.txt` | 930 bytes | Same in plain language |
+| `README.txt` | 2338 bytes | Explains that the Master EC is omitted when no certified survey PDF exists |
+
+**Not written:** `Master_Property_EC_*.pdf`, `Target_Deed_*.pdf`,
+`Parent_Deed_*.pdf`. No fake Master EC was created.
+
+### 20.3 Engine A (deed) — recorded, not re-opened
+
+The document search succeeded: 1 row, village **Ward -AG
+(K.Abishekapuram)**, survey **173/2H**, SRO Trichy Joint 1, Book 1.
+OCR captcha succeeded on attempt 1. The official deed PDF
+(`directPrintDwnLoad`) was **not** returned (“Government portal did
+not return a valid PDF binary”). Extraction JSON is empty (2 bytes).
+Lineage stopped at the root: 1 deed, depth 0, no edges, parent
+**2776/1983 not fetched**. Engine B still ran; the “skip Engine B if
+the root deed was not fetched” guard did not fire because the HTML
+search was marked `success: true` / `error: null`. Per the user,
+the deed-session question is left for later. This only records that
+today’s deed-PDF print failed in the same “no valid PDF” class as
+the EC prints.
+
+The Engine B search envelope therefore came from the HTML schedule
+plus survey-hierarchy expansion, not from a parsed deed PDF:
+villages `Ward -AG (K.Abishekapuram)`; surveys `173/2H`, `173/2`,
+`173`.
+
+The persistent request ledger still showed **0 / 100** when Engine B
+started, so Engine A’s document-search / deed-print calls were
+**not** counted in `output\ec_request_ledger.json`. The 21 hits
+below are Engine B only; today’s true portal load is at least 21
+plus those uncounted Engine A calls.
+
+### 20.4 Engine B windows and counts
+
+One count-first query, one window (no overflow, no split):
+
+| Window | Dates | Phase-1 `countNoRecords` | Status | PDF serials | JSON entries |
+|---|---|---|---|---|---|
+| UQ_01_Trichy_Joint_1_B01 | 01-Jan-1975 .. 01-Dec-2026 | **134** | `PRINT_FAILED` | 0 | 0 |
+
+- As-on date pinned: **01-Dec-2026**.
+- Threshold 190, so 134 stayed a single leaf. First contact tried
+  to print immediately (count ≤ 190), got the error page, then
+  deferred to Phase 2.
+- Print overlay on the last attempt carried
+  `txt_PeriodStartDt=01-Jan-1975`, `txt_PeriodEndDt=01-Dec-2026`,
+  `countNoRecords=134`, template 8400004, and an `appTransId` was
+  present (value not recorded here). The search result page had a
+  `#DocPropertyDesc` table (10 first-page rows + header). The 134
+  figure is the portal’s own count on the print overlay, not an
+  invented number.
+- Compared with 30 Nov 2026, when the first 1579 count was **206**
+  and overflowed the cap: today’s query used the three-survey
+  envelope above and as-on 01-Dec-2026. The difference is noted;
+  it was not re-probed (no extra live hits).
+- `OUT_OF_WINDOW_EXTRA`: none (no certificate was downloaded, so
+  in-window certification never ran).
+- Certified: **no**.
+- The run-summary line “Windows: 3” does not match the plan (1
+  window / 1 blocker); the reconciliation file is the accurate
+  count.
+
+### 20.5 Step-0-type finding (does print respect the window?)
+
+**Inconclusive — no certificate was issued.** This is not a
+`WINDOW_RESPECTED` or `PRINT_IGNORES_WINDOW` result. The print
+*request* included the searched window dates and `countNoRecords=134`.
+What came back was the same “Please retry after some time” HTML
+error page on four prints (first-contact + three Phase-2 fresh
+sessions, OCR captchas solved each time, including one that needed
+7 attempts). Because no iText certificate arrived, we cannot see
+whether a successful print would have been limited to
+01-Jan-1975 .. 01-Dec-2026 or would have overshot (the Job 05 /
+§19 question). Treat this the same way §19 already described a
+busy portal: `INCONCLUSIVE_PORTAL_BUSY` for the print step.
+
+No Playwright fallback ran after the direct prints failed, even
+though `--fetch-mode auto` was set.
+
+### 20.6 Recall, duplicates, hits
+
+- **Known-deed recall:** not evaluated. Reconciliation records
+  `known_deed_recall.ok=true` with empty findings because “no known
+  target/parent deeds were loaded.” That is a missing-input skip,
+  not a confirmation that 1579/2021 or 2776/1983 appear in the EC.
+  Both would have required a certified PDF (and a fetched parent
+  deed for 2776).
+- **JSON unique entries:** 0.
+- **Duplicates removed:** 0.
+- **Doc-less entries kept:** 0.
+- **Engine B ledger (IST 2026-12-01):** session=5,
+  getVillageDetails=4, search=4, print=4, download=4, captcha=0
+  (captcha attempts are still not a ledger category increment),
+  **total 21 / 100**, remaining 79. Circuit breaker closed. Daily
+  limit not reached. Search budget used: 4 of 30 (plan:
+  “searches so far 4”).
+
+### 20.7 What Bala can open
+
+The review folder is already on the PC:
+
+`D:\ai_legal_clean\output\run_20261201_120758_Doc_1579_2021_Trichy_Joint_1\FINAL_OUTPUT`
+
+There is no Master EC PDF to open in this run. `Final_EC_Ledger.json`
+is the empty, honest ledger. The rejected error-page bytes and
+search HTML remain under the run’s `_debug\` tree and are **not**
+committed. A later `--resume_run` of that folder, on a day when the
+portal will issue certificates, can retry the counted window without
+re-counting.
+
