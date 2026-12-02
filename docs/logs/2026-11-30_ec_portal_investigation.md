@@ -2657,3 +2657,69 @@ search, print or download requests. Nothing was left running.
 Engine A verdict (chain depth, cascade_fallback use, survey/village/SRO
 provenance, `fallback_resolved`), EC search, and Engine C: all pending a
 solved captcha. No code was changed in this run.
+
+## 29. t105u-t109u: captcha OCR rebuilt for the confirmed format (offline)
+
+Supersedes parts of §27.2. The owner confirmed the format from two screenshots (the labels are not
+recorded anywhere in the repo, logs or tests): **exactly 5 characters, each A-Z or 0-9; all 36 glyphs
+can occur, including O/0, I/1, S/5, B/8; all letters, all digits or any mix is valid** (the
+"at least one letter and one digit" rule was dropped on t108u). Look: yellow/grey page, regular thin
+grey grid, thick dark characters in navy / green / maroon, slightly warped, one dark thick diagonal
+strike line across the right-hand characters. The assistant that wrote this could not open the two
+screenshots (private attachments), so the look above is from the owner's description only.
+
+Why §28 failed (0/5 accepted, reads of 2-5 chars): the A-Z-only whitelist turned every digit into
+"no character", digit-to-letter folding invented letters, and the grid and strike line went into the
+OCR untouched.
+
+### 29.1 Changes (`ec_captcha_ocr.py`, `ec_captcha.py` unchanged apart from what §27 did)
+
+- Charset **A-Z0-9** by default; length **5** by default (env overrides
+  `AI_LEGAL_CAPTCHA_CHARSET`, `AI_LEGAL_CAPTCHA_LENGTH`). The stats-driven
+  charset/length learning is gone: the format is known.
+- **No digit-to-letter folding.** Only lowercase mass is merged into its uppercase twin. O/0, I/1,
+  S/5, B/8 are decided by probability at each of the 5 positions and by averaging across variants.
+  (Look-alike pairs are used only to avoid cutting one blurry glyph into two segments.)
+- **Grid removal is step 1 of every variant**; the raw image is never sent to the OCR.
+  Character masks come from two independent views (an "ink" channel that ignores the page's weakest
+  colour channel, so yellow pages work; and Lab colour distance from the median page colour), then:
+  Otsu, long horizontal/vertical line removal (a line pixel is kept where a thick stroke crosses it, so
+  stems crossing the grid survive), 1-2 px line opening, speck removal, closing.
+- **Strike line:** a rotated 1-px line-kernel opening finds the single long thin diagonal (angle with most
+  surviving pixels, at least 0.99 x image height long, at least 5:1 elongated); glyph strokes are shorter
+  and are not touched. Hard-erasing it was measured as the worst option on synthetic images, so the
+  variants **inpaint** it (cv2 Telea) or keep it.
+- 9 variants: colour / gray characters on pure white, ink and Lab masks (strike kept), ink / Lab /
+  colour inpainted (x3), ink / Lab inpainted (x4).
+- **Per-position decode:** raw CTC probabilities are cut into character segments, fitted to exactly 5
+  (weak noise segments dropped; one doubled-glyph run split, since CTC collapses "55"), each
+  segment keeps a 36-way probability vector, vectors are averaged over variants and the best glyph at
+  each position wins. An optional composition rule (`AI_LEGAL_CAPTCHA_REQUIRE_MIXED=1`, default off) uses an
+  exact dynamic programme.
+- Gates as before (length 5, per-char confidence, mean confidence, agreement); a gated reject
+  refreshes the image and costs no portal check. Refresh-first is unchanged.
+- **Debug images** (gitignored): `AI_LEGAL_CAPTCHA_DEBUG=1` writes `data/captcha_debug/grid_free_*.png`
+  (the cleaned characters-only image) and `variants_*.png` (every variant) so the cleaning can be checked
+  by eye. These are real captchas when run live; do not commit or share them.
+
+### 29.2 Measured (SYNTHETIC images only; real accuracy still unmeasured)
+
+`scripts/captcha_synth.py` draws 5-char labels in the described style (yellow/grey page, 10 px grey
+grid, warped navy/green/maroon glyphs, dark diagonal strike). On the PC (RapidOCR 1.4.4, raw-CTC path
+active), 60 images: **39/60 exact (65%) with gates off, 92% per character**; 49 passed the gates and 37 of
+those were exactly right. About 380 ms per solve. Per-variant exact on 40 images: raw-colour 21,
+ink/Lab strike kept 17, inpainted x3 25-26, inpainted x4 28-29 (hard-erased strike: 9-10, dropped).
+Most remaining errors are O/0 and I/1 (and O/Q), which are close to indistinguishable in the synthetic
+bold font; per-position probability and voting cannot beat a glyph the model cannot separate. Do
+not read 65% as the portal figure: the real font, warp and strike differ. The old pipeline's real-portal
+result was 0/5 and 28% per attempt in the earlier live logs.
+
+### 29.3 Not done / next
+
+- No real captcha images exist on the PC (no `data/captcha_samples`, none in run folders) and the two
+  screenshots were not readable here, so nothing was evaluated on real images. If those two screenshots
+  are cropped and saved as `<LABEL>_x.png` under `data/captcha_samples/` on the PC, `scripts/captcha_eval.py`
+  scores them. Set `AI_LEGAL_CAPTCHA_COLLECT=1` on the next run to collect labelled images (accepted
+  codes) automatically.
+- Gate thresholds remain untuned until real samples exist.
+- A small CNN trained on collected samples is the next step if O/0 and I/1 dominate.
