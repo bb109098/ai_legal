@@ -2789,8 +2789,8 @@ per-attempt acceptance above.
 
 Ledger today: session 3, getVillageDetails 4, search 4, print 1, download 1 = **13**. Engine A's direct
 fetches are not ledgered: about 2 sessions, 3 searches and 3 print+download pairs on top, so the true
-total is roughly 24 of the ~40 allowed, and 11 captcha GETs more than the 22 images counted above are
-not hits. Time: Engine A ~14 s; EC count-first 16:58:02-16:58:15 (3 searches); first print failure
+total is roughly 24 of the ~40 allowed. Captcha image GETs and check POSTs (22 images, 13 checks, plus one
+refresh per session) are not counted as hits. Time: Engine A ~14 s; EC count-first 16:58:02-16:58:15 (3 searches); first print failure
 16:58:24; end 16:58:30.
 
 ### 30.5 Findings / bugs
