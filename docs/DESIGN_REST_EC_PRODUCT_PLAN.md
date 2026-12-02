@@ -2,7 +2,7 @@
 
 **Audience:** external CTO review (Claude).  
 **Date:** 2 Dec 2026, Asia/Calcutta.  
-**Status:** CTO review received (`docs/AI_LEGAL_REST_EC_PLAN_v1.md`). Owner overrides are in `docs/AI_LEGAL_REST_EC_PLAN_v1_OWNER_NOTES.md` (no MailEC; official-app multi-bean JSON). WP-1–WP-4 are built offline only. REST is not the Engine B default yet. No new live TNREGINET calls in this pass.
+**Status:** CTO review received (`docs/AI_LEGAL_REST_EC_PLAN_v1.md`). Owner overrides are in `docs/AI_LEGAL_REST_EC_PLAN_v1_OWNER_NOTES.md` (no MailEC; official-app multi-bean JSON). WP-1–WP-5 are done. **WP-6 (2 Dec 2026):** captcha-free REST is now the default Engine B EC route (`--ec-route website` or `AI_LEGAL_EC_ROUTE=website` forces the old path). Website+captcha is fallback only when REST is unreachable or keeps erroring. Overflow / empty HTTP 200 is date-split, never MailEC. Official REST PDFs that draw past the A4 landscape MediaBox get a non-destructive `*_fullwidth.pdf` sibling (official file untouched). No new live TNREGINET calls in the WP-6 pass.
 
 **Repo:** `github.com/bb109098/ai_legal`, branch `fix/pr-lineage-citation-traversal-and-urban-tslr`. Working copy: `D:\ai_legal_clean` on DESKTOP-CDU07D5.  
 **Product:** deterministic Python title-scrutiny pipeline for Tamil Nadu TNREGINET records. No LLM at runtime. Engine A = deed + PR lineage. Engine B = EC fetch and resolution. Engine C = scrutiny opinion. Intended delivery: website, PWA, Chrome extension, Play Store, and App Store.
@@ -251,6 +251,14 @@ If two of the same user’s installs share one public IP, they may still share a
 4. Later: re-check `getDocument`; portable HTTP contract for the extension, then Android, then iOS; website / PWA hand-off only.
 5. Report “time until EC is ready” in chat / run logs only, not on the front end (already agreed).
 
+
+
+### 5.1 WP-6 implementation note (2 Dec 2026, Asia/Calcutta)
+
+REST is now wired as Engine B's main route in `ECEngineOrchestrator.run_for_engine_a_output` (and `--ec-route` on `run_scrutiny_pipeline.py`). Inputs are the planner's union queries from the full Engine A PR chain. Combined `frmECSurveyBeans` is the only search shape. Website-only spellings that are not on REST `loadVillage` (for example `K.Abishekapuram`) are skipped, not invented. A per-install `deviceUUID` lives in gitignored `data/rest_device_uuid` and is never logged. Tests and `simulate_live_portal` do not construct a live REST client unless one is injected.
+
+**REST EC page cut (t145u):** official REST PDFs are already A4 landscape (842 × 595 pt) with MediaBox = CropBox. On the WP-5 1975–16-Dec-2000 slice, table rules and the "Vol.No & Page." header are drawn out to about x = 912, past the box, so viewers clip the columns after Name of Claimant. The glyphs are in the file (pypdf / pdfplumber extract them). The 17-Dec-2000–01-Dec-2026 slice fitted inside the box. The official-app JS (`4015.*.js` `getECAndSurveyWiseEC`) posts only `viewECModel` plus `frmECSurveyBeans` — there is no page / orientation / format field to request a wider layout; that was not live-probed. Fix: `ec_rest_pdf_fit.write_fullwidth_copy` expands MediaBox / CropBox (and Trim / Bleed / Art if present) onto a `*_fullwidth.pdf` sibling and never overwrites the official PDF. Engine B/C `extract_tables` first widens the pdfplumber page so overflow columns are parsed even from the official file.
+
 Out of scope for the first wiring: Engine C changes; the parked Engine B AI reviewer; switching deed PDF download to REST before `getDocument` works; official IGR helpdesk API; any intercept or decrypt.
 
 ---
@@ -308,10 +316,10 @@ For reviewers only; future code must still resolve ids from combo loaders, not h
 
 ## Appendix B — Pointers
 
-- Investigation log: `docs/logs/2026-11-30_ec_portal_investigation.md`, especially §§31–32 (website print vs date window), §38 (static REST contract), §39 (live dry run), §40 (earlier internal plan), and §41–§42 (CTO briefing and WP-1–WP-4).
+- Investigation log: `docs/logs/2026-11-30_ec_portal_investigation.md`, especially §§31–32 (website print vs date window), §38 (static REST contract), §39 (live dry run), §40 (earlier internal plan), §41–§42 (CTO briefing and WP-1–WP-4), §43 (WP-5 live combined run), and §44 (WP-6 default route and REST PDF page-cut).
 - CTO review (verbatim copy): `docs/AI_LEGAL_REST_EC_PLAN_v1.md`. Owner overrides (no MailEC; multi-bean JSON): `docs/AI_LEGAL_REST_EC_PLAN_v1_OWNER_NOTES.md`.
 - Offline REST fixtures (WP-1): `tests/fixtures/ec_rest/` (see that folder's README). The official 22-page dry-run PDF is not committed; it stays gitignored under `captures/raw/rest_dryrun_20261202/`.
 - WP-5 live combined run (2 Dec 2026, section 43): `tests/fixtures/ec_rest/wp5_combined_1579_note.json`. Official PDFs (83 + 120 entries) are only under `D:\ai_legal_clean\output\rest_wp5_1579_2021_20261202\` (gitignored). A full-period combined call returned empty HTTP 200; date-split of the same 4-bean body succeeded. MailEC was not used.
-- Query model, footer parser, date-split / merge: `engines/engine_b/ec_rest_query.py`, `ec_rest_footer.py`, `ec_rest_split.py`. Tests: `tests/test_ec_rest_query.py`, `test_ec_rest_footer.py`, `test_ec_rest_split.py`. REST download cap constants live in `ec_constants.py` and do not change the website 190 path. REST is not the Engine B default yet.
+- Query model, footer parser, date-split / merge, REST client / runner, PDF fit: `engines/engine_b/ec_rest_query.py`, `ec_rest_footer.py`, `ec_rest_split.py`, `ec_rest_http.py`, `ec_rest_device_id.py`, `ec_rest_runner.py`, `ec_rest_pdf_fit.py`. Tests: `tests/test_ec_rest_query.py`, `test_ec_rest_footer.py`, `test_ec_rest_split.py`, `test_ec_rest_http.py`, `test_ec_rest_device_id.py`, `test_ec_rest_runner.py`, `test_ec_rest_pdf_fit.py`. REST download cap constants live in `ec_constants.py` and do not change the website 190 path. Default Engine B route is REST (WP-6).
 - Prior device / CORS matrix: `docs/DESIGN_DEVICE_SESSION_EC.md` §3 (still valid for who can call the portal; captcha becomes fallback-only under this plan).
 - Website EC design (count-first, 190-cap history): `docs/DESIGN_EC_FETCH_FOR_REVIEW.md`.

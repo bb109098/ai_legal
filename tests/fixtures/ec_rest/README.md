@@ -16,3 +16,7 @@ Offline proof only. No live portal calls are made from these files.
 
 The official 22-page dry-run PDF stays gitignored under `captures/raw/rest_dryrun_20261202/` (personal title records). Parser tests use the excerpt and the synthetic PDF. If the official PDF is present on the same machine, an optional test also parses it and expects 42, but that file is not committed.
 | `wp5_combined_1579_note.json` | WP-5 live combined run (2 Dec 2026): empty 200 on the full period; two date-split PDFs, 83 + 120 = 203 entries, both-village cross-check PASS. Official PDFs are not in git. |
+
+## WP-6 PDF page cut
+
+Official REST EC PDFs are not stored here (personal title records). The page-cut tests in `tests/test_ec_rest_pdf_fit.py` build a synthetic A4 landscape page with a column drawn past x = 842 and, when present on disk, optionally measure the gitignored WP-5 slice `output/rest_wp5_1579_2021_20261202/slice_01Jan1975_to_16Dec2000.pdf`. The official file is never rewritten; a `_fullwidth.pdf` copy is used for viewing.

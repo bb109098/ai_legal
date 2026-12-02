@@ -1,0 +1,442 @@
+"""Engine B REST EC runner: combined surveyWise, date-split, official PDFs.
+
+Captcha-free REST is the main Engine B route. This module:
+
+* takes Engine A union queries (full PR-chain villages + surveys, verbatim)
+* sends one combined ``frmECSurveyBeans`` surveyWise body
+* treats empty HTTP 200 / official overflow as overflow-without-count
+* date-splits under 180 via ``ec_rest_split.plan_windows``
+* never calls MailEC
+* writes the official PDF untouched, plus a ``_fullwidth.pdf`` copy when the
+  server drew columns past the MediaBox
+* falls back to the website+captcha path only when REST is unreachable or
+  keeps erroring (not for overflow, and not for the daily 1015 limit)
+
+No live HTTP happens unless the supplied client uses a live transport.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from datetime import date, datetime, timedelta
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from engines.engine_b.ec_rest_footer import FooterCountError, parse_entry_count_from_pdf
+from engines.engine_b.ec_rest_http import (
+    KIND_DAILY_LIMIT,
+    KIND_EMPTY_200,
+    KIND_ERROR,
+    KIND_NIL,
+    KIND_OVERFLOW,
+    KIND_PDF,
+    KIND_UNREACHABLE,
+    ClassifiedRestResponse,
+    RestEcClient,
+)
+from engines.engine_b.ec_rest_pdf_fit import write_fullwidth_copy
+from engines.engine_b.ec_rest_query import (
+    SurveyRef,
+    VillageUnit,
+    expand_union,
+    iter_beans,
+    split_sro_id,
+    survey_wise_body,
+)
+from engines.engine_b.ec_rest_split import (
+    KIND_OVERFLOW_NO_COUNT,
+    CountResult,
+    RestSplitError,
+    plan_windows,
+)
+
+STATUS_OK = "ok"
+STATUS_PARTIAL = "partial"
+STATUS_FALLBACK = "fallback"
+STATUS_FAILED = "failed"
+
+REASON_UNREACHABLE = "REST_UNREACHABLE"
+REASON_REPEATED_ERROR = "REST_REPEATED_ERROR"
+REASON_EMPTY_200_UNPROVEN = "EMPTY_200_UNPROVEN"
+REASON_DAILY_LIMIT = "DAILY_LIMIT"
+REASON_HARD_OVERFLOW = "HARD_OVERFLOW"
+REASON_SPLIT = "SPLIT_FAILED"
+REASON_NO_UNITS = "NO_RESOLVED_VILLAGES"
+
+_DATE_RE = re.compile(r"^(\d{1,2})-([A-Za-z]{3})-(\d{4})$")
+
+LogFn = Callable[[str], None]
+
+
+def _ist_tzinfo():
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo("Asia/Calcutta")
+    except Exception:
+        from datetime import timezone
+        return timezone(timedelta(hours=5, minutes=30))
+
+
+def yesterday_ist(today: Optional[date] = None) -> date:
+    current = today if today is not None else datetime.now(_ist_tzinfo()).date()
+    return current - timedelta(days=1)
+
+
+def format_rest_date(d: date) -> str:
+    return d.strftime("%d-%b-%Y")
+
+
+def parse_rest_date(text: str) -> date:
+    return datetime.strptime(text.strip(), "%d-%b-%Y").date()
+
+
+def cap_end_date(date_end: str, *, today: Optional[date] = None) -> str:
+    """Official app caps the EC end date at yesterday."""
+    end = parse_rest_date(date_end)
+    cap = yesterday_ist(today)
+    return format_rest_date(min(end, cap))
+
+
+def sro_id_from_plan(union: Mapping[str, Any], envelope: Optional[Mapping[str, Any]] = None) -> str:
+    for key in ("sro_id", "sroId"):
+        if union.get(key):
+            return split_sro_id(str(union[key]))
+    envelope = envelope or {}
+    search = envelope.get("search_sro") or {}
+    if search.get("sro_id"):
+        return split_sro_id(str(search["sro_id"]))
+    return ""
+
+
+def official_village_units(
+    union: Mapping[str, Any],
+    village_ids: Mapping[str, str],
+) -> Tuple[List[VillageUnit], List[str]]:
+    """Build combined-search units from the Engine A union, official IDs only.
+
+    Website-only spellings (e.g. ``K.Abishekapuram``) that are not in the
+    REST ``loadVillage`` map are skipped, not invented.
+    """
+    surveys: List[SurveyRef] = []
+    for pair in union.get("surveys") or []:
+        if isinstance(pair, (list, tuple)) and len(pair) >= 1:
+            surveys.append(SurveyRef(str(pair[0]).strip(), str(pair[1]).strip() if len(pair) > 1 else ""))
+        elif isinstance(pair, str) and pair.strip():
+            if "/" in pair:
+                no, sub = pair.split("/", 1)
+                surveys.append(SurveyRef(no.strip(), sub.strip()))
+            else:
+                surveys.append(SurveyRef(pair.strip(), ""))
+    if not surveys:
+        for meta in union.get("survey_meta") or []:
+            surveys.append(SurveyRef(str(meta.get("survey") or "").strip(), str(meta.get("subdivision") or "").strip()))
+    surveys = [s for s in surveys if s.survey_no]
+    if not surveys:
+        return [], list(union.get("deed_villages") or [])
+
+    names: List[str] = []
+    skipped: List[str] = []
+
+    def _consider(name: str) -> None:
+        label = (name or "").strip()
+        if not label:
+            return
+        if label in village_ids:
+            if label not in names:
+                names.append(label)
+        else:
+            if label not in skipped:
+                skipped.append(label)
+
+    for meta in union.get("village_meta") or []:
+        _consider(str(meta.get("portal_option") or meta.get("village") or ""))
+    for name in union.get("deed_villages") or []:
+        _consider(str(name))
+
+    if not names:
+        return [], skipped
+    units = expand_union([(n, str(village_ids[n])) for n in names], surveys)
+    return units, skipped
+
+
+def _safe_log(log: Optional[LogFn], message: str) -> None:
+    if log:
+        log(message)
+
+
+def _filename_date(text: str) -> str:
+    return (text or "").replace("-", "")
+
+
+def official_pdf_filename(query_id: str, date_start: str, date_end: str) -> str:
+    qid = re.sub(r"[^A-Za-z0-9_.-]+", "_", query_id or "union")
+    return "ec_rest_%s_%s_to_%s.pdf" % (qid, _filename_date(date_start), _filename_date(date_end))
+
+
+def _save_official_pdf(downloads_dir: str, query_id: str, date_start: str, date_end: str, pdf_bytes: bytes) -> str:
+    os.makedirs(downloads_dir, exist_ok=True)
+    path = os.path.join(downloads_dir, official_pdf_filename(query_id, date_start, date_end))
+    with open(path, "wb") as fh:
+        fh.write(pdf_bytes)
+    return path
+
+
+def _maybe_fullwidth(official_path: str, log: Optional[LogFn] = None) -> Optional[str]:
+    try:
+        result = write_fullwidth_copy(official_path)
+    except Exception as exc:
+        _safe_log(log, "      [!] fullwidth expand skipped: %s" % exc)
+        return None
+    dest = result.get("dest_path")
+    if dest and result.get("expanded"):
+        _safe_log(
+            log,
+            "      [+] wrote fullwidth copy (content x=%.1f, box %.1f -> %.1f); official PDF left untouched"
+            % (result.get("content_max_x") or 0.0, result.get("original_width") or 0.0, result.get("new_width") or 0.0),
+        )
+        return str(dest)
+    return None
+
+
+class RestDailyLimit(Exception):
+    """Official 1015 — stop this install for the IST day. Do not fallback."""
+
+
+class RestFallback(Exception):
+    """REST did not complete; the website+captcha path may run."""
+
+    def __init__(self, reason: str, message: str) -> None:
+        super().__init__("%s: %s" % (reason, message))
+        self.reason = reason
+        self.message = message
+
+
+def run_rest_union_queries(
+    union_queries: Sequence[Mapping[str, Any]],
+    *,
+    downloads_dir: str,
+    client: RestEcClient,
+    village_ids: Mapping[str, str],
+    harvested_envelope: Optional[Mapping[str, Any]] = None,
+    log: Optional[LogFn] = None,
+    today: Optional[date] = None,
+) -> Dict[str, Any]:
+    """Fetch official ECs for every union query. Never MailEC. Never log deviceUUID."""
+    summary: Dict[str, Any] = {
+        "enabled": True,
+        "status": STATUS_OK,
+        "reason": "",
+        "pdf_paths": [],
+        "fullwidth_paths": [],
+        "covered_sros": [],
+        "queries": [],
+        "skipped_villages": [],
+    }
+    error_streak = 0
+    pdf_seen = False
+
+    try:
+        for union in union_queries:
+            rec = _run_one_union(
+                union,
+                downloads_dir=downloads_dir,
+                client=client,
+                village_ids=village_ids,
+                envelope=harvested_envelope,
+                log=log,
+                today=today,
+                error_streak_holder={"n": error_streak},
+            )
+            error_streak = rec.pop("_error_streak", error_streak)
+            if rec.get("pdf_seen"):
+                pdf_seen = True
+            summary["queries"].append({k: v for k, v in rec.items() if k != "pdf_seen"})
+            for path in rec.get("pdf_paths") or []:
+                summary["pdf_paths"].append(path)
+            for path in rec.get("fullwidth_paths") or []:
+                summary["fullwidth_paths"].append(path)
+            skipped = rec.get("skipped_villages") or []
+            for name in skipped:
+                if name not in summary["skipped_villages"]:
+                    summary["skipped_villages"].append(name)
+            if rec.get("status") == STATUS_OK and rec.get("sro_name"):
+                summary["covered_sros"].append(rec["sro_name"])
+            elif rec.get("status") == STATUS_FAILED:
+                summary["status"] = STATUS_FAILED
+                summary["reason"] = rec.get("reason") or REASON_SPLIT
+                return summary
+        if summary["pdf_paths"]:
+            summary["status"] = STATUS_OK if all(
+                q.get("status") == STATUS_OK for q in summary["queries"]
+            ) else STATUS_PARTIAL
+        elif not summary["queries"]:
+            summary["status"] = STATUS_FAILED
+            summary["reason"] = REASON_NO_UNITS
+        return summary
+    except RestFallback as exc:
+        _safe_log(log, "[!] REST will fall back to website+captcha (%s): %s" % (exc.reason, exc.message))
+        summary["status"] = STATUS_FALLBACK
+        summary["reason"] = exc.reason
+        if pdf_seen and summary["pdf_paths"]:
+            # We already have some official PDFs; still report fallback so the
+            # caller can decide, but keep the paths.
+            summary["status"] = STATUS_PARTIAL
+        return summary
+    except RestDailyLimit as exc:
+        _safe_log(log, "[!] REST daily search limit (1015). Not falling back to the website path.")
+        summary["status"] = STATUS_FAILED
+        summary["reason"] = REASON_DAILY_LIMIT
+        summary["message"] = str(exc)
+        return summary
+    except RestSplitError as exc:
+        _safe_log(log, "[!] REST date-split failed (%s): %s" % (exc.code, exc))
+        summary["status"] = STATUS_FAILED
+        summary["reason"] = exc.code or REASON_SPLIT
+        return summary
+
+
+def _run_one_union(
+    union: Mapping[str, Any],
+    *,
+    downloads_dir: str,
+    client: RestEcClient,
+    village_ids: Mapping[str, str],
+    envelope: Optional[Mapping[str, Any]],
+    log: Optional[LogFn],
+    today: Optional[date],
+    error_streak_holder: Dict[str, int],
+) -> Dict[str, Any]:
+    qid = str(union.get("query_id") or union.get("sro_name") or "union")
+    sro_name = str(union.get("sro_name") or "")
+    sro_id = sro_id_from_plan(union, envelope)
+    if not sro_id:
+        raise RestFallback(REASON_REPEATED_ERROR, "union query %s has no sro_id" % qid)
+
+    units, skipped = official_village_units(union, village_ids)
+    rec: Dict[str, Any] = {
+        "query_id": qid,
+        "sro_name": sro_name,
+        "sro_id": sro_id,
+        "skipped_villages": skipped,
+        "status": STATUS_OK,
+        "reason": "",
+        "windows": [],
+        "pdf_paths": [],
+        "fullwidth_paths": [],
+        "pdf_seen": False,
+    }
+    if skipped:
+        _safe_log(log, "      [i] %s: skipped village spellings not in REST loadVillage: %s" % (qid, ", ".join(skipped)))
+    if not units:
+        rec["status"] = STATUS_FAILED
+        rec["reason"] = REASON_NO_UNITS
+        _safe_log(log, "      [!] %s: no official REST village IDs resolved; not inventing labels" % qid)
+        return rec
+
+    date_start = str(union.get("date_start") or "01-Jan-1975")
+    date_end = cap_end_date(str(union.get("date_end") or format_rest_date(yesterday_ist(today))), today=today)
+    beans = iter_beans(units)
+    _safe_log(
+        log,
+        "      [REST] %s: combined surveyWise, %s bean(s), %s to %s (MailEC never used)"
+        % (qid, len(beans), date_start, date_end),
+    )
+
+    cache: Dict[Tuple[str, str], ClassifiedRestResponse] = {}
+    pdf_seen = {"n": 0}
+    empty_child = {"n": 0}
+
+    def _fetch(start: str, end: str) -> ClassifiedRestResponse:
+        key = (start, end)
+        if key in cache:
+            return cache[key]
+        body = survey_wise_body(
+            sro_id=sro_id,
+            reg_sro_name=sro_name,
+            beans=beans,
+            date_start=start,
+            date_end=end,
+        )
+        resp = client.survey_wise(body)
+        cache[key] = resp
+        return resp
+
+    def count_fn(start: str, end: str) -> CountResult:
+        resp = _fetch(start, end)
+        if resp.kind == KIND_PDF:
+            error_streak_holder["n"] = 0
+            pdf_seen["n"] += 1
+            try:
+                count = parse_entry_count_from_pdf(resp.pdf_bytes or b"")
+            except FooterCountError as exc:
+                raise RestSplitError("FOOTER_COUNT", str(exc), date_start=start, date_end=end)
+            return CountResult.of(count)
+        if resp.kind == KIND_NIL:
+            error_streak_holder["n"] = 0
+            return CountResult.nil()
+        if resp.kind in (KIND_EMPTY_200, KIND_OVERFLOW):
+            error_streak_holder["n"] = 0
+            if resp.kind == KIND_EMPTY_200 and pdf_seen["n"] == 0 and (start, end) != (date_start, date_end):
+                empty_child["n"] += 1
+                if empty_child["n"] >= 2:
+                    raise RestFallback(
+                        REASON_EMPTY_200_UNPROVEN,
+                        "narrower date windows also returned empty HTTP 200 before any PDF; not burning the daily budget",
+                    )
+            return CountResult.overflow()
+        if resp.kind == KIND_DAILY_LIMIT:
+            raise RestDailyLimit("official REST daily search limit")
+        if resp.kind == KIND_UNREACHABLE:
+            error_streak_holder["n"] += 1
+            raise RestFallback(REASON_UNREACHABLE, resp.message or "REST unreachable")
+        error_streak_holder["n"] += 1
+        if error_streak_holder["n"] >= 2:
+            raise RestFallback(REASON_REPEATED_ERROR, resp.message or "repeated REST errors")
+        raise RestFallback(REASON_REPEATED_ERROR, resp.message or "unexpected REST response")
+
+    windows = plan_windows(count_fn, date_start, date_end)
+    rec["pdf_seen"] = pdf_seen["n"] > 0
+
+    for window in windows:
+        item = {
+            "date_start": window.date_start,
+            "date_end": window.date_end,
+            "count": window.count,
+            "status": window.status,
+            "pdf_saved": None,
+            "fullwidth_pdf": None,
+        }
+        if window.status == "nil" or int(window.count or 0) == 0:
+            rec["windows"].append(item)
+            continue
+        resp = cache.get((window.date_start, window.date_end))
+        if resp is None or resp.kind != KIND_PDF or not resp.pdf_bytes:
+            # Should not happen: plan_windows already counted this window as ok.
+            resp = _fetch(window.date_start, window.date_end)
+        if resp.kind != KIND_PDF or not resp.pdf_bytes:
+            raise RestSplitError(
+                "MISSING_PDF",
+                "window %s to %s was planned as a download but no PDF was returned" % (window.date_start, window.date_end),
+            )
+        official = _save_official_pdf(downloads_dir, qid, window.date_start, window.date_end, resp.pdf_bytes)
+        item["pdf_saved"] = official
+        rec["pdf_paths"].append(official)
+        _safe_log(log, "      [+] official REST EC saved (%s entries): %s" % (window.count, os.path.basename(official)))
+        fullwidth = _maybe_fullwidth(official, log)
+        if fullwidth:
+            item["fullwidth_pdf"] = fullwidth
+            rec["fullwidth_paths"].append(fullwidth)
+        rec["windows"].append(item)
+    return rec
+
+
+def rest_stage_allowed(*, simulate_live_portal: bool, rest_client: Optional[Any], in_pytest: Optional[bool] = None) -> bool:
+    """Live REST is not constructed under pytest or simulate unless a client is injected."""
+    if rest_client is not None:
+        return True
+    if simulate_live_portal:
+        return False
+    if in_pytest is None:
+        in_pytest = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    if in_pytest:
+        return False
+    return True

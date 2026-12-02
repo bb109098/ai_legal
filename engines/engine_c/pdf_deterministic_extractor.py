@@ -47,7 +47,20 @@ if hasattr(sys.stdout, 'reconfigure'):
 
 
 class PDFDeterministicExtractor:
+
     """Deterministic extractor for official TNREGINET Certificate of Encumbrance PDFs."""
+
+    @staticmethod
+    def _plumber_page_unclipped(page):
+        """Widen a pdfplumber page so table extract includes glyphs past MediaBox."""
+        try:
+            from ec_rest_pdf_fit import unclip_plumber_page
+        except ImportError:
+            try:
+                from engines.engine_b.ec_rest_pdf_fit import unclip_plumber_page
+            except ImportError:
+                return page
+        return unclip_plumber_page(page)
 
     ORGANIZATION_KEYWORDS = [
         "bank", "வங்கி", "limited", "லிமிடெட்", "லிமிெடட்", "ltd", "pvt", "பிரைவேட்", "private",
@@ -340,7 +353,7 @@ class PDFDeterministicExtractor:
             import pdfplumber
             with pdfplumber.open(pdf_path) as pdf:
                 for p_idx, page in enumerate(pdf.pages):
-                    tables = page.extract_tables()
+                    tables = PDFDeterministicExtractor._plumber_page_unclipped(page).extract_tables()
                     for t_idx, t in enumerate(tables):
                         if not t:
                             continue
@@ -1057,7 +1070,7 @@ class PDFDeterministicExtractor:
                 with pdfplumber.open(pdf_path) as plumb:
                     page_slice = plumb.pages[start_page:start_page + 2] if start_page < len(plumb.pages) else plumb.pages[:2]
                     for p in page_slice:
-                        tables = p.extract_tables()
+                        tables = PDFDeterministicExtractor._plumber_page_unclipped(p).extract_tables()
                         for t in tables:
                             if len(t) >= 2 and len(t[0]) >= 6:
                                 header = " ".join([str(c) for c in t[0] if c])

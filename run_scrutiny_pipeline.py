@@ -100,6 +100,12 @@ Example:
                         choices=["direct", "browser", "auto"],
                         help="EC fetch transport: direct (HTTP printEC), browser (Playwright clicks the portal Print link), "
                              "or auto (direct, then browser fallback after print failures). Default auto.")
+    parser.add_argument("--ec-route", dest="ec_route", default=None,
+                        choices=["rest", "website"],
+                        help="Engine B EC route: captcha-free official-app REST (default) or "
+                             "website+captcha. REST falls back to the website path only when "
+                             "it is unreachable or keeps erroring. Env: AI_LEGAL_EC_ROUTE.")
+
     parser.add_argument("--ec-max-searches", "--ec_max_searches", dest="ec_max_searches", type=int, default=None,
                         help="Hard budget of EC searches for the count-first queries (default 60; env AI_LEGAL_EC_MAX_SEARCHES)")
     parser.add_argument("--ec-no-session-reuse", "--ec_no_session_reuse", dest="ec_no_session_reuse", action="store_true",
@@ -297,6 +303,7 @@ Example:
         ec_session_reuse=False if args.ec_no_session_reuse else None,
         ec_count_first=False if args.ec_legacy else None,
         fetch_mode=args.fetch_mode,
+        ec_route=args.ec_route,
     )
 
     # =========================================================================

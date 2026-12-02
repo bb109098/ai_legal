@@ -13,27 +13,36 @@ import pytest
 
 from pdf_deterministic_extractor import PDFDeterministicExtractor as X
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_JOB02_NAME = "EC_JOB_02_MASTER_SRO_PRIMARY_Trichy_Joint_1_B01_Trichy_Joint_1_01-Jan-1975_to_12-Nov-2026.pdf"
 CANDIDATE_PDFS = [
-    Path("/workspace/uploads/run_1579_2021_221335/run_20261112_221335_Doc_1579_2021_Trichy_Joint_1/ec_engine_full_trace/downloaded_ec_pdfs/EC_JOB_02_MASTER_SRO_PRIMARY_Trichy_Joint_1_B01_Trichy_Joint_1_01-Jan-1975_to_12-Nov-2026.pdf"),
-    Path("/workspace/uploads/run_1579_2021_214255/run_20261112_214255_Doc_1579_2021_Trichy_Joint_1/ec_engine_full_trace/downloaded_ec_pdfs/EC_JOB_02_MASTER_SRO_PRIMARY_Trichy_Joint_1_B01_Trichy_Joint_1_01-Jan-1975_to_12-Nov-2026.pdf"),
-    Path("/workspace/uploads/run_222543_ec_inspect/ec_engine_full_trace__downloaded_ec_pdfs__EC_JOB_02_MASTER_SRO_PRIMARY_Trichy_Joint_1_B01_Trichy_Joint_1_01-Jan-1975_to_12-Nov-2026.pdf"),
+    Path("/workspace/uploads/run_1579_2021_221335/run_20261112_221335_Doc_1579_2021_Trichy_Joint_1/ec_engine_full_trace/downloaded_ec_pdfs") / _JOB02_NAME,
+    Path("/workspace/uploads/run_1579_2021_214255/run_20261112_214255_Doc_1579_2021_Trichy_Joint_1/ec_engine_full_trace/downloaded_ec_pdfs") / _JOB02_NAME,
+    Path("/workspace/uploads/run_222543_ec_inspect/ec_engine_full_trace__downloaded_ec_pdfs__" + _JOB02_NAME),
+    _REPO_ROOT / "output" / "run_20261112_221335_Doc_1579_2021_Trichy_Joint_1" / "ec_engine_full_trace" / "downloaded_ec_pdfs" / _JOB02_NAME,
+    _REPO_ROOT / "output" / "run_20261112_214255_Doc_1579_2021_Trichy_Joint_1" / "ec_engine_full_trace" / "downloaded_ec_pdfs" / _JOB02_NAME,
+    _REPO_ROOT / "output" / "run_20261112_222543_Doc_1579_2021_Trichy_Joint_1" / "ec_engine_full_trace" / "downloaded_ec_pdfs" / _JOB02_NAME,
 ]
 
 
-def _find_pdf() -> Path:
+def _find_pdf():
+    """Return a real file path, or None. Do not return Path() — on Windows that is '.' and is truthy."""
     for p in CANDIDATE_PDFS:
-        if p.is_file() and p.stat().st_size > 50_000:
-            return p
-    return Path()
+        try:
+            if p.is_file() and p.stat().st_size > 50_000:
+                return p
+        except OSError:
+            continue
+    return None
 
 
 PDF = _find_pdf()
-SKIP = pytest.mark.skipif(not PDF, reason="Saved 1579 Job 02 EC PDF not available on this machine")
+SKIP = pytest.mark.skipif(PDF is None, reason="Saved 1579 Job 02 EC PDF not available on this machine")
 
 
 @pytest.fixture(scope="module")
 def entries():
-    if not PDF:
+    if PDF is None:
         pytest.skip("Saved 1579 Job 02 EC PDF not available on this machine")
     return X._extract_survey_ec_entries(str(PDF), "Trichy Joint 1")
 

@@ -28,7 +28,10 @@ from ec_date_splitter import ECDateSplitter
 from ec_master_merger import ECMasterMerger
 from ec_final_output import write_final_output
 from ec_portal_client import ECPortalClient, PortalDailyLimitError
-from ec_constants import overflow_threshold, normalize_fetch_mode, FETCH_MODE_DIRECT, FETCH_MODE_AUTO, FETCH_MODE_BROWSER
+from ec_constants import overflow_threshold, normalize_fetch_mode, normalize_ec_route, FETCH_MODE_DIRECT, FETCH_MODE_AUTO, FETCH_MODE_BROWSER, EC_ROUTE_REST, EC_ROUTE_WEBSITE
+from ec_rest_runner import run_rest_union_queries, rest_stage_allowed, STATUS_OK, STATUS_PARTIAL, STATUS_FALLBACK, STATUS_FAILED
+from ec_rest_device_id import load_or_create_device_uuid
+from ec_rest_http import RestEcClient
 from ec_run_layout import ensure_run_layout, existing_downloads_dir, rejected_prints_dir, debug_dir, user_log_path, debug_log_path, LEGACY_DEED_PDF_NAME
 from ec_request_ledger import RequestLedger, default_ledger_path
 from ec_user_log import RunLogger
@@ -214,6 +217,9 @@ class ECEngineOrchestrator:
         ec_session_reuse: Optional[bool] = None,
         ec_count_first: Optional[bool] = None,
         fetch_mode: Optional[str] = None,
+        ec_route: Optional[str] = None,
+        rest_client=None,
+        rest_village_ids: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """
         Runs the full EC Engine workflow using an Engine A PR lineage directory as input.
@@ -223,6 +229,13 @@ class ECEngineOrchestrator:
         are counted first and date-halved only while count > ec_max_records (default 190,
         AI_LEGAL_EC_MAX_RECORDS). Final windows are saved to <run>/ec_query_plan.json and reused on
         rerun. Survey-wise jobs of an SRO covered by a union query are not searched again.
+
+        EC route (default REST; override with ec_route= or AI_LEGAL_EC_ROUTE=website):
+        captcha-free official-app REST is tried first (combined multi-bean, date-split under
+        180, no MailEC). The website+captcha path runs only when REST is unreachable or keeps
+        erroring. Official REST PDFs are saved untouched; a ``_fullwidth.pdf`` copy is written
+        when the server drew columns past the page box. Live REST is not started under pytest
+        or simulate_live_portal unless a rest_client is injected.
         """
         def log(msg: str):
             if log_callback:
@@ -536,8 +549,54 @@ class ECEngineOrchestrator:
                          "search_step_transient_retries": 0, "session_reuse_enabled": session_reuse,
                          "phase1_counts": 0, "phase2_downloads": 0, "phase2_sessions": 0}
         cf_summary: Dict[str, Any] = {"enabled": bool(count_first and plan.get("union_queries")), "queries": []}
+        rest_summary: Dict[str, Any] = {"enabled": False, "status": "skipped", "reason": ""}
+        route = normalize_ec_route(ec_route)
+        log(f"[*] EC route: {route} (website+captcha is fallback only when REST is unreachable or keeps erroring)")
 
-        if count_first and plan.get("union_queries"):
+        run_website_union = bool(count_first and plan.get("union_queries"))
+        if route == EC_ROUTE_REST and plan.get("union_queries") and rest_stage_allowed(
+            simulate_live_portal=simulate_live_portal, rest_client=rest_client
+        ):
+            log("\n[STAGE 2a-REST] Combined official-app surveyWise (full Engine A chain; MailEC is never used)...")
+            active_client = rest_client
+            if active_client is None:
+                # Live client: UUID stays in a gitignored local file and is not logged.
+                active_client = RestEcClient(device_uuid=load_or_create_device_uuid())
+            rest_summary = run_rest_union_queries(
+                plan.get("union_queries") or [],
+                downloads_dir=layout["downloads"],
+                client=active_client,
+                village_ids=rest_village_ids or {},
+                harvested_envelope=plan.get("harvested_envelope") or {},
+                log=log,
+            )
+            rest_summary["enabled"] = True
+            plan["rest_ec"] = {k: v for k, v in rest_summary.items() if k != "enabled"}
+            for path in rest_summary.get("pdf_paths") or []:
+                if path and path not in collected_pdf_paths:
+                    collected_pdf_paths.append(path)
+            for name in rest_summary.get("covered_sros") or []:
+                union_sros.add(name)
+            status = rest_summary.get("status")
+            if status in (STATUS_OK, STATUS_PARTIAL) and rest_summary.get("pdf_paths"):
+                run_website_union = False
+                log(f"      [=] REST complete ({status}): {len(rest_summary.get('pdf_paths') or [])} official PDF(s)")
+            elif status == STATUS_FALLBACK:
+                run_website_union = bool(count_first and plan.get("union_queries"))
+                log(f"      [!] REST fallback to website+captcha ({rest_summary.get('reason')})")
+            else:
+                # 1015, hard overflow, unresolved villages: do not also burn the website path
+                run_website_union = False
+                log(f"      [!] REST stopped without website fallback ({rest_summary.get('reason') or status})")
+        elif route == EC_ROUTE_WEBSITE:
+            rest_summary = {"enabled": False, "status": "skipped", "reason": "website_route"}
+        elif route == EC_ROUTE_REST:
+            rest_summary = {"enabled": False, "status": "skipped", "reason": "simulate_or_test_without_client"}
+            log("      [i] REST not started in simulate/test without an injected client; website path may run.")
+
+        cf_summary["rest"] = rest_summary
+
+        if run_website_union:
             log("\n[STAGE 2a] Count-first combined EC queries (all deed surveys + villages per SRO)...")
             cf_plan_path = os.path.join(engine_a_run_dir, EC_QUERY_PLAN_FILENAME)
             cf_state: Dict[str, Any] = {"session": None, "ss": None, "fresh_needed": True, "phase": "count"}
@@ -1409,6 +1468,8 @@ class ECEngineOrchestrator:
             "ledger_json": master_ledger.get("_saved_json"),
             "output_dir": output_base_dir,
             "final_output_dir": os.path.join(engine_a_run_dir, "FINAL_OUTPUT"),
+            "ec_route": route,
+            "rest_ec": rest_summary,
         }
 
 

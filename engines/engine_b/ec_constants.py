@@ -169,3 +169,25 @@ def rest_min_span_days() -> int:
 
 def rest_max_bisection_depth() -> int:
     return _env_int("AI_LEGAL_EC_REST_MAX_BISECTION_DEPTH", EC_REST_MAX_BISECTION_DEPTH)
+
+# ---------------------------------------------------------------------------
+# Engine B route: official-app REST is the default; website+captcha is fallback
+# ---------------------------------------------------------------------------
+EC_ROUTE_REST = "rest"
+EC_ROUTE_WEBSITE = "website"
+EC_ROUTE_DEFAULT = EC_ROUTE_REST
+ENV_EC_ROUTE = "AI_LEGAL_EC_ROUTE"
+
+
+def normalize_ec_route(value: str | None) -> str:
+    text = (value or "").strip().lower()
+    if text in ("", "default", "auto"):
+        import os
+        env = os.environ.get(ENV_EC_ROUTE, "").strip().lower()
+        text = env or EC_ROUTE_DEFAULT
+    if text in ("web", "website", "portal", "captcha"):
+        return EC_ROUTE_WEBSITE
+    if text in ("rest", "app", "official-app", "official_app"):
+        return EC_ROUTE_REST
+    return EC_ROUTE_DEFAULT
+

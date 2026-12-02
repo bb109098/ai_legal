@@ -69,3 +69,10 @@ captures/**/*.dex
 
 # Local pip cache used when installing a D-drive venv. Never commit.
 .pip-cache/
+
+# Per-install official-app REST deviceUUID (not a login token). Never commit.
+data/rest_device_uuid
+data/rest_device_uuid.txt
+
+# Local pytest install used with system site-packages. Never commit.
+.pytest-libs/

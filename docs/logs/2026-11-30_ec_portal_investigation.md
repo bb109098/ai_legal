@@ -3864,3 +3864,23 @@ The full-period combined call returned **HTTP 200, official JSON content-type, 0
 - `17-Dec-2000` to `01-Dec-2026`: official PDF, 60 pages, footer **120**, same header villages/surveys, date window honoured, includes 1579/2021, village cross-check PASS.
 
 Together **83 + 120 = 203** entries, both slices under 180. The mixed-village payload is valid; the full-period call failed only on size. The earlier website union count was 206 (as-on 02-Dec-2026, and a `K.Abishekapuram` spelling in the website envelope). Official PDFs are only on D at `output/rest_wp5_1579_2021_20261202/` (not committed). Sanitized fixture note: `tests/fixtures/ec_rest/wp5_combined_1579_note.json`.
+
+## 44. WP-6 — REST is the default Engine B route; REST PDF page-cut (2 Dec 2026, 21:30 IST)
+
+No new live portal calls. Official WP-5 PDFs were only measured locally and were not committed.
+
+### Default route
+
+Captcha-free official-app REST is now the main Engine B EC path (`normalize_ec_route`, default `rest`; `--ec-route website` or `AI_LEGAL_EC_ROUTE=website` keeps the website+captcha path). Inputs are the planner union queries built from Engine A's full PR chain (verbatim official village labels + all chain surveys). One combined `frmECSurveyBeans` body. Empty HTTP 200 and official `1000002` are overflow-without-count and are date-split under 180 by `ec_rest_split.plan_windows`. MailEC is never called. A per-install `deviceUUID` is stored in gitignored `data/rest_device_uuid` and is never logged. Official PDFs land in the run's `_debug/downloaded_ec_pdfs/` folder and feed the existing merger / Engine C path. Website+captcha runs only when REST is unreachable or keeps erroring, not for overflow and not for daily-limit `1015`. Tests and `simulate_live_portal` do not construct a live REST client unless one is injected.
+
+### Why the REST EC looks cut off
+
+Measured `output/rest_wp5_1579_2021_20261202/slice_01Jan1975_to_16Dec2000.pdf` (40 pages): every page is already A4 landscape, MediaBox = CropBox = TrimBox = BleedBox = ArtBox = `[0, 0, 842, 595]`, no rotation. The server drew the entry table slightly wider than that box: pdfplumber chars go to x1 ≈ 911.9 (579 glyphs with x1 > 842; 501 with x0 ≥ 842), and table rules go to ≈ 909.7. The glyphs sitting past the right edge on page 1 are the rest of the "Vol.No & Page. No / தொகுதி எண் மற்றும் பக்க எண்" header after "Name of Claimant". pypdf `extract_text` and pdfplumber `extract_tables` already see those columns on the official file (last-column volume/page values such as `3623, 425` are present). Viewers clip at the MediaBox, which is what looks like a page cut. The later slice `slice_17Dec2000_to_01Dec2026.pdf` maxes out at x1 ≈ 775.4 and does not overflow.
+
+This is a server layout that is wider than the page box, not a truncated download and not a missing column in the file.
+
+The official-app bundle `4015.e96959ff83352487.js` (`getECAndSurveyWiseEC`) posts `{...viewECModel, frmECSurveyBeans}`. The model fields are district / zone / SRO / revenue ids, dates, langId, mailId, and name. There is no page-size, orientation, or paper-format field on that request. Landscape hits elsewhere in the APK are Ionic UI orientation, not PDF paper. That was not live-probed.
+
+### Non-destructive fix
+
+`engines/engine_b/ec_rest_pdf_fit.py` writes a sibling `*_fullwidth.pdf` with MediaBox / CropBox (and Trim / Bleed / Art if present) expanded to the content width plus a margin. The official PDF is refused as a destination and is left byte-for-byte untouched. Engine B/C `PDFDeterministicExtractor.extract_tables` widens the pdfplumber page first so overflow columns are parsed even when only the official file is present. The REST runner writes the official PDF into the run folder, then a fullwidth copy when overflow is detected.
