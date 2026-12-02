@@ -2599,3 +2599,61 @@ reject cap, no forever-loop, stats without codes); updated Engine A order /
 cascade / `fallback_resolved` tests and two planner tests. Captcha tests
 use a faked recogniser and synthetic images only; no real captcha literal is
 committed.
+
+## 28. t104u: live run 1579/2021 Trichy Joint 1, stopped at the captcha (Wed 2 Dec 2026, 16:24 IST)
+
+Authorised by the owner (t104u). PC checkout at HEAD 55037ad, fresh run
+`run_20261202_162446_Doc_1579_2021_Trichy_Joint_1` (the old 154853 run was
+not resumed). Command: `run_scrutiny_pipeline.py --doc 1579 --year 2021
+--sro "Trichy Joint 1" --sro_id "20445:1" --no_browser --output_dir output
+--fetch-mode direct`, captcha mode auto.
+
+### 28.1 Result
+
+Engine A never got past the portal session captcha. No deed, PDF, EC or
+Engine C output was produced, so the Engine A verdict is still open. The
+run was stopped at the typed-prompt fallback, which a remote shell cannot
+complete (instruction: stop and report).
+
+### 28.2 Captcha measurements (from `data/captcha_stats.jsonl`; counts only, no codes)
+
+| | |
+|---|---|
+| Refresh-first | worked (one discarded image, then fresh captures) |
+| Images fetched / OCR calls | 9 (plus 1 for the typed prompt) |
+| Gated, not submitted | 4 (1 low_confidence, 3 wrong_length: reads of 2 to 3 chars) |
+| Submitted to checkCaptcha | 5 (the cap) |
+| Accepted | **0 / 5** |
+| Read length of submitted reads | 5, 5, 4, 4, 4 (mean conf 0.80 to 0.91, min 0.45 to 0.78) |
+| Per-attempt time | fetch 95 to 205 ms; preprocess about 50 ms; OCR about 165 ms; check about 90 ms (one 1.4 s) |
+| First call | 1.65 s (cold model load) |
+| Time to give up on OCR | about 5 s (16:24:50 to 16:24:54) |
+
+### 28.3 What this says
+
+- The gates did not stop confident-looking wrong reads: all five
+  submitted reads had mean confidence 0.80+ and were rejected. High
+  confidence is therefore not predictive yet.
+- Read lengths sit at 2 to 5 and the length rejects are short (2 to 3).
+  Under the A-Z whitelist a digit glyph is treated as "no character", so
+  digit-bearing captchas come out short. This is consistent with the
+  captcha containing digits (or with the model simply being weak on this
+  font); it is not proof. The cheap test is to repeat with
+  `AI_LEGAL_CAPTCHA_CHARSET=alnum` plus `AI_LEGAL_CAPTCHA_COLLECT=1`.
+- With no labelled sample, the thresholds cannot be tuned. The first typed
+  success under COLLECT=1 yields the first labelled image for
+  `scripts/captcha_eval.py`.
+
+### 28.4 Hits
+
+The request ledger recorded nothing for 2026-12-02 (captcha GETs and
+checkCaptcha POSTs are not ledgered; the session init happened before any
+record). Actual portal traffic: 1 session init, 10 captcha GETs
+(1 refresh, 9 fetches) + 1 for the typed prompt, 5 checkCaptcha POSTs. No
+search, print or download requests. Nothing was left running.
+
+### 28.5 Not done
+
+Engine A verdict (chain depth, cascade_fallback use, survey/village/SRO
+provenance, `fallback_resolved`), EC search, and Engine C: all pending a
+solved captcha. No code was changed in this run.
