@@ -3659,3 +3659,164 @@ their PC has confirmed a PDF or a documented limit/error, with the
 same count checks and daily hit ledger as the website path. The
 website `/portal/webHP` client remains the fallback.
 
+## 39. Live REST dry run — captcha-free EC PDF for 1579/2021 (2 Dec 2026, 19:31 IST)
+
+Owner approved one careful live dry run from DESKTOP-CDU07D5 (t138u /
+widget Yes): call the official app's public REST path for the standing
+case (Trichy Joint 1, surveys 173/2 and 173/2H, K.Abishekapuram /
+Ward -AG, 01-Jan-1975 to yesterday), record status codes, and do not
+switch the website engines over yet.
+
+Ran from the PC at 19:31 IST on 2 Dec 2026 with Python `requests`
+2.32.5, TLS verified (`verify=True`), `POST` JSON to
+`https://tnreginet.gov.in/portal/rest/…`, `Content-Type:
+application/json`, and a runtime-generated `deviceUUID` header (value
+not logged, not written to disk, not committed). No captcha, no login,
+no JWT, no hardcoded secret. HTTP Toolkit was not used. The dry-run
+script and any PDF live under the gitignored folder
+`captures/raw/rest_dryrun_20261202/`.
+
+### 39.1 User-Agent is required
+
+The first POST of `ECViewRest/loadAllDistrict` at 19:31:01 IST, using
+the default Python-requests `User-Agent`, was closed by the server
+with no HTTP response (`Connection aborted` /
+`RemoteDisconnected`). A GET of `https://tnreginet.gov.in/` in the
+same minute returned HTTP 200. Repeating the same JSON POST with a
+normal Chrome-on-Windows `User-Agent` (this dry run is from a Windows
+PC) returned HTTP 200 and the district list.
+
+A future client must send an ordinary browser `User-Agent`. The
+official Android app will send whatever `cordova-plugin-advanced-http`
+sends; the server rejected the stock Python-requests UA.
+
+### 39.2 Combo loaders (HTTP 200)
+
+`langId` was sent as the number `1` (English). All three combo calls
+returned a JSON array of `{optionValue, optionText}` objects. No
+`serviceStatus` field.
+
+- `ECViewRest/loadAllDistrict` `{langId: 1}` — HTTP 200, 0.58 s, 56
+  districts. Trichy is `optionValue` `20034` (`optionText` `"Trichy"`).
+- `ECViewRest/loadSro` `{langId: 1, districtId: "20034"}` — HTTP 200,
+  0.08 s, 14 SROs. Trichy Joint 1 is `optionValue` `"20445:1"`
+  (`optionText` `"Trichy Joint 1"`). Following the app, `sroId` is
+  the part before the colon: `"20445"`. `regSroName` is the label.
+- `ECViewRest/loadVillage` `{sroId: "20445", langId: 1}` — HTTP 200,
+  0.08 s, 92 villages.
+
+Village names that mention Abishekapuram (verbatim):
+
+- `K-Abishekapuram`
+- `WARD - AA (K.Abishekapuram)`
+- `Ward -AG (K.Abishekapuram)` — `optionValue` `700545855` (used for
+  this dry run; this is the standing-case ward)
+- `WARD -AK (K.Abhishekapuram)`
+
+### 39.3 Survey-wise EC — PDF returned, no overflow
+
+`POST ECViewRest/surveyWise` at 19:31:47 IST, 2.56 s, HTTP 200,
+333,031-byte JSON, `Content-Type: application/json;char=utf-8; charset=UTF-8`.
+The JSON body had a single key, `base64String` (333,012 characters).
+No `serviceStatus`, no `countNoRecords`, no error `1015`, no
+`1000002` / `LIMIT_EXCEED` / MailEC. The decoded file is a valid
+unencrypted PDF 1.7 (magic `%PDF-1.7`), 249,757 bytes, 22 pages, A4
+landscape (842 × 595 pts), produced by the Registration Department's
+licensed iText 7. Creation time on the PDF is 19:31:48 IST on 2 Dec
+2026. Saved as
+`captures/raw/rest_dryrun_20261202/surveyWise_173_2_and_173_2H.pdf`
+(gitignored).
+
+Request body (field values only):
+
+- `langId`: 1
+- `sroId`: `"20445"`
+- `regSroName`: `"Trichy Joint 1"`
+- `ecPeriodStartDate`: `"01-Jan-1975"`
+- `ecPeriodEndDate`: `"01-Dec-2026"` (yesterday as of this run)
+- `isWardBlockWise`: false
+- `isPlotFlatWise`: false
+- `isRevenueVillage`: false
+- `frmECSurveyBeans`: two rows, `surveyNo` `"173"` with
+  `surveySubDiv` `"2"` and `"2H"` (the app validates `surveyNo` as a
+  positive whole number and keeps the subdivision in `surveySubDiv`),
+  `surVillageId` `"700545855"`, `villageName`
+  `"Ward -AG (K.Abishekapuram)"`, `surveyId` 1 and 2
+
+The PDF is a `Certificate of Encumbrance on Property` that **honours
+the date window** (unlike the website print path in §§31–32):
+
+- S.R.O: Trichy Joint 1
+- Village: Ward -AG (K.Abishekapuram)
+- Survey Details: 173/2,173/2H
+- Certificate date: 02-Dec-2026
+- Data Availability Period / Search Period: 01-Jan-1975 to 01-Dec-2026
+- Footer: `Number of Entries/பதிவுகளின் எண்ணிக்கை: 42`
+- Standing deed 1579/2021 is in the list (Sale deed, 11-Mar-2021)
+
+42 entries is well under the website print cap of 190, so this path
+produced a complete on-screen PDF for the same surveys and 1975–today
+window that the website could only count (206) and could not print.
+The 42-versus-206 difference is not explained by this one call. The
+website search may have used a broader village (the same SRO list
+also has `K-Abishekapuram`, `WARD - AA (K.Abishekapuram)` and
+`WARD -AK (K.Abhishekapuram)`), or a different match rule. That
+should be checked before treating 42 as the full title set, but it is
+not an overflow and it is not a daily-limit miss.
+
+### 39.4 Document-wise 1579/2021
+
+`POST ECRestController/getDocSearchPropBean` with `{sroId: "20445",
+docNO: "1579", regYear: "2021", docTypeId: "1", langId: 1,
+isPrDocWise: false}` (`docTypeId` `"1"` is the bundled English
+dropdown `"Regular Document"`) returned HTTP 200 in 0.10 s. The body
+was a one-element JSON array (again no `serviceStatus` wrapper):
+
+- `docIndexId`: 205631677
+- `conveyanceMetro`: Sale deed
+- `natureOfDeed`: Regular Document
+- `propertyTypeName`: Plot With Building
+- `regDate`: 2021-03-11 00:00:00.0
+- `regSroId`: 20445
+- `regSroName`: Trichy Joint 1
+- `regVillageName`: Ward -AG (K.Abishekapuram)
+- `surveyNos`: 173/2H
+- `districtName`: Trichy
+- `RegDocNo`: the official Book 1 / 1579 / 2021 label
+
+That confirms the same ward, SRO, and survey as the EC PDF.
+
+`POST ECRestController/getDocument` was then tried with that list
+item plus `langId: 1` (the app's `downloadEC(t)` shape). It returned
+HTTP 500 in 0.09 s: a generic portal HTML "Error Page" (8,763 bytes),
+not a JSON error and not a PDF. It was not retried. The exact live
+payload for a deed PDF from `getDocument` is still unconfirmed. MailEC
+was not called.
+
+No daily-limit `1015` appeared on any call in this session.
+
+### 39.5 What to put in the code (next pass; not done here)
+
+The official public EC path works from the PC without a captcha:
+
+1. Send a normal browser `User-Agent`. A missing / Python-default UA
+   is closed with no status code.
+2. Generate a fresh `deviceUUID` header at runtime. Do not hard-code
+   or log it.
+3. `POST` JSON, `Content-Type: application/json`, to
+   `https://tnreginet.gov.in/portal/rest/` + the §38 endpoints.
+4. Resolve IDs from the combo loaders (do not hard-code them as the
+   only path, but the standing-case values above are confirmed live).
+   Split `sroId` on `":"`.
+5. For survey-wise, put the main number in `surveyNo` and the
+   subdivision in `surveySubDiv`; cap `ecPeriodEndDate` at yesterday
+   (`dd-MMM-yyyy`).
+6. On HTTP 200, if the only key is `base64String`, decode and save
+   the PDF; read the footer count from the PDF (it is not in the
+   JSON). Treat `1015` as the daily search limit and `serviceStatus
+   1000002` as MailEC overflow (neither was seen today).
+7. Document-wise list via `getDocSearchPropBean` is confirmed. Do not
+   rely on `getDocument` until its payload is re-checked; the first
+   list-item-plus-`langId` attempt returned HTTP 500.
+
+The website `/portal/webHP` engines were not switched in this pass.
