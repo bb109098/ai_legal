@@ -2723,3 +2723,86 @@ result was 0/5 and 28% per attempt in the earlier live logs.
   codes) automatically.
 - Gate thresholds remain untuned until real samples exist.
 - A small CNN trained on collected samples is the next step if O/0 and I/1 dominate.
+
+## 30. t111u: live 1579/2021 Trichy Joint 1 with the rebuilt captcha OCR (Wed 2 Dec 2026, 16:57 IST)
+
+PC `D:\ai_legal_clean` at d1ca875, run `run_20261202_165728_Doc_1579_2021_Trichy_Joint_1`, env
+`AI_LEGAL_CAPTCHA_COLLECT=1`, `AI_LEGAL_CAPTCHA_DEBUG=1`, `--fetch-mode direct`, captcha auto. Started
+16:57:28, pipeline finished 16:58:30 (62 s). The typed prompt was never needed. No code changed.
+
+### 30.1 Captcha: the rebuild works on the real portal
+
+8 captcha sessions in this run (1 Engine A root, 1 Engine A PR, 6 Engine B). All 8 were solved by OCR.
+
+| | |
+|---|---|
+| Images read | 22 |
+| Submitted to checkCaptcha | 13 |
+| Accepted | **8** (62% per submitted attempt; was 0/5 in §28 and about 28% in the Dec-2025 log) |
+| Held back by the gates (no check POST) | 9 (8 low confidence, 1 weak agreement) |
+| Sessions accepted on the first submission | 5 of 8; three needed 2 submissions; one needed 4 |
+| Typed fallback | 0 |
+| Accepted codes | all 5 characters; **7 of 8 contained a digit** (confirms the format and that digits occur) |
+| Per attempt | fetch 170 ms; solve 790 ms avg (includes the cold first call); check 104 ms |
+| Accepted-read mean confidence | 0.80 to 0.94; portal-rejected reads 0.76 to 0.84 (gates still cannot tell them apart) |
+
+`data/captcha_samples/` now holds 8 labelled images and `data/captcha_debug/` the cleaned
+(grid-free) images (all gitignored; real captchas, not to be shared). Caveat: the samples are accepted
+reads only, so scoring them with `scripts/captcha_eval.py` would be biased; the unbiased figure is the
+per-attempt acceptance above.
+
+### 30.2 Engine A (root + recursive PR lineage): complete
+
+- Root 1579/2021 fetched from Trichy Joint 1 (20445:1). Chain depth 1: 1579/2021 -> **2776/1983**,
+  found at the child's own office (Trichy Joint 1), triangulation 190% (parent registered at child SRO,
+  survey and village match, same district, chain-of-title party continuity). Total 2 deeds.
+- `engine_a_missing_documents.json`: **0 missing, 0 fallback-resolved**. The mother-SRO fallback was not
+  needed (mother SRO resolves to "Trichi Joint III", 20440:1, the known quirk of §27.1).
+- Surveys (verbatim, from deeds): 173/2H (root) and 173/2 (parent 2776/1983). Villages: K-Abishekapuram
+  (parent deed), K.Abishekapuram (portal spelling of the same village) and Ward -AG (K.Abishekapuram)
+  (root). Urban TSLR reference: ward/block TS13 on the root deed.
+- Search SRO: Trichy Joint 1 / 20445:1, provenance `portal_confirmed_pr_fetch`, policy
+  `current_latest_only`. The planner flags the parent's header SRO as `UNSOURCED_SRO` (blank header, CLI
+  fallback), which is correct and not a blocker.
+- Timing: root fetch, deed extraction and the PR hop took about 14 s (to 16:57:42).
+
+### 30.3 Engine B (EC): not certified, stopped on the known print binding
+
+- Plan: 5 jobs; the count-first query for the two surveys x villages ran. First contact over
+  01-Jan-1975..02-Dec-2026 counted **206** (> 190 cap), so it split proportionally at 16-Dec-2000:
+  **83** and **123** (4 survey items, one batch, one SRO). 83 + 123 = 206.
+- Phase 2, window 1 (83 records): new session, captcha accepted, search count 83, print generated, but
+  the download was an error page that says **206 records** against a window count of 83:
+  `ACK_COUNT_MISMATCH` (PORTAL_ERROR_PAGE, 12,776 bytes). The window was aborted without a second
+  download, marked `PORTAL_UNHEALTHY`; window 2 was not attempted. This is the "print is bound to the
+  first-contact search" behaviour of §23: even a brand-new session printed the first-contact (206) query.
+  Only one mismatch occurred, so the budget stop rule was not triggered, but a rerun would repeat it.
+- The TSLR ward/block job (TS13) returned **nil encumbrance** for 1975-2026. Remaining jobs were not run.
+- Result: **0 certified windows, 0 EC PDFs, dedup ledger 0 entries**, multi-office split n/a (single SRO).
+  Coverage `INCOMPLETE [INCOMPLETE_UNRESOLVED_PARCEL]`; blockers: 2 x `EC_WINDOW_NOT_CERTIFIED`
+  (PORTAL_UNHEALTHY).
+- Engine C: `INCONCLUSIVE_EC_MISSING` (0 ledger records; chain INTACT on deeds only: 2776/1983 -> 1579/2021
+  with the remaining-extent check WITHIN_PARENT_EXTENT, 2,340 of 18,295 sqft; active mortgages 0). This is
+  the designed behaviour from §26.
+
+### 30.4 Hits and timing
+
+Ledger today: session 3, getVillageDetails 4, search 4, print 1, download 1 = **13**. Engine A's direct
+fetches are not ledgered: about 2 sessions, 3 searches and 3 print+download pairs on top, so the true
+total is roughly 24 of the ~40 allowed, and 11 captcha GETs more than the 22 images counted above are
+not hits. Time: Engine A ~14 s; EC count-first 16:58:02-16:58:15 (3 searches); first print failure
+16:58:24; end 16:58:30.
+
+### 30.5 Findings / bugs
+
+1. The 206 total is only 16 above the 190 cap, which is exactly why the first contact could not print in
+   place. Raising the cap for this property (`AI_LEGAL_EC_MAX_RECORDS`, e.g. 210) would let the first
+   contact print immediately in the same session; whether the portal prints 206 records in one PDF is
+   not yet proven. The 190 cap is the owner's setting, so it is not changed here.
+2. Misleading log line: "Retrieved 10 official encumbrance records ..." printed after the failed print.
+   It counts the first result-page rows, not a certified EC. Cosmetic.
+3. Label inconsistency: `verbatim_sro_confirmed` is true for the `child_sro` tier (PR deed found at the
+   child's office) while the planner marks the same SRO `UNSOURCED_SRO` (the deed header is blank). The
+   office is portal-confirmed, not verbatim; the field should read "portal-confirmed fetch" there. Not
+   changed in this run.
+4. Console lines print twice (callback and print). Harmless.
