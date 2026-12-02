@@ -3853,3 +3853,14 @@ Offline only — no live portal calls, and REST is not the Engine B default yet.
 - WP-2: `engines/engine_b/ec_rest_query.py` — one data model, combined and per-village shapes.
 - WP-3: `engines/engine_b/ec_rest_footer.py` — footer count parsed as untrusted text; fails loud if missing or ambiguous.
 - WP-4: `engines/engine_b/ec_rest_split.py` — date-split planner, `(doc, year, SRO)` merge, parent-count mismatch fails loud. REST cap constants (180 / 179 / 160) added to `ec_constants.py` without changing the website 190 path.
+
+## 43. WP-5 live combined surveyWise for 1579/2021 — both villages, no MailEC (2 Dec 2026, 21:02 IST)
+
+Owner approved (t144u) one combined `ECViewRest/surveyWise` for Trichy Joint 1 (`sroId` `20445`): villages `Ward -AG (K.Abishekapuram)` and `K-Abishekapuram`, surveys 173/2 and 173/2H on both (four `frmECSurveyBeans`), 01-Jan-1975 to yesterday (01-Dec-2026). Browser User-Agent and a runtime `deviceUUID` (not recorded). MailEC is permanently out.
+
+The full-period combined call returned **HTTP 200, official JSON content-type, 0-byte body** (21:01:13 and again 21:02:29 IST). That is a new overflow outcome, not JSON `1000002`. The same 4-bean body was then date-split (no mail):
+
+- `01-Jan-1975` to `16-Dec-2000`: official PDF, 40 pages, footer **83**, header lists both villages and 173/2,173/2H, date window honoured, village cross-check PASS.
+- `17-Dec-2000` to `01-Dec-2026`: official PDF, 60 pages, footer **120**, same header villages/surveys, date window honoured, includes 1579/2021, village cross-check PASS.
+
+Together **83 + 120 = 203** entries, both slices under 180. The mixed-village payload is valid; the full-period call failed only on size. The earlier website union count was 206 (as-on 02-Dec-2026, and a `K.Abishekapuram` spelling in the website envelope). Official PDFs are only on D at `output/rest_wp5_1579_2021_20261202/` (not committed). Sanitized fixture note: `tests/fixtures/ec_rest/wp5_combined_1579_note.json`.

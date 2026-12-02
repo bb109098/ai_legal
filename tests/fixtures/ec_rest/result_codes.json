@@ -1,10 +1,11 @@
 {
-  "note": "Codes documented from official-app static analysis and the 2 Dec 2026 dry run (investigation log \u00a7\u00a738-39). Raw response bodies for error codes were not retained; these are text descriptions only.",
+  "note": "Codes documented from official-app static analysis, the 2 Dec 2026 one-village dry run (investigation log \u00a7\u00a738-39), and the WP-5 combined live run (\u00a743). Raw error bodies for 1015 / 1000001 / 1002 were not retained. empty_200 was captured as a 0-byte successful HTTP response.",
   "codes": {
     "base64String": "HTTP 200 JSON with a single key; decode to the official EC PDF. Entry count is in the PDF footer, not in the JSON.",
     "1000001": "No documents (genuine nil).",
     "1002": "No documents (genuine nil).",
     "1015": "Daily search limit. Hard stop for that install for the IST day. Do not rotate deviceUUID.",
-    "1000002": "Official app size overflow (would prompt MailEC). This product does not use MailEC. Treat as overflow-without-count and date-split; if still overflowing at a 1-day window or the depth cap, fail loud (HARD_OVERFLOW / BISECTION_DEPTH_CAP)."
+    "1000002": "Official app size overflow (would prompt MailEC). This product does not use MailEC. Treat as overflow-without-count and date-split; if still overflowing at a 1-day window or the depth cap, fail loud (HARD_OVERFLOW / BISECTION_DEPTH_CAP).",
+    "empty_200": "HTTP 200, official JSON content-type, 0-byte body. Observed on WP-5 when a combined 4-bean surveyWise covered 1975\u2013yesterday (expected ~200+ records). The same body on date-split windows then returned PDFs, so treat empty_200 as overflow-without-count and date-split. Do not call MailEC."
   }
 }
