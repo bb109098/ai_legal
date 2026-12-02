@@ -1,0 +1,62 @@
+{
+  "parent_count": 3,
+  "boundary_date": "11-Mar-2021",
+  "windows": [
+    {
+      "date_start": "01-Jan-1975",
+      "date_end": "11-Mar-2021",
+      "entries": [
+        {
+          "registration_particulars": {
+            "document_number": "2776",
+            "registration_year": "1983",
+            "document_id": "2776/1983",
+            "sro_name": "Trichy Joint 1",
+            "dates": {
+              "registration_date": "27-Apr-1983"
+            }
+          }
+        },
+        {
+          "registration_particulars": {
+            "document_number": "1579",
+            "registration_year": "2021",
+            "document_id": "1579/2021",
+            "sro_name": "Trichy Joint 1",
+            "dates": {
+              "registration_date": "11-Mar-2021"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "date_start": "11-Mar-2021",
+      "date_end": "01-Dec-2026",
+      "entries": [
+        {
+          "registration_particulars": {
+            "document_number": "1579",
+            "registration_year": "2021",
+            "document_id": "1579/2021",
+            "sro_name": "Trichy Joint 1",
+            "dates": {
+              "registration_date": "11-Mar-2021"
+            }
+          }
+        },
+        {
+          "registration_particulars": {
+            "document_number": "9999",
+            "registration_year": "2022",
+            "document_id": "9999/2022",
+            "sro_name": "Trichy Joint 1",
+            "dates": {
+              "registration_date": "01-Jun-2022"
+            }
+          }
+        }
+      ]
+    }
+  ]
+}

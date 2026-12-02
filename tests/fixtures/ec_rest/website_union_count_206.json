@@ -1,0 +1,38 @@
+{
+  "source": "Engine B website count-first union query (not a REST result)",
+  "case": "1579/2021 Trichy Joint 1",
+  "run_folder": "output/run_20261202_165728_Doc_1579_2021_Trichy_Joint_1",
+  "as_on_date": "02-Dec-2026",
+  "date_start": "01-Jan-1975",
+  "date_end": "02-Dec-2026",
+  "sro_name": "Trichy Joint 1",
+  "sro_id": "20445:1",
+  "villages": [
+    "K-Abishekapuram",
+    "Ward -AG (K.Abishekapuram)"
+  ],
+  "surveys": [
+    [
+      "173",
+      "2"
+    ],
+    [
+      "173",
+      "2H"
+    ]
+  ],
+  "full_period_count": 206,
+  "split_after_count": [
+    {
+      "date_start": "01-Jan-1975",
+      "date_end": "16-Dec-2000",
+      "search_count": 83
+    },
+    {
+      "date_start": "17-Dec-2000",
+      "date_end": "02-Dec-2026",
+      "search_count": 123
+    }
+  ],
+  "note": "Website count only; website print of this union was never certified. The 19:31 IST REST dry run searched only Ward AG and returned a 42-entry PDF. 206 is the parent count to reconcile once both villages are searched together (live call is a later, separately approved WP)."
+}

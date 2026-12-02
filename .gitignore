@@ -66,3 +66,6 @@ captures/**/*.har
 captures/app_apk/
 captures/**/*.apk
 captures/**/*.dex
+
+# Local pip cache used when installing a D-drive venv. Never commit.
+.pip-cache/

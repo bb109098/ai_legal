@@ -2,7 +2,7 @@
 
 **Audience:** external CTO review (Claude).  
 **Date:** 2 Dec 2026, Asia/Calcutta.  
-**Status:** review only. No engine code is changed in this pass, and no new live TNREGINET calls are made here. We will build only after this review.
+**Status:** CTO review received (`docs/AI_LEGAL_REST_EC_PLAN_v1.md`). Owner overrides are in `docs/AI_LEGAL_REST_EC_PLAN_v1_OWNER_NOTES.md` (no MailEC; official-app multi-bean JSON). WP-1–WP-4 are built offline only. REST is not the Engine B default yet. No new live TNREGINET calls in this pass.
 
 **Repo:** `github.com/bb109098/ai_legal`, branch `fix/pr-lineage-citation-traversal-and-urban-tslr`. Working copy: `D:\ai_legal_clean` on DESKTOP-CDU07D5.  
 **Product:** deterministic Python title-scrutiny pipeline for Tamil Nadu TNREGINET records. No LLM at runtime. Engine A = deed + PR lineage. Engine B = EC fetch and resolution. Engine C = scrutiny opinion. Intended delivery: website, PWA, Chrome extension, Play Store, and App Store.
@@ -23,7 +23,7 @@ Please read this as a design briefing, not as a request to write code. We especi
 - How to do **count-first** on REST, given that the dry run returned a PDF (count only in the footer) and had no `countNoRecords` field.
 - What the **website + captcha fallback** should do when the combined count is over 180, knowing that website *print* ignores date windows.
 - Whether the **device identity / multi-surface** plan is sound for a real product (so we do not burn one shared daily limit).
-- Any risks we are underestimating (ToS, UUID format, multi-village REST payload, MailEC, `getDocument`).
+- Any risks we are underestimating (ToS, UUID format, multi-village REST payload, overflow-without-MailEC, `getDocument`).
 
 Specific questions are in **§6**.
 
@@ -171,7 +171,7 @@ We have **not** yet live-tested: a multi-village `frmECSurveyBeans` payload in o
 
 ### 4.1 Routing
 
-- **Main route:** official public REST (`/portal/rest/`), no captcha, no login, no JWT.
+- **Main route:** official public REST (`/portal/rest/`), no captcha, no login, no JWT. The search JSON matches the official app: the user (or Engine A union) adds village+survey pairs, then one `surveyWise` POST with every pair in `frmECSurveyBeans`.
 - **Secondary fallback:** existing website `/portal/webHP` + captcha engines, clearly marked, not removed until REST is proven on more than one live case.
 - Engine A deed PDF download stays on the current website path until `getDocument` is re-checked.
 - Engine A lineage logic stays as it is: follow every PR until the branch ends. We only change how Engine B fetches the EC.
@@ -187,7 +187,7 @@ From the finished Engine A graph, take **all** villages and **all** survey numbe
 3. If the count is **below 180**, download that official EC PDF once.
 4. If the count is **180 or more**, **separate by date and split**, count each slice, and download only slices that are below 180. Recurse until every slice is under the cap (or a documented minimum span is reached). Do **not** split by survey (same deed would repeat under each survey).
 5. Merge and dedupe the downloaded windows into one certified ledger.
-6. Only if a slice still cannot be returned as a PDF (`1000002` / MailEC after sensible date-split), see §4.6.
+6. If a slice still cannot be returned as a PDF (`1000002` or a footer count still ≥ 180) after date-split down to a 1-day window or the depth cap, **fail loud**. MailEC is not used. See §4.6.
 7. If REST itself is unreachable or repeatedly unhealthy, use the website fallback (§4.4).
 
 On REST, date-split is the right tool because the dry run showed the certificate **honours** `ecPeriodStartDate` / `ecPeriodEndDate`. That is the important difference from website print.
@@ -197,14 +197,13 @@ On REST, date-split is the right tool because the dry run showed the certificate
 - Try the combined `surveyWise` for the full period.
 - If a PDF comes back and the footer count is below 180, we are done (the “count” and the “download” are the same response).
 - If the footer count is 180 or more, date-split and request again (possible, because the window is honoured).
-- If the server returns `1000002` and no PDF, we have no count; date-bisect the period until PDFs (and footer counts) appear, then refine.
-- Do not blindly MailEC as the first reaction to a large set.
+- If the server returns `1000002` and no PDF, we have no count; date-bisect the period until PDFs (and footer counts) appear, then refine. MailEC is not used. A 1-day window still overflowing, or a depth-cap hit, fails loud.
 
 ### 4.4 Website fallback
 
 Use the existing captcha website path when REST cannot be reached, the User-Agent / protocol is rejected after one careful retry, or `surveyWise` itself returns repeated unexpected errors.
 
-**Do not rely on website print to finish a job that REST already told us is over the cap.** Website print still ignores date windows. Preferred fallback policy (please confirm or replace in §6): if REST is down *and* a previous count (or a website count-only search) is already below 180, a website print may be attempted; if the combined count is ≥ 180, stay on REST date-split / MailEC-to-the-user, and do not expect the website to print the full period safely.
+**Do not rely on website print to finish a job that REST already told us is over the cap.** Website print still ignores date windows. Preferred fallback policy (please confirm or replace in §6): if REST is down *and* a previous count (or a website count-only search) is already below 180, a website print may be attempted; if the combined count is ≥ 180, stay on REST date-split (fail loud if the cap still cannot be met), and do not expect the website to print the full period safely.
 
 ### 4.5 Device identity, tokens, and product surfaces
 
@@ -235,10 +234,10 @@ Recommended delivery order after the desktop REST client is proven: Chrome exten
 
 If two of the same user’s installs share one public IP, they may still share an IP-level cap. That is acceptable; it is still far better than every customer sharing one cloud IP and one UUID.
 
-### 4.6 MailEC, daily limit, security
+### 4.6 Overflow (no MailEC), daily limit, security
 
 - Honour official **`1015`** as a hard stop for that install for the IST day. Keep the device-local hit ledger. Keep a conservative safety ceiling (today’s ~100 website-hit budget can remain until we know more). **Do not probe** the official cap.
-- **MailEC (`1000002`):** first date-split. If a slice still overflows, ask **that user** for their name and email, post MailEC in their name, and ingest the official PDF when they upload it. Never mail every overflow to a company inbox.
+- **Overflow code `1000002`:** the official app would offer MailEC. **This product does not use MailEC** (owner t143u). Date-split and count again. If a 1-day window is still over the cap, or the bisection depth cap is hit, fail loud and leave the job incomplete.
 - TLS verify on. No pinning bypass, no HTTP Toolkit, no Frida. No TNREGINET login collection. Never commit captcha values, cookies, JWTs, or raw unsanitized HARs.
 - Legal / ToS (not legal advice): we intend to use the same public REST endpoints as the official public app, from the user’s device. That is not a legal clearance. A lawyer should review portal terms and store / extension rules before a store release. No data-centre farming, no shared UUID, no UUID rotation to evade 1015.
 
@@ -274,7 +273,7 @@ Please answer these directly. Where you disagree, propose a concrete alternative
 
 7. **Website / PWA.** We will not put a server-side portal proxy in front of TNREGINET. Extension + native apps do the fetch; the website accepts upload or hand-off. Is that the right product split, and is “extension second, stores third” the right order after desktop Python?
 
-8. **MailEC.** Date-split first; MailEC only to the end user’s own email; ingest on upload. Any extra consent, retention, or failure-handling we should add?
+8. **MailEC.** Closed by the owner (t143u): MailEC is not in the product path. Overflow is date-split, then fail loud. (The copied CTO review still discusses MailEC consent; that is superseded.)
 
 9. **`getDocument` HTTP 500.** Leave Engine A deed download on the website path until a later approved dry run. Agree?
 
@@ -309,6 +308,9 @@ For reviewers only; future code must still resolve ids from combo loaders, not h
 
 ## Appendix B — Pointers
 
-- Investigation log: `docs/logs/2026-11-30_ec_portal_investigation.md`, especially §§31–32 (website print vs date window), §38 (static REST contract), §39 (live dry run), and §40 (earlier internal plan, now superseded by this briefing where they differ).
+- Investigation log: `docs/logs/2026-11-30_ec_portal_investigation.md`, especially §§31–32 (website print vs date window), §38 (static REST contract), §39 (live dry run), §40 (earlier internal plan), and §41–§42 (CTO briefing and WP-1–WP-4).
+- CTO review (verbatim copy): `docs/AI_LEGAL_REST_EC_PLAN_v1.md`. Owner overrides (no MailEC; multi-bean JSON): `docs/AI_LEGAL_REST_EC_PLAN_v1_OWNER_NOTES.md`.
+- Offline REST fixtures (WP-1): `tests/fixtures/ec_rest/` (see that folder's README). The official 22-page dry-run PDF is not committed; it stays gitignored under `captures/raw/rest_dryrun_20261202/`.
+- Query model, footer parser, date-split / merge: `engines/engine_b/ec_rest_query.py`, `ec_rest_footer.py`, `ec_rest_split.py`. Tests: `tests/test_ec_rest_query.py`, `test_ec_rest_footer.py`, `test_ec_rest_split.py`. REST download cap constants live in `ec_constants.py` and do not change the website 190 path. REST is not the Engine B default yet.
 - Prior device / CORS matrix: `docs/DESIGN_DEVICE_SESSION_EC.md` §3 (still valid for who can call the portal; captcha becomes fallback-only under this plan).
 - Website EC design (count-first, 190-cap history): `docs/DESIGN_EC_FETCH_FOR_REVIEW.md`.

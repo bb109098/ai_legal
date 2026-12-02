@@ -1,0 +1,38 @@
+{
+  "source": "captures/raw/rest_dryrun_20261202/04_surveyWise.json request_payload (gitignored raw folder)",
+  "started_ist": "2026-12-02 19:31:47 IST",
+  "endpoint": "ECViewRest/surveyWise",
+  "http_status": 200,
+  "elapsed_sec": 2.56,
+  "response_keys": [
+    "base64String"
+  ],
+  "footer_entry_count": 42,
+  "note": "One village only. Not the full Engine A union. deviceUUID was generated at runtime and was not recorded.",
+  "request_payload": {
+    "langId": 1,
+    "sroId": "20445",
+    "regSroName": "Trichy Joint 1",
+    "ecPeriodStartDate": "01-Jan-1975",
+    "ecPeriodEndDate": "01-Dec-2026",
+    "isWardBlockWise": false,
+    "isPlotFlatWise": false,
+    "isRevenueVillage": false,
+    "frmECSurveyBeans": [
+      {
+        "surVillageId": "700545855",
+        "villageName": "Ward -AG (K.Abishekapuram)",
+        "surveyNo": "173",
+        "surveySubDiv": "2",
+        "surveyId": 1
+      },
+      {
+        "surVillageId": "700545855",
+        "villageName": "Ward -AG (K.Abishekapuram)",
+        "surveyNo": "173",
+        "surveySubDiv": "2H",
+        "surveyId": 2
+      }
+    ]
+  }
+}

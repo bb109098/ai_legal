@@ -134,3 +134,38 @@ def rows_first() -> bool:
     full-range (usually over-cap) count so the first search of the day is never an
     over-cap search. Set AI_LEGAL_EC_ROWS_FIRST=0 to count the combined query first."""
     return (os.environ.get("AI_LEGAL_EC_ROWS_FIRST") or "1").strip().lower() not in ("0", "false", "no", "off")
+
+# REST EC path (official-app JSON under /portal/rest/). The website path keeps
+# EC_OVERFLOW_THRESHOLD = 190. These values do not change website behaviour
+# and do not make REST the default Engine B route.
+#
+# Owner / CTO review (t143u, WP-3/4): download only when the record count is
+# strictly below 180 (count <= 179). Split when count >= 180. Aim each split
+# at ~160 so slices are not tight against the cap. MailEC is not used.
+EC_REST_OVERFLOW_THRESHOLD = 180
+EC_REST_MAX_DOWNLOAD_RECORDS = 179
+EC_REST_SPLIT_TARGET_RECORDS = 160
+EC_REST_MIN_SPAN_DAYS = 1
+EC_REST_MAX_BISECTION_DEPTH = 10
+
+
+def rest_overflow_threshold() -> int:
+    """Split when the count is at or above this value (default 180)."""
+    return _env_int("AI_LEGAL_EC_REST_MAX_RECORDS", EC_REST_OVERFLOW_THRESHOLD)
+
+
+def rest_max_download_records() -> int:
+    """Largest count that may be kept as a single downloaded window."""
+    return rest_overflow_threshold() - 1
+
+
+def rest_split_target_records() -> int:
+    return _env_int("AI_LEGAL_EC_REST_SPLIT_TARGET", EC_REST_SPLIT_TARGET_RECORDS)
+
+
+def rest_min_span_days() -> int:
+    return _env_int("AI_LEGAL_EC_REST_MIN_SPAN_DAYS", EC_REST_MIN_SPAN_DAYS)
+
+
+def rest_max_bisection_depth() -> int:
+    return _env_int("AI_LEGAL_EC_REST_MAX_BISECTION_DEPTH", EC_REST_MAX_BISECTION_DEPTH)

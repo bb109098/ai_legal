@@ -3842,3 +3842,14 @@ Product rules recorded in the plan: per-install stable `deviceUUID` (never logge
 Docs only. No engine code and no live portal calls. The owner (t140u) corrected two points in the §40 / `DESIGN_REST_EC_PRODUCT_PLAN.md` draft: (1) Engine A lineage is not fixed at two deeds — from the main deed it follows each PR / parent until that branch ends, and EC inputs are all villages and surveys collected across that whole chain; 1579/2021 happening to have two deeds is a property fact, not the design (a 12/2025 Thillai Nagar run on disk has 9 deeds, depth 5). (2) EC must combine all of those surveys and villages, get the record count first, keep each download below 180, and split by date (not by survey). REST remains the main path because it honours date windows; website print still does not, and stays the fallback. DeviceUUID / per-install / no shared server proxy / website-PWA hand-off / MailEC / 1015 notes are kept.
 
 `docs/DESIGN_REST_EC_PRODUCT_PLAN.md` was rewritten as an external CTO-review briefing: what exists today, what we want to build, and the questions we want answered before coding. Section 40 remains as the earlier internal draft; where they differ, this briefing governs.
+
+## 42. WP-1 to WP-4 built offline; MailEC removed from the product path (2 Dec 2026, 20:45 IST)
+
+CTO review copied verbatim from the owner's Downloads file to `docs/AI_LEGAL_REST_EC_PLAN_v1.md`. Owner overrides (t143u) are in `docs/AI_LEGAL_REST_EC_PLAN_v1_OWNER_NOTES.md`: MailEC is not used; the official-app add/add/one-search JSON (`frmECSurveyBeans`) is the combined payload; count, then date-split, then count again until each window is below 180; fail loud at a 1-day overflow or the depth cap.
+
+Offline only — no live portal calls, and REST is not the Engine B default yet.
+
+- WP-1: `tests/fixtures/ec_rest/` (42-count footer excerpt and synthetic PDFs, website union count 206, result-code descriptions, recorded Ward-AG request, overlap slices). The official 22-page dry-run PDF stays gitignored (personal title records).
+- WP-2: `engines/engine_b/ec_rest_query.py` — one data model, combined and per-village shapes.
+- WP-3: `engines/engine_b/ec_rest_footer.py` — footer count parsed as untrusted text; fails loud if missing or ambiguous.
+- WP-4: `engines/engine_b/ec_rest_split.py` — date-split planner, `(doc, year, SRO)` merge, parent-count mismatch fails loud. REST cap constants (180 / 179 / 160) added to `ec_constants.py` without changing the website 190 path.

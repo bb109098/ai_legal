@@ -1,0 +1,10 @@
+{
+  "note": "Codes documented from official-app static analysis and the 2 Dec 2026 dry run (investigation log \u00a7\u00a738-39). Raw response bodies for error codes were not retained; these are text descriptions only.",
+  "codes": {
+    "base64String": "HTTP 200 JSON with a single key; decode to the official EC PDF. Entry count is in the PDF footer, not in the JSON.",
+    "1000001": "No documents (genuine nil).",
+    "1002": "No documents (genuine nil).",
+    "1015": "Daily search limit. Hard stop for that install for the IST day. Do not rotate deviceUUID.",
+    "1000002": "Official app size overflow (would prompt MailEC). This product does not use MailEC. Treat as overflow-without-count and date-split; if still overflowing at a 1-day window or the depth cap, fail loud (HARD_OVERFLOW / BISECTION_DEPTH_CAP)."
+  }
+}
