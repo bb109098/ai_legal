@@ -542,6 +542,29 @@ class ECEngineOrchestrator:
             cf_plan_path = os.path.join(engine_a_run_dir, EC_QUERY_PLAN_FILENAME)
             cf_state: Dict[str, Any] = {"session": None, "ss": None, "fresh_needed": True, "phase": "count"}
 
+            session_trace_path = os.path.join(engine_a_run_dir, "ec_session_trace.jsonl")
+            session_seq = {"n": 0, "seen_jsid": set()}
+
+            def _trace_session(fp_before: Dict[str, Any], fp_after: Dict[str, Any]) -> None:
+                """Cookie NAMES + one-way JSESSIONID hash only (never values): proves each window session
+                started with an empty jar and got a JSESSIONID not seen earlier in this run."""
+                session_seq["n"] += 1
+                jh = fp_after.get("jsid_hash")
+                fresh_id = bool(jh) and jh not in session_seq["seen_jsid"]
+                if jh:
+                    session_seq["seen_jsid"].add(jh)
+                row = {"seq": session_seq["n"], "at": datetime.now().isoformat(timespec="seconds"),
+                       "phase": cf_state.get("phase"), "cookies_before_init": fp_before.get("n_cookies"),
+                       "cookie_names_after_init": fp_after.get("cookie_names"), "jsid_hash": jh,
+                       "jsid_new_in_run": fresh_id}
+                log(f"      [session-trace] #{row['seq']} phase={row['phase']} cookies_before={row['cookies_before_init']} "
+                    f"after={row['cookie_names_after_init']} jsid#={jh} new_jsid={fresh_id}")
+                try:
+                    with open(session_trace_path, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(row) + "\n")
+                except Exception:
+                    pass
+
             def _new_cf_session() -> Optional[str]:
                 """Returns None on success, else a failure reason.
 
@@ -579,7 +602,9 @@ class ECEngineOrchestrator:
                                 time.sleep(2 * att)
                             continue
                         cf_state["session"] = probe
+                        _fp0 = ECPortalClient.session_fingerprint(probe)
                         cf_state["ss"] = ECPortalClient.init_ec_session(cf_state["session"], log_callback=log)
+                        _trace_session(_fp0, ECPortalClient.session_fingerprint(probe))
                         session_stats["captcha_sessions"] += 1
                         try:
                             ledger.record("session")
@@ -609,8 +634,14 @@ class ECEngineOrchestrator:
                 cf_state["ss"] = None
                 return "SESSION_INIT_FAILED"
 
-            def _make_count_fn(sro_info_q: Dict[str, str], items: List[Dict[str, str]]):
-                def _exec(start, end, out_pdf_path="", print_attempts=0, count_only=True, expected_count=None, **_kw):
+            def _items_for_surveys(batch_villages, surveys_subset):
+                return [{"village_id": v_id, "survey_no": str(a), "subdivision_no": str(b or "")}
+                        for v_id, _vn in batch_villages for a, b in surveys_subset]
+
+            def _make_count_fn(sro_info_q: Dict[str, str], items_all: List[Dict[str, str]], batch_villages=None):
+                def _exec(start, end, out_pdf_path="", print_attempts=0, count_only=True, expected_count=None,
+                          surveys=None, **_kw):
+                    items = _items_for_surveys(batch_villages, surveys) if (surveys and batch_villages) else items_all
                     ss = cf_state["ss"]
                     if not ledger.can_afford(1):
                         EngineACore.mark_daily_limit()
@@ -654,10 +685,11 @@ class ECEngineOrchestrator:
                         if why:
                             return {"success": False, "pdf_status": why, "error": why, "_searches_used": 0}
                     cf_state["phase"] = "count"
+                    sv_kw = kw.get("surveys")
                     res = _exec(start, end, out_pdf_path,
                                 print_attempts=(1 if optimistic else 0),
                                 count_only=not optimistic,
-                                expected_count=kw.get("expected_count"))
+                                expected_count=kw.get("expected_count"), surveys=sv_kw)
                     used = 1
                     mode = "reused" if reusable else "new"
                     if reusable and phase1_session_should_rotate(res):
@@ -667,7 +699,7 @@ class ECEngineOrchestrator:
                         why = _new_cf_session()
                         if not why:
                             cf_state["phase"] = "count"
-                            res = _exec(start, end, out_pdf_path, print_attempts, count_only=True)
+                            res = _exec(start, end, out_pdf_path, print_attempts, count_only=True, surveys=sv_kw)
                             used += 1
                             mode = "reuse_rejected_then_new"
                     elif reusable:
@@ -677,7 +709,7 @@ class ECEngineOrchestrator:
                         time.sleep(cls.WINDOW_TRANSIENT_BACKOFF_S)
                         if not _new_cf_session():
                             cf_state["phase"] = "count"
-                            res = _exec(start, end, out_pdf_path, print_attempts, count_only=True)
+                            res = _exec(start, end, out_pdf_path, print_attempts, count_only=True, surveys=sv_kw)
                             used += 1
                     if res.get("daily_limit"):
                         EngineACore.mark_daily_limit()
@@ -702,9 +734,10 @@ class ECEngineOrchestrator:
                     return res
                 return count_fn
 
-            def _make_download_fn(sro_info_q: Dict[str, str], items: List[Dict[str, str]]):
+            def _make_download_fn(sro_info_q: Dict[str, str], items_all: List[Dict[str, str]], batch_villages=None):
                 def download_fn(start, end, out_pdf_path, print_attempts=1, count_only=False,
-                                expected_count=None, attempt=1, **kw):
+                                expected_count=None, attempt=1, surveys=None, **kw):
+                    items = _items_for_surveys(batch_villages, surveys) if (surveys and batch_villages) else items_all
                     # Phase 2: brand-new session, exactly one search, then print. Never a second search.
                     if EngineACore.DAILY_LIMIT_HIT:
                         return ECPortalClient.daily_limit_result("skipped (limit reached earlier)")
@@ -832,8 +865,8 @@ class ECEngineOrchestrator:
                     f"{[f'{a}/{b}' if b else a for a, b in surveys]} | {len(matched)} village(s) in {len(v_batches)} query batch(es)")
                 for b_idx, batch in enumerate(v_batches, start=1):
                     items = [{"village_id": v_id, "survey_no": a, "subdivision_no": b} for v_id, _vn in batch for a, b in surveys]
-                    runner.search_fn = _make_count_fn(sro_info_q, items)
-                    runner.download_fn = _make_download_fn(sro_info_q, items)
+                    runner.search_fn = _make_count_fn(sro_info_q, items, batch)
+                    runner.download_fn = _make_download_fn(sro_info_q, items, batch)
                     cf_state["fresh_needed"] = False  # village-matching session is reused for Phase 1 counts only
                     cf_state["phase"] = "count"
                     qid = f"{uq['query_id']}_B{b_idx:02d}"

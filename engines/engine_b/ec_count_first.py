@@ -46,6 +46,7 @@ from ec_constants import (
     overflow_threshold, PRINT_MAX_ATTEMPTS, print_backoffs,
     split_target_records, print_max_attempts, print_circuit_breaker,
     MIN_DATE_SPAN_DAYS, ABSOLUTE_MIN_SPAN_DAYS,
+    print_scope, rows_first, PRINT_SCOPE_FULL_PERIOD, PRINT_SCOPE_WINDOW,
 )
 from ec_timing import pin_as_on_date, now_ist
 from ec_window_cache import ECWindowCache
@@ -363,6 +364,8 @@ class ECCountFirstRunner:
         download_fn: Optional[Callable[..., Dict[str, Any]]] = None,
         ledger: Any = None,
         as_on_date: Optional[str] = None,
+        print_scope_mode: Optional[str] = None,
+        rows_first_mode: Optional[bool] = None,
     ):
         self.search_fn = search_fn
         self.download_fn = download_fn
@@ -371,6 +374,11 @@ class ECCountFirstRunner:
         self.threshold = int(threshold if threshold is not None else default_threshold())
         self.min_span_days = int(min_span_days if min_span_days is not None else default_min_span_days())
         self.max_searches = int(max_searches if max_searches is not None else default_max_searches())
+        # Print scope (t112u): the portal prints the criteria's full period, not the window,
+        # so an over-cap query is split by survey row, not by date. See ec_constants.print_scope.
+        self.print_scope = print_scope_mode or print_scope()
+        self.rows_first = bool(rows_first() if rows_first_mode is None else rows_first_mode)
+        self._scope_blocked_qids: set = set()
         self.plan_path = plan_path
         self.pdf_dir = pdf_dir
         self.count_pdf_fn = count_pdf_fn
@@ -387,6 +395,8 @@ class ECCountFirstRunner:
         self.plan["settings"].update({"threshold": self.threshold, "min_span_days": self.min_span_days,
                                       "max_searches": self.max_searches,
                                       "absolute_min_span_days": ABSOLUTE_MIN_SPAN_DAYS,
+                                      "print_scope": self.print_scope,
+                                      "rows_first": self.rows_first,
                                       "split_target_records": split_target_records()})
         # self.ledger already set from the constructor argument
         self.as_on_date = None  # set in run_query
@@ -404,8 +414,15 @@ class ECCountFirstRunner:
             self.daily_limit_hit = True
         return self.daily_limit_hit
 
-    def _pdf_path(self, qid: str, start: str, end: str) -> str:
-        return os.path.join(self.pdf_dir, f"EC_{qid}_{start}_to_{end}.pdf") if self.pdf_dir else ""
+    def _pdf_path(self, qid: str, start: str, end: str, rec: Optional[Dict[str, Any]] = None,
+                  surveys: Optional[List[Any]] = None) -> str:
+        """Survey-row leaves share the same dates, so a strict-subset leaf gets its own file name."""
+        if not self.pdf_dir:
+            return ""
+        tag = ""
+        if rec is not None and surveys and self._surveys_key(surveys) != self._surveys_key(rec.get("surveys")):
+            tag = "_R" + hashlib.sha256(repr(self._surveys_key(surveys)).encode("utf-8")).hexdigest()[:8]
+        return os.path.join(self.pdf_dir, f"EC_{qid}{tag}_{start}_to_{end}.pdf")
 
     def _save(self) -> None:
         try:
@@ -439,12 +456,21 @@ class ECCountFirstRunner:
     def _surveys_key(self, surveys: Optional[List[Any]] = None) -> Tuple[Tuple[str, str], ...]:
         return tuple(_survey_key(s) for s in (surveys or []))
 
+    def _survey_kw(self, rec, surveys) -> Dict[str, Any]:
+        """Pass `surveys` to the transport only for a strict subset of the query's rows."""
+        full = self._surveys_key(rec.get("surveys"))
+        sub = self._surveys_key(surveys)
+        if surveys and sub != full:
+            return {"surveys": [list(p) for p in surveys]}
+        return {}
+
     def _call_search(self, **kwargs) -> Dict[str, Any]:
         try:
             return self.search_fn(**kwargs) or {}
         except TypeError:
             # Older fakes / transports may not accept every keyword.
             kwargs.pop("optimistic", None)
+            kwargs.pop("surveys", None)
             kwargs.pop("expected_count", None)
             kwargs.pop("attempt", None)
             kwargs.pop("count_only", None)
@@ -504,19 +530,19 @@ class ECCountFirstRunner:
             return query, done, None
         immutable: Dict[Tuple[str, str], Dict[str, Any]] = {}
         tails = []
-        for (s, e), w in done.items():
+        for (s, e, *_sk), w in done.items():
             w.setdefault("as_on_date", old)
             try:
                 end_dt = ECDateSplitter.parse_date(e)
             except Exception:
-                immutable[(s, e)] = w
+                immutable[(s, e, *_sk)] = w
                 continue
             if end_dt < old_dt and w.get("status") in (CERTIFIED, NIL_VERIFIED, TAIL_GREW):
-                immutable[(s, e)] = w
+                immutable[(s, e, *_sk)] = w
             elif end_dt >= old_dt:
                 tails.append(dict(w))
             else:
-                immutable[(s, e)] = w
+                immutable[(s, e, *_sk)] = w
         if not tails:
             # Query itself ended on the old as-on: extend and recount the open end.
             try:
@@ -544,6 +570,22 @@ class ECCountFirstRunner:
         """31-day floor, then escalate to 1 day, then survey-row split, then hole."""
         span = self._span_days(start, end)
         reason = f"count {count} > threshold {self.threshold}"
+        if self.print_scope == PRINT_SCOPE_FULL_PERIOD:
+            # The portal prints the criteria's full period whatever window was searched, so a
+            # date split cannot make this print smaller. Split by verbatim survey row only.
+            if len(surveys or []) > 1:
+                self.user_log(f"OVERFLOW  {qid}  {start} .. {end}  count={count}  — survey-row split "
+                              f"(print emits the full period; date split cannot shrink it)")
+                return self._split_surveys(rec, qid, start, end, done, depth, count, surveys)
+            self.log(
+                f"      [!] {count} records (> {self.threshold}) for a single survey row; the portal prints the full "
+                f"period, so a date split cannot help. Marking {OVERFLOW_AT_MIN_SPAN} (needs another criterion split)."
+            )
+            self._leaf(rec, start, end, OVERFLOW_AT_MIN_SPAN, count,
+                       reason=f"count {count} > threshold {self.threshold} for one survey row; print scope is "
+                              f"full period so date windows do not reduce a print",
+                       surveys=list(surveys or rec.get("surveys") or []))
+            return count
         if span > self.min_span_days:
             self.user_log(f"OVERFLOW  {qid}  {start} .. {end}  count={count}  — proportional split")
             return self._split(rec, qid, start, end, done, depth, count, reason, surveys)
@@ -575,10 +617,15 @@ class ECCountFirstRunner:
         sig = query_signature(query.get("sro_name", ""), query.get("villages") or [], query.get("surveys") or [])
         qid = query.get("query_id") or f"UQ_{sig}"
         prev = self.plan["queries"].get(sig) or {}
-        done = {(w["date_start"], w["date_end"]): w for w in prev.get("windows", []) if self._resumable(w)}
+        prev_sk = self._surveys_key(prev.get("surveys"))
+        done = {(w["date_start"], w["date_end"],
+                 self._surveys_key(w.get("surveys")) if w.get("surveys") is not None else prev_sk): w
+                for w in prev.get("windows", []) if self._resumable(w)}
         # Internal nodes already counted over the threshold on a previous run: split again without
         # spending a new count search on them.
-        self._prev_split = {(n["date_start"], n["date_end"]): n["search_count"] for n in prev.get("split_tree", [])
+        self._prev_split = {(n["date_start"], n["date_end"],
+                             self._surveys_key(n.get("surveys")) if n.get("surveys") is not None else prev_sk): n["search_count"]
+                            for n in prev.get("split_tree", [])
                             if isinstance(n.get("search_count"), int) and n["search_count"] > self.threshold}
         self._pin_as_on()
         if self._breaker_blocks():
@@ -653,6 +700,14 @@ class ECCountFirstRunner:
                 new_end = rec["date_end"]
                 self._process(rec, qid, w["date_start"], new_end, done={}, depth=0,
                               surveys=[list(p) for p in (w.get("surveys") or rec["surveys"])])
+        elif (self.print_scope == PRINT_SCOPE_FULL_PERIOD and self.rows_first and len(rec["surveys"]) > 1):
+            # Never make an over-cap full-range search first: count (and, if within cap, print)
+            # each verbatim survey row over the full period; each row is its own leaf.
+            self.user_log(f"ROWS_FIRST  {qid}  {len(rec['surveys'])} survey rows counted separately "
+                          f"(no combined full-range count)")
+            for row in rec["surveys"]:
+                self._process(rec, qid, query["date_start"], query["date_end"], done, depth=0,
+                              surveys=[list(row)])
         else:
             self._process(rec, qid, query["date_start"], query["date_end"], done, depth=0,
                           surveys=[list(p) for p in rec["surveys"]])
@@ -673,7 +728,7 @@ class ECCountFirstRunner:
             s0, e0 = ECDateSplitter.parse_date(start), ECDateSplitter.parse_date(end)
         except Exception:
             return []
-        inside = sorted((w for (a, b), w in done.items()
+        inside = sorted((w for (a, b, *_k), w in done.items()
                          if ECDateSplitter.parse_date(a) >= s0 and ECDateSplitter.parse_date(b) <= e0),
                         key=lambda w: ECDateSplitter.parse_date(w["date_start"]))
         if not inside:
@@ -700,6 +755,10 @@ class ECCountFirstRunner:
     def _process(self, rec, qid, start, end, done, depth, surveys=None) -> Optional[int]:
         """Returns the window's search count when known (for the parent sum check)."""
         surveys = [list(p) for p in (surveys if surveys is not None else rec.get("surveys") or [])]
+        if done:
+            want = self._surveys_key(surveys)
+            done = {k: w for k, w in done.items()
+                    if self._surveys_key(w.get("surveys") if w.get("surveys") is not None else rec.get("surveys")) == want}
         tiled = self._covered_by_resume(done, start, end)
         if tiled:
             for w in tiled:
@@ -709,7 +768,7 @@ class ECCountFirstRunner:
             counts = [w.get("search_count") for w in tiled]
             return sum(counts) if all(isinstance(c, int) for c in counts) else None
 
-        prev_cnt = getattr(self, "_prev_split", {}).get((start, end))
+        prev_cnt = getattr(self, "_prev_split", {}).get((start, end, self._surveys_key(surveys)))
         if prev_cnt is not None and self._span_days(start, end) > ABSOLUTE_MIN_SPAN_DAYS:
             rec["split_tree"].append({"date_start": start, "date_end": end, "depth": depth, "search_count": prev_cnt,
                                       "pdf_status": "OVERFLOW", "session": "resumed_count"})
@@ -725,7 +784,7 @@ class ECCountFirstRunner:
                        surveys=surveys)
             return None
 
-        out_pdf = self._pdf_path(qid, start, end)
+        out_pdf = self._pdf_path(qid, start, end, rec, surveys)
         optimistic = (depth == 0 and not self._root_optimistic_done and not done
                       and start == rec.get("date_start") and end == rec.get("date_end")
                       and not self._tail_old)
@@ -734,15 +793,16 @@ class ECCountFirstRunner:
             self.log(f"      [First contact] {qid} {start} .. {end} (print immediately if count <= {self.threshold})")
             self.user_log(f"FIRST_CONTACT  {qid}  {start} .. {end}")
             res = self._call_search(start=start, end=end, out_pdf_path=out_pdf, print_attempts=1,
-                                    count_only=False, optimistic=True)
+                                    count_only=False, optimistic=True, **self._survey_kw(rec, surveys))
         else:
             self.log(f"      [Count] {qid} {start} .. {end} (depth={depth}, threshold={self.threshold})")
             res = self._call_search(start=start, end=end, out_pdf_path=out_pdf, print_attempts=0,
-                                    count_only=True)
+                                    count_only=True, **self._survey_kw(rec, surveys))
         self.searches_used += int(res.get("_searches_used") or 1)
         count = res.get("portal_record_count")
         count = int(count) if isinstance(count, (int, float)) or (isinstance(count, str) and count.isdigit()) else None
         node = {"date_start": start, "date_end": end, "depth": depth, "search_count": count,
+                "surveys": [list(p) for p in surveys],
                 "pdf_status": res.get("pdf_status"), "session": res.get("_session_mode"),
                 "optimistic": bool(optimistic)}
         rec["split_tree"].append(node)
@@ -1069,17 +1129,36 @@ class ECCountFirstRunner:
             info["flags"].extend(inside.get("flags") or [])
         return info
 
+    def _print_scope_signal(self, last: Dict[str, Any], count: Any) -> Optional[int]:
+        """Record count the portal tried to print when it exceeds the cap although the window did not."""
+        if str(last.get("pdf_status") or "") not in ("ACK_COUNT_MISMATCH", "PORTAL_ERROR_AT_DOWNLOAD", "ERROR_PAGE",
+                                                      "NOT_A_PDF", "PORTAL_TRANSIENT_ERROR"):
+            return None
+        n = (last.get("pdf_inspection") or {}).get("error_record_count")
+        if n is None:
+            n = (last.get("print_meta") or {}).get("ack_record_count")
+        if isinstance(n, int) and isinstance(count, int) and n > self.threshold >= count:
+            return n
+        return None
+
     def _download_window(self, rec: Dict[str, Any], qid: str, w: Dict[str, Any]) -> None:
         start, end = w["date_start"], w["date_end"]
         count = w.get("search_count")
+        if qid in self._scope_blocked_qids:
+            w["status"] = PRINT_FAILED
+            w["reason"] = ("SKIPPED_PRINT_SCOPE_FULL_PERIOD: an earlier window of this query showed the portal prints "
+                           "the full period (> cap); date windows cannot print. No hits spent.")
+            self.user_log(f"{PRINT_FAILED}  {qid}  {start} .. {end}  skipped (print scope = full period)")
+            self._save()
+            return
         if self._breaker_blocks():
             br = self.ledger.get_breaker() if self.ledger is not None and hasattr(self.ledger, "get_breaker") else {}
             w["status"] = PORTAL_UNHEALTHY
             w["reason"] = (br or {}).get("reason") or "circuit breaker open"
             self._save()
             return
-        out_pdf = self._pdf_path(qid, start, end)
-        cached = self._cache_lookup(rec, start, end, out_pdf)
+        out_pdf = self._pdf_path(qid, start, end, rec, w.get("surveys"))
+        cached = self._cache_lookup(rec, start, end, out_pdf, w.get("surveys"))
         if cached and os.path.exists(out_pdf):
             self.user_log(f"CACHE_HIT  {qid}  {start} .. {end}  (0 portal hits)")
             self._apply_pdf_count(
@@ -1106,7 +1185,8 @@ class ECCountFirstRunner:
                 return
             try:
                 last = fn(start=start, end=end, out_pdf_path=out_pdf, print_attempts=1,
-                          count_only=False, expected_count=count, attempt=attempt) or {}
+                          count_only=False, expected_count=count, attempt=attempt,
+                          **self._survey_kw(rec, w.get("surveys"))) or {}
             except TypeError:
                 last = fn(start=start, end=end, out_pdf_path=out_pdf, print_attempts=1) or {}
             self.searches_used += int(last.get("_searches_used") or 1)
@@ -1138,6 +1218,15 @@ class ECCountFirstRunner:
         else:
             status = PRINT_FAILED
         reason = str(last.get("error") or last.get("pdf_status") or "print failed")
+        scope_n = self._print_scope_signal(last, count)
+        if scope_n is not None:
+            reason = (f"PRINT_SCOPE_FULL_PERIOD: portal print covered {scope_n} records (> cap {self.threshold}) "
+                      f"for a window counted {count}; print ignores the date window. {reason}")
+            rec["warnings"].append({"type": "PRINT_SCOPE_FULL_PERIOD", "date_start": start, "date_end": end,
+                                    "window_count": count, "print_record_count": scope_n,
+                                    "threshold": self.threshold, "print_scope": self.print_scope})
+            if self.print_scope == PRINT_SCOPE_WINDOW:
+                self._scope_blocked_qids.add(qid)
         ident = last.get("identity") or {}
         if ident.get("mismatches"):
             reason = f"{reason}; identity {ident.get('reason')}"
@@ -1157,13 +1246,13 @@ class ECCountFirstRunner:
         self._save()
 
 
-    def _cache_lookup(self, rec, start, end, dest_pdf):
+    def _cache_lookup(self, rec, start, end, dest_pdf, surveys=None):
         try:
             cache = ECWindowCache()
             return cache.get(
                 rec.get("sro_id") or rec.get("sro_name") or "",
                 rec.get("villages") or [],
-                rec.get("surveys") or [],
+                surveys or rec.get("surveys") or [],
                 start, end, dest_pdf,
                 as_on_date=self.plan.get("as_on_date") or self.as_on_date or "",
             )
@@ -1175,7 +1264,7 @@ class ECCountFirstRunner:
             ECWindowCache().put(
                 rec.get("sro_id") or rec.get("sro_name") or "",
                 rec.get("villages") or w.get("villages") or [],
-                rec.get("surveys") or w.get("surveys") or [],
+                w.get("surveys") or rec.get("surveys") or [],
                 w.get("date_start") or "",
                 w.get("date_end") or "",
                 pdf,

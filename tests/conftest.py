@@ -62,3 +62,10 @@ def _isolate_captcha_stats(tmp_path, monkeypatch):
     for k in ("AI_LEGAL_CAPTCHA_CHARSET", "AI_LEGAL_CAPTCHA_LENGTH", "AI_LEGAL_CAPTCHA_COLLECT",
               "AI_LEGAL_CAPTCHA_MIN_CHAR_CONF", "AI_LEGAL_CAPTCHA_MIN_MEAN_CONF", "AI_LEGAL_CAPTCHA_MIN_AGREEMENT"):
         monkeypatch.delenv(k, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _legacy_window_print_scope(monkeypatch):
+    """Legacy count-first tests model a portal that honours the date window. The production default is
+    print scope 'full_period' (log section 31); tests that exercise it set the env var themselves."""
+    monkeypatch.setenv("AI_LEGAL_EC_PRINT_SCOPE", "window")

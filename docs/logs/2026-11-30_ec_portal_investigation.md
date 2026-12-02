@@ -2806,3 +2806,117 @@ refresh per session) are not counted as hits. Time: Engine A ~14 s; EC count-fir
    office is portal-confirmed, not verbatim; the field should read "portal-confirmed fetch" there. Not
    changed in this run.
 4. Console lines print twice (callback and print). Harmless.
+
+## 31. Why the "fresh session" window print returned the 206 error page — and the print-scope fix (offline, 2 Dec 2026, Asia/Calcutta)
+
+Owner question (t112u): session 1 counts only; after the split, one separate fresh session per EC call
+(search + print); why did window 1 of the 16:57 run (83 records) still print the 206 error page? Offline
+only, no portal call. Cap stays **190** (owner setting; unchanged).
+
+### 31.1 The five checks, against the 16:57 run (`run_20261202_165728_Doc_1579_2021_Trichy_Joint_1`)
+
+1. **Was the window session fresh?** In code, yes: `_new_cf_session()` closes the previous `requests.Session`,
+   builds a brand-new one (`ECPortalClient.create_session()`, empty cookie jar, new connection pool), does a
+   health GET, GETs the EC page and solves a new captcha. Nothing is shared with the count session except
+   the fixed User-Agent/Accept headers. **Unproven at cookie level**: the run kept no cookie/HAR trace, so we
+   cannot show the JSESSIONID changed or that no load-balancer cookie came back. (Fixed for next time, §31.4.)
+2. **Login/user context?** None. Guest only: every saved result page has `loggedInGuest` true/false, never a
+   user id; no login POST exists anywhere in Engine B.
+3. **Order in the window session** (from the log + saved HTML): health GET → EC page → captcha refresh/OCR →
+   `getVillageDetails` → ONE `searchDocYearWise` with the window dates → result page count **83**, appTransId
+   `674216798` → `directPrintDwnLoad` → acknowledgement "generated successfully" → download = **12,776-byte
+   error PDF "EC No Of Records:: 206"**. The print did **not** rely on server state alone: `print_meta`
+   in `ec_query_plan.json` shows it sent `appTransId=674216798`, `countNoRecords=83`,
+   `txt_PeriodStartDt=01-Jan-1975`, `txt_PeriodEndDt=16-Dec-2000`, template 8400004.
+4. **Hidden fields/tokens reused from session 1?** No. Only constants are common (`docCreateAppId=8400001`
+   on every EC search page in every run, `validVillage`, the office hdn fields). `appTransId`/`countNoRecords`
+   are per-search and were the window's own (first-contact search was `674219957`/206; the print sent
+   `674216798`/83). authToken/csrf came from the new session's own EC page.
+5. **Versus the successful print** (mirror-manual, 1 Dec 15:45, real 61-page PDF, count 134): that was the
+   session's first and only search, count ≤ cap, printed immediately. The window print here differs in only
+   one relevant way — the *criteria* (SRO + villages + both survey rows) have a **full-period** count of 206.
+
+### 31.2 Root cause (strongest explanation; part of it proven, part not)
+
+Every failing print, in every run, cites **the full-period count of the same criteria**, not the window:
+
+| Run | window searched (count) | print error / output |
+|---|---|---|
+| 13 Nov Job 05 (success) | 1975..2021 (23) | certificate with **42** rows: 19 rows dated after the window end, up to 2026 (§18/§19) |
+| 30 Nov 17:37–17:46 | 83 and 123 | error pages "EC No Of Records:: **206**" (first contact 206) |
+| 1 Dec 15:55 | 90 (of 606) | error page "…Records:: **606**", twice |
+| 2 Dec 16:58 | 83 (of 206) | error page "…Records:: **206**" in a brand-new session |
+
+Reading: the print/download emits **all records of the criteria (SRO + villages + survey rows) for the
+full period**, ignoring the window dates in the request; when that number exceeds the portal's print limit
+(somewhere between 191 and 206) it returns the "Please try after sometime EC No Of Records:: N" page with N =
+the full-period count. The 13-Nov success is the proof for the *end date*: that session's own first search was
+the windowed one (23), yet the certificate ran to 2026. So **the window end date is ignored by print — proven**.
+That the *start* date is also ignored is consistent with every row above but **not proven** (no print with a
+late start and a count ≤ cap has ever been seen).
+
+This explains the symptom without any session story: the first contact's 206 was just the first time the
+full-period number was seen. Session freshness, cookies and "first search pinning" are not needed to explain
+any observation (the competing "print pinned to the first/oldest search of an IP/guest working set" idea,
+§23.1, also fits the numbers and is **not ruled out** — the plan below is built to be correct under both).
+The 1 Dec 12:08 prints (134 records, generic "Sorry! An error has occurred" page, 8.4 KB) are a different,
+transient portal error, not this one.
+
+So the date-split design cannot work for this property: splitting 1975..2026 into 83 + 123 shrinks the
+*count* but not the *print*, which is 206 every time. "Fresh session per call" was correctly implemented and is
+not the bug; the planning assumption (a smaller window gives a smaller print) is.
+
+### 31.3 Fix (offline; cap not raised)
+
+* **Print scope = full period** (`AI_LEGAL_EC_PRINT_SCOPE`, default `full_period`; `window` restores the old
+  behaviour for a future proof that the portal honours windows). An over-cap query is split by **verbatim
+  survey row** (never an invented row; village spellings stay together), not by date. A single row that is
+  still > cap becomes a visible `OVERFLOW_AT_MIN_SPAN` hole with a "needs another criterion split" reason; no
+  date probes are burned on it.
+* **Rows first** (`AI_LEGAL_EC_ROWS_FIRST`, default on, only when > 1 survey row): the combined full-range
+  (usually over-cap) count is **skipped**. Each row is counted over the full period; the first row is the
+  optimistic first contact (printed immediately in its own fresh session if ≤ cap); later rows are counted in
+  a count session and printed in **one fresh session each** (new `requests.Session`, one search, print). The
+  first search of the day is therefore never an over-cap search, and no over-cap transaction exists that
+  could be the "oldest/first search" under the competing hypothesis.
+* **Latent bug fixed**: the old survey-row split (`_split_surveys`) never told the portal transport which rows
+  to search — `search_fn` got no `surveys` argument — so both halves would have re-searched the full set.
+  The runner now passes `surveys` for strict-subset leaves and the orchestrator builds the portal items from
+  it. Row leaves share the same dates, so their PDF file names (`..._R<hash>_...`), window-cache keys, resume
+  keys (`done`, `_prev_split`) now include the survey rows; previously one row leaf could overwrite or stand
+  in for another.
+* **Print-scope detection** for the legacy `window` mode: when a print fails citing a record count > cap while
+  the window counted ≤ cap, the window gets `PRINT_SCOPE_FULL_PERIOD` (reason + warning) and the remaining
+  windows of that query are skipped with no hits spent.
+* **Session freshness trace** (`ec_session_trace.jsonl` in the run folder + a console line per session):
+  cookie **names** only, count of cookies before init, a short one-way hash of JSESSIONID and whether it is
+  new in this run. Never values. This settles check 1 on the next live run.
+* Tests: `tests/test_ec_print_scope.py` (10 tests; fake portal models print = full period) and conftest
+  keeps legacy tests in `window` mode. Full suite **373 passed** (was 363).
+
+### 31.4 Run plan and hit estimate (no live run done; waiting for the owner's go)
+
+1579/2021 Trichy Joint 1 with the two verbatim rows (173/2H, 173/2; full period 206 in total, 83 + 123 by the
+16:58 window counts — the per-row full-period counts are not known yet):
+
+* Engine B, expected path: village-matching session (session + getVillageDetails = 2) → row 1 first contact in
+  a fresh session (session, getVillageDetails, search, print, download = 5) → row 2 count (session,
+  getVillageDetails, search = 3) → row 2 print in a fresh session (5) ≈ **15 ledger hits**; TSLR job ≈ 3–5;
+  Engine A fetches (not ledgered) ≈ 6–10. Total ≈ **25–30 of ~40** allowed today, captcha GETs not counted.
+* If a row is itself > 190: it is counted (3 hits) and recorded as a hole, nothing more is spent on it.
+* Stop rules unchanged: stop on a second `ACK_COUNT_MISMATCH`/error PDF; ledger budget 100.
+* What the run will teach us either way: if row 2's print (fresh session) returns an error that cites 206 or
+  row 1's count, the print is bound to something other than the criteria it just searched (the competing
+  hypothesis) and the next step is a wait-for-fresh-day / criteria experiment, not another code change; if both
+  rows print with their own counts, print-scope = full period is confirmed and the 61-page style certificates
+  are obtainable per row.
+* Optional cheap discriminator (≈5 hits, only on request): a fresh session, search 17-Dec-2000..today (123, end
+  = today so the end-date issue is moot) and print — a 123-entry PDF means the start date is honoured; the
+  206 error page means both dates are ignored.
+
+### 31.5 Not changed / open
+
+* Village-spelling split (K.Abishekapuram / Ward -AG variants) as a further criterion split is not implemented;
+  only survey rows split.
+* Cosmetic items from §30.5 (misleading "Retrieved 10 official records" line, label inconsistency, double
+  console lines) are still open.

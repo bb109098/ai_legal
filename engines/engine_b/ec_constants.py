@@ -110,3 +110,27 @@ def min_span_days() -> int:
 
 def absolute_min_span_days() -> int:
     return _env_int("AI_LEGAL_EC_ABSOLUTE_MIN_SPAN_DAYS", ABSOLUTE_MIN_SPAN_DAYS)
+
+
+# --- print scope (t112u) -----------------------------------------------------
+# Evidence (log section 31): the portal's print/download emits the criteria's FULL
+# period (SRO + villages + survey rows, 1975..today) and ignores the search window
+# (13-Nov Job 05 printed 42 rows for a 23-row window; every 606/206 error page cites
+# the full-period count, not the window count). A date split therefore cannot shrink
+# a print. "full_period" (default) splits an over-cap query by verbatim survey row
+# instead; "window" restores the old date-split planning (use only if a live test
+# proves the portal honours the window).
+PRINT_SCOPE_FULL_PERIOD = "full_period"
+PRINT_SCOPE_WINDOW = "window"
+
+
+def print_scope() -> str:
+    raw = (os.environ.get("AI_LEGAL_EC_PRINT_SCOPE") or "").strip().lower()
+    return PRINT_SCOPE_WINDOW if raw in ("window", "windowed", "date") else PRINT_SCOPE_FULL_PERIOD
+
+
+def rows_first() -> bool:
+    """With print_scope=full_period and >1 survey rows: count per row first, skip the
+    full-range (usually over-cap) count so the first search of the day is never an
+    over-cap search. Set AI_LEGAL_EC_ROWS_FIRST=0 to count the combined query first."""
+    return (os.environ.get("AI_LEGAL_EC_ROWS_FIRST") or "1").strip().lower() not in ("0", "false", "no", "off")

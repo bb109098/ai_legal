@@ -100,6 +100,22 @@ class ECPortalClient:
         })
         return s
 
+    @staticmethod
+    def session_fingerprint(session) -> Dict[str, Any]:
+        """Cookie-NAME-only freshness trace (never values). `jsid_hash` is a short one-way hash of
+        JSESSIONID so two sessions can be compared without recording the cookie itself."""
+        import hashlib
+        names, jsid = [], None
+        try:
+            for c in session.cookies:
+                names.append(str(c.name))
+                if str(c.name).upper() == "JSESSIONID":
+                    jsid = hashlib.sha256(("fp:" + str(c.value)).encode("utf-8")).hexdigest()[:8]
+        except Exception:
+            pass
+        return {"n_cookies": len(names), "cookie_names": sorted(names), "jsid_hash": jsid,
+                "session_obj_id": id(session) & 0xFFFFFF}
+
     @classmethod
     def init_ec_session(cls, session: requests.Session, log_callback=None, max_attempts: int = 3, captcha_solver=None, ledger=None) -> Dict[str, Any]:
         """Initializes the EC Search page, extracts tokens, and solves the captcha with network retry."""
