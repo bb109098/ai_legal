@@ -53,3 +53,11 @@ data/captcha_samples/
 
 # Local cleaned captcha debug images (AI_LEGAL_CAPTCHA_DEBUG=1). Never commit.
 data/captcha_debug/
+
+# Mobile-app HTTP Toolkit HAR captures (device IDs, tokens, OTPs).
+# Never commit raw or sanitized HAR files; only captures/README.md.
+captures/*.har
+captures/raw/
+captures/sanitized/
+captures/**/*.har
+!captures/README.md

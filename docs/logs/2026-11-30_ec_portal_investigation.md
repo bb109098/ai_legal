@@ -2961,3 +2961,229 @@ Residual caveat, stated so it is not over-claimed: this machine already had a 20
 **Recommended design (already in `491998f`, cap stays 190):** do not date-split this query. Split by verbatim survey row (173/2H and 173/2 separately) so each print’s *full-period* count can fall under the cap (83 and 123 if those leaf counts hold per row). Rows-first: skip the combined over-cap count; print each row immediately in its own fresh session. A single row that is itself > 190 is a visible hole, not a date split. The next useful live run, when the owner says go, is that per-row plan (§31.4), preferably as the first Engine B searches of that portal day.
 
 No code change in this section (log only). The fingerprint helper should also recognise `PORTALJSESSIONID` if a later change is wanted; not done here.
+
+## 33. Official TNREGINET Android app — public OSINT only (2 Dec 2026, 17:42 IST)
+
+Offline / web research only. No live portal calls, no app traffic, and no APK
+download (including from unofficial stores). This section records what is
+publicly published about the official mobile app, so a later HTTP Toolkit
+capture (owner-operated, on the owner's device) can be compared against a
+clean baseline. No tokens, cookies, device identifiers, OTPs, phone numbers,
+or captcha values belong in this log or in any commit.
+
+Trigger: the owner (t114u, t116u) reported that the TNREGINET Android app
+can generate both a document and an EC without a captcha, is public and
+free, and does not require a login. That is an owner observation from using
+the app, not a claim printed on the store listing.
+
+### 33.1 Identity (from the Google Play listing, fetched 2 Dec 2026)
+
+| Field | Value | Source |
+|---|---|---|
+| App name | TNREGINET | [Play Store](https://play.google.com/store/apps/details?id=com.tnreginet.tnigrs) |
+| Package / application id | `com.tnreginet.tnigrs` | Play Store `id=` parameter; confirmed on the listing |
+| Developer | Tamilnadu Registration Department | Play Store |
+| Category on Play | Government (listing also grouped under Everyone) | Play Store, 2 Dec 2026 |
+| Version name | 1.3 | Play Store; chrome-stats / other aggregators agree |
+| Last updated | 6 Mar 2026 (Play Store wording: "Updated on 6 Mar 2026") | Play Store. chrome-stats says 2026-03-06 |
+| Installs | "1L+" (100,000+) on Play | Play Store. chrome-stats reported 404,324 downloads as of 2026-12-02 — an aggregator figure, not an official count |
+| First published | 8 May 2023 | chrome-stats / Peekly (aggregators, not independently verified on Play's "Released" field) |
+| Support email | `igrchennai2@gmail.com` | Play Store "App support" |
+| Developer address | Office of the Inspector General of Registration, 100 Santhome High Road, Chennai-28 / 600028, Tamil Nadu, India | Play Store |
+| Support phone on Play | +91 88606 24166 | Play Store. The official website also lists 044-24640160 for the IGR office; these are public contact numbers, not used here |
+
+Version-code conflict in aggregators, not resolved from the Play page text:
+chrome-stats listed version code **40** and size **11.87 MB** (data ingested
+2026-12-02); an older APKCombo snippet listed version 1.3 (**37**) and an
+update around 1 Mar 2026. Treat Play as authoritative for the name, version
+**1.3**, and 6 Mar 2026 update. Do not take a version code from this log
+until the installed app's Settings / Play Store listing is read on the
+device, or a later public source agrees.
+
+Published permissions (chrome-stats, "Source: Google Play Store"; may be
+incomplete):
+
+- `android.permission.INTERNET`
+- `android.permission.ACCESS_NETWORK_STATE`
+- `android.permission.READ_EXTERNAL_STORAGE`
+- `android.permission.WRITE_EXTERNAL_STORAGE`
+- `android.permission.VIBRATE`
+- `com.tnreginet.tnigrs.DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION`
+
+Play Data safety (developer-declared, fetched from
+`https://play.google.com/store/apps/datasafety?id=com.tnreginet.tnigrs`):
+
+- Collects **Device or other IDs** (purpose: app functionality).
+- Shares **Device or other IDs** with third parties (purpose: app functionality).
+- Security practices declaration: **"Data isn’t encrypted" / "Your data isn’t transferred over a secure connection."**
+- "Data can’t be deleted."
+
+The encryption declaration is **self-reported on the Data safety form** and
+is often filled in incorrectly. It is a reason to look carefully at the
+scheme (HTTP vs HTTPS) in a later HAR, not a proven fact that the API is
+plaintext. Device IDs appearing in requests would match this form and
+**must be stripped** before a HAR is stored or committed (see
+`captures/README.md`).
+
+Store features listed on Play (paraphrase, not a full paste): Encumbrance
+Certificate (EC) search and view; guideline-value search by street or
+survey; searches for marriage, society, partnership firm, chit funds,
+document writers, and stamp vendors; jurisdiction locator for the
+Sub-Registrar Office; document-status tracking by temporary id, document
+number, or pending number; a building-valuation calculator. English and
+Tamil. "How to get started" says: download the app, pick a service (EC
+search, guideline value, etc.), enter district / sub-registrar / survey
+number, and view or download on the device. The listing does **not**
+state "no login" or "no captcha."
+
+### 33.2 iOS counterpart (public, for comparison only)
+
+An official iOS app exists: [TNREGINET on the App Store](https://apps.apple.com/us/app/tnreginet/id6446497477),
+Apple id `6446497477`. Seller: The Inspector General of Registration.
+Developer name: Tamilnadu Registration Department. Listed as free, 4+,
+Finance, 56 MB, requires iOS 15.6 or later. The fetched page listed
+version **1.3.10** (version history also has 1.0 on 9 May 2023, 1.1 on
+9 Jun 2023, 1.2 on 21 Jul 2023, 1.3 on 6 Jan, 1.3.10 on 11 Feb; the later
+two dates did not show a year on the fetched page).
+
+The iOS description additionally names **Certified Copies** ("view and
+request certified copies of registered documents"), a stamp-duty and fee
+calculator, and document-status tracking. The iOS privacy nutrition label
+says **"Data Not Collected,"** which **conflicts** with the Android Data
+safety form (device IDs collected and shared). Record the conflict; do
+not assume either form is complete. This research did not cover an iOS
+capture.
+
+### 33.3 Official website and published API surface
+
+- Official portal: `https://www.tnreginet.gov.in/` and
+  `https://tnreginet.gov.in/portal/`. The homepage fetched on 2 Dec 2026
+  is maintained by Tata Consultancy Services Limited (footer). A web
+  search of `site:tnreginet.gov.in` for the Android app / Play Store /
+  TNIGRS did not return a dedicated official app page.
+- A legal / privacy page exists on the portal
+  (`actionVal=openLegalInformation`); it was not re-fetched in this
+  pass (no live portal session). The Play Store already names the IGR
+  office as the privacy contact.
+- Helpdesk email published on the homepage uses the domain
+  `tnreginet.net` (written there as `helpdesk[at]tnreginet[dot]net`).
+  That is an **email domain**, not evidence of an API host.
+- **No official public API documentation** was found for mobile EC or
+  document endpoints: no OpenAPI/Swagger, no published base URL, no
+  government developer portal describing JSON routes, and no official
+  "mobile API" guide.
+
+Known **website** hosts and paths already documented in earlier sections
+of this log (the desktop portal, not confirmed as the app's backend):
+
+- `tnreginet.gov.in` / `www.tnreginet.gov.in`
+- Portal paths under `/portal/` (for example `web`, `webHP`, search and
+  print actions such as `directPrintDwnLoad`, `countNoRecords`). Those
+  remain website findings. Whether the Android app reuses them, or talks
+  to a different host or a different print/count contract, is **unknown
+  until a sanitized HAR arrives**.
+
+### 33.4 Reverse-engineering writeups, VirusTotal, APK notes
+
+Searches on 2 Dec 2026 for `com.tnreginet.tnigrs` / `tnigrs` together
+with API, base URL, Retrofit, certificate pinning, and GitHub terms
+found **no public write-up** that lists the app's API hosts, request
+paths, or pinning configuration.
+
+- VirusTotal's public search page for `com.tnreginet.tnigrs` did not
+  return a usable file / behaviour report or contacted-domain list in
+  this unauthenticated fetch. No APK was submitted or downloaded. No
+  contacted-host inventory can be quoted from VT in this section.
+- APKPure did not appear in the search results as a usable metadata
+  page. An APKCombo URL returned 404 when fetched. Unofficial APK
+  stores were not used as a download source.
+- No DEX/string dump, network-security-config extract, or certificate-
+  pin list is in this repository, and none was created here.
+
+A 2025 Medium post about exposed credentials on `tnreginet.gov.in`
+(website URLs, not the Android app) exists. **Do not copy, store, or
+reuse any credentials or URL-embedded secrets from that article.** It
+is mentioned only so a later reviewer does not treat it as an app-API
+write-up.
+
+Third-party commercial wrappers (for example a paid "Encumbrance
+Certificate API for Tamil Nadu" on a private real-estate site) are
+**not** official Registration Department APIs and are out of scope for
+Engine A / Engine B.
+
+### 33.5 What is still unknown (must come from a capture, not from guessing)
+
+- The app's actual base URL(s) and path layout (same `/portal/` as the
+  website, a mobile-specific host, or both).
+- Whether document-wise and EC-wise calls are JSON, form posts, or PDF
+  streams; whether a record-count / print split exists; whether print
+  honours date windows (the website print does not — §32).
+- Whether a captcha, OTP, or hidden login is used on some flows even if
+  the owner did not see one on the flows they tried.
+- Certificate pinning / user-CA trust (this decides whether USB + user
+  CA is enough, or whether an emulator / system CA / Frida intercept is
+  needed).
+- Daily hit limits and whether they share the website's ~100-request
+  budget.
+- Exact request fields for SRO, village, survey, dates, and document
+  number / year.
+
+Do not invent survey numbers, villages, offices, or hosts. Do not call
+any live endpoint from this box or from CI.
+
+### 33.6 Capture plan and docs added in this change
+
+A drop folder and sanitization checklist were added at
+`captures/README.md` (raw HARs gitignored). The older browser-HAR
+folder `_capture/` is unchanged and now points at the new folder for
+mobile captures. The existing sanitizer is
+`engines/engine_b/ec_har_sanitize.py`; it already redacts cookies,
+Authorization, CSRF, captcha, session, password, and `otp` keys. It
+does **not** yet name typical mobile keys (`deviceId`, `android_id`,
+IMEI, advertising ids, `mobileNo`, and similar). Extending it is a
+first code step once a raw HAR is on the PC, before any file is copied
+into git.
+
+HTTP Toolkit steps (Windows PC + Android phone over USB), taken from
+the official docs at `https://httptoolkit.com/docs/guides/android/` and
+`https://httptoolkit.com/docs/reference/intercept-page/`, are written
+out in `captures/README.md`. Preferred intercept: **"Android device
+connected via ADB"**. Fallback if HTTPS from this third-party app is
+opaque: official Android emulator or a rooted device (temporary system
+CA), then the experimental **"Android app via Frida"** option, which
+requires a rooted device on ADB and is designed to defeat most
+certificate pinning. Install the TNREGINET app only from Google Play,
+and confirm the package is `com.tnreginet.tnigrs` and the developer is
+Tamilnadu Registration Department, before capturing.
+
+Suggested first capture (owner-operated, when they are ready; not run
+in this section): one **document** search and one **EC** search for a
+known property (1579/2021, Trichy Joint 1, is the standing example),
+through to the PDF if the app offers a download, with HTTP Toolkit
+"Preserve" / export as HAR into `D:\ai_legal_clean\captures\raw\`.
+
+### 33.7 Next code steps (only after a sanitized HAR is in hand)
+
+1. Sanitize the raw HAR on the PC with the existing tool, then extend
+   the sanitizer for any new secret key or header names actually seen
+   (device ids, phone numbers, OTPs). Re-run. Keep the raw file local
+   and gitignored.
+2. Hand-write a hosts-and-paths inventory in a short markdown note
+   (method, host, path pattern, whether a captcha or session header
+   appeared, whether a PDF came back). No header values, cookies, or
+   identifiers in that note.
+3. Compare the app's EC count / print / date-window behaviour with the
+   website findings in §31–§32. The open question is whether the app
+   can return a certified EC for a window or a survey set whose
+   full-period website print exceeds 190 records.
+4. If the contract is clear and stays inside the public, no-login
+   flows the owner described, add a small Python client and use it as
+   the first path for Engine A (document) and Engine B (EC), with the
+   existing website client as fallback. Reuse the same verbatim
+   survey / village / SRO rules, dedupe, count checks, and the daily
+   hit ledger.
+5. Do not ship the client until the sanitizer covers the new secret
+   names and a dry run on the owner's device has been approved.
+
+No portal or app traffic was generated for this section. No commit
+contains an APK, a HAR, or a secret.
