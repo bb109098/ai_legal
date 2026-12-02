@@ -1,19 +1,31 @@
 """Pluggable TNREGINET captcha solvers for a device-side portal session.
 
 The official SimpleCaptcha image is shown to the user (Tk dialog, or a CLI
-prompt). The cookie jar and the typed code stay in this process. Solvers and
-callers must never log, print, or write the code, cookies, or CSRF values.
+prompt) only when OCR cannot solve it. The cookie jar and the typed code stay in
+this process. Solvers and callers must never log, print, or write the code, cookies,
+or CSRF values.
+
+The portal captcha is always UPPERCASE: every code is forced to uppercase.
+
+REFRESH FIRST: the image already shown on first load is never solved. Before the first
+solve attempt one extra SimpleCaptcha GET is made and discarded (the same thing the page's
+refresh button does), then the next fresh image is captured and solved. A refresh is a
+plain image GET; it is not a search, print or download, so it is not a ledger hit.
 
 An extension or mobile shell can install its own solver with set_captcha_solver().
 
 AI_LEGAL_CAPTCHA_MODE:
-  auto   (default) — OCR first (fresh image + checkCaptcha, up to 5 attempts),
-          then the typed prompt (Tk / CLI) if a display or TTY is available.
+  auto   (default) — OCR first, then the typed prompt (Tk / CLI) if a display or TTY exists.
+          OCR submits at most 5 codes to checkCaptcha. A read that fails the accuracy gates
+          (wrong length / low confidence / weak agreement) is NOT submitted: a fresh image is
+          loaded instead (up to OCR_MAX_REJECTS times, then the best length-valid read is
+          submitted without the confidence gates so the flow always ends).
   ocr    — OCR only; CAPTCHA_UNSOLVED if those attempts fail.
   manual — typed prompt only (Tk in the desktop app, CLI otherwise).
 
 Aliases: human → manual; human_then_ocr → auto. Captcha retries never trip
 the search/print circuit breaker. Never log the code, cookies, or CSRF.
+Per-attempt timing/outcome (no code) is appended to the gitignored data/captcha_stats.jsonl.
 """
 from __future__ import annotations
 
@@ -21,13 +33,16 @@ import os
 import re
 import sys
 import tempfile
+import time
+import uuid
 from typing import Callable, Optional, Protocol
 
 CAPTCHA_URL = "https://tnreginet.gov.in/portal/SimpleCaptcha"
 CHECK_ACTION = "checkCaptcha"
 # Mode: auto (default) | ocr | manual
 MODE_ENV = "AI_LEGAL_CAPTCHA_MODE"
-OCR_MAX_ATTEMPTS = 5
+OCR_MAX_ATTEMPTS = 5          # codes actually submitted to checkCaptcha by OCR
+OCR_MAX_REJECTS = 8           # extra fresh images discarded unsubmitted by the accuracy gates
 HUMAN_MAX_ATTEMPTS = 5
 CAPTCHA_UNSOLVED = "CAPTCHA_UNSOLVED"
 _MODE_ALIASES = {"human": "manual", "human_then_ocr": "auto"}
@@ -61,8 +76,9 @@ def captcha_mode() -> str:
 
 
 def sanitize_captcha_text(raw: Optional[str]) -> str:
-    """Alphanumeric only, 4–8 chars. Empty string if unusable. Never logs."""
-    clean = re.sub(r"[^a-zA-Z0-9]", "", raw or "")
+    """UPPERCASE alphanumeric only (the portal captcha is always capitals), 4–8 chars.
+    Empty string if unusable. Never logs."""
+    clean = re.sub(r"[^a-zA-Z0-9]", "", raw or "").upper()
     if 4 <= len(clean) <= 8:
         return clean
     return ""
@@ -245,33 +261,25 @@ def verify_captcha(session, csrf: str, code: str, timeout: int = 10, base_url: s
     return "#true" in text
 
 def ocr_solve_image(image_bytes: bytes) -> Optional[str]:
-    """Single-shot RapidOCR on an already-fetched official image. Never verifies or logs the code."""
+    """OCR an already-fetched official image with the accuracy-first pipeline
+    (ec_captcha_ocr: multi-variant preprocessing, A-Z whitelist decode, consensus, confidence
+    gates). Returns an UPPERCASE code, or None when the read is rejected. Never verifies or logs it."""
     if not image_bytes:
         return None
     try:
-        from rapidocr_onnxruntime import RapidOCR
-        import cv2
-        import numpy as np
-    except ImportError:
-        return None
-    try:
-        ocr = RapidOCR()
-        nparr = np.frombuffer(image_bytes, np.uint8)
-        img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        if img is None:
-            return None
-        scaled = cv2.resize(img, (img.shape[1] * 3, img.shape[0] * 3), interpolation=cv2.INTER_CUBIC)
-        gray = cv2.cvtColor(scaled, cv2.COLOR_BGR2GRAY)
-        _, bin_inv = cv2.threshold(gray, 120, 255, cv2.THRESH_BINARY_INV)
-        for prep in (scaled, gray, bin_inv):
-            res, _ = ocr(prep, use_det=False)
-            if res and res[0]:
-                clean = sanitize_captcha_text(res[0][0])
-                if clean:
-                    return clean
+        from ec_captcha_ocr import get_default_solver
+        return sanitize_captcha_text(get_default_solver()(image_bytes)) or None
     except Exception:
         return None
-    return None
+
+
+def refresh_captcha(session, timeout: int = 12) -> bool:
+    """Ask the portal for a new captcha image and discard it (same as the page's refresh button).
+    A plain SimpleCaptcha GET: not a search/print/download, so no ledger hit. True if it answered 200."""
+    try:
+        return bool(fetch_captcha_image(session, timeout=timeout))
+    except Exception:
+        return False
 
 
 def _note_captcha_retry(ledger) -> None:
@@ -284,41 +292,99 @@ def _note_captcha_retry(ledger) -> None:
         return
 
 
-def _fetch_and_solve(session, csrf: str, solver_fn, log, attempt: int, total: int, label: str, ledger=None) -> Optional[str]:
-    """Fresh official image, solver_fn(image_bytes)->code, checkCaptcha. Never logs the code."""
+def _ocr_decision(solver_fn):
+    d = getattr(solver_fn, "last_decision", None)
+    return d if d is not None and hasattr(d, "reason") else None
+
+
+def _attempt(session, csrf: str, solver_fn, log, attempt: int, total: int, label: str,
+             ledger=None, sid: str = ""):
+    """One fresh official image -> solver_fn(image_bytes) -> (gate) -> checkCaptcha.
+
+    Returns (code_or_None, outcome). outcome is one of: accepted, rejected (portal said no),
+    verify_error, fetch_failed, empty_image, solver_error, no_code, ocr_unavailable, or
+    reject_<reason> (the accuracy gates declined to submit; costs one image GET, no check POST).
+    Never logs the code. Appends a code-free stats line."""
+    from ec_captcha_stats import record_event, collect_accepted_sample
+    ev = {"session": sid, "mode": label, "attempt": attempt, "submitted": False}
+    t_start = time.perf_counter()
+
+    def _done(code, outcome):
+        ev["outcome"] = outcome
+        ev["total_ms"] = round((time.perf_counter() - t_start) * 1000)
+        record_event(ev)
+        return code, outcome
+
     log(f"[*] Captcha {label} attempt {attempt}/{total}...")
+    t0 = time.perf_counter()
     try:
         image = fetch_captcha_image(session)
     except Exception:
+        ev["fetch_ms"] = round((time.perf_counter() - t0) * 1000)
         log(f"[!] Could not fetch the official captcha image (attempt {attempt}/{total}).")
         _note_captcha_retry(ledger)
-        return None
+        return _done(None, "fetch_failed")
+    ev["fetch_ms"] = round((time.perf_counter() - t0) * 1000)
     if not image:
         log(f"[!] Empty captcha image (attempt {attempt}/{total}).")
         _note_captcha_retry(ledger)
-        return None
+        return _done(None, "empty_image")
+    t1 = time.perf_counter()
     try:
         raw = solver_fn(image)
     except Exception:
+        ev["solve_ms"] = round((time.perf_counter() - t1) * 1000)
         log(f"[!] Captcha {label} solver failed (attempt {attempt}/{total}).")
         _note_captcha_retry(ledger)
-        return None
+        return _done(None, "solver_error")
+    ev["solve_ms"] = round((time.perf_counter() - t1) * 1000)
+    dec = _ocr_decision(solver_fn)
+    if dec is not None:
+        ev.update({"read_len": dec.length, "mean_conf": round(dec.mean_conf, 2), "min_conf": round(dec.min_conf, 2),
+                   "agreement": round(dec.agreement, 2), "variants": dec.n_variants, "reads": dec.n_reads,
+                   "ms_pre": round(dec.ms_preprocess), "ms_ocr": round(dec.ms_ocr), "gate": dec.reason})
     code = sanitize_captcha_text(raw)
     if not code:
+        reason = dec.reason if dec is not None else "no_code"
+        if reason == "ocr_unavailable":
+            log("[!] OCR engine is not available on this computer (install rapidocr-onnxruntime, opencv, numpy).")
+            return _done(None, "ocr_unavailable")
+        if dec is not None:
+            log(f"[!] OCR read rejected by the accuracy gate ({reason}); loading a fresh image instead of submitting a likely-wrong code (attempt {attempt}/{total}).")
+            return _done(None, f"reject_{reason}")
         log(f"[!] No captcha code from {label} (attempt {attempt}/{total}).")
         _note_captcha_retry(ledger)
-        return None
+        return _done(None, "no_code")
+    ev["submitted"] = True
+    t2 = time.perf_counter()
     try:
-        if verify_captcha(session, csrf, code):
-            log(f"[+] Captcha accepted ({label}, attempt {attempt}/{total}).")
-            return code
+        ok = verify_captcha(session, csrf, code)
     except Exception:
+        ev["verify_ms"] = round((time.perf_counter() - t2) * 1000)
         log(f"[!] Captcha verification request failed (attempt {attempt}/{total}).")
         _note_captcha_retry(ledger)
-        return None
+        return _done(None, "verify_error")
+    ev["verify_ms"] = round((time.perf_counter() - t2) * 1000)
+    if ok:
+        ev["code_len"] = len(code)
+        ev["code_has_digit"] = any(c.isdigit() for c in code)
+        try:
+            collect_accepted_sample(image, code)
+        except Exception:
+            pass
+        log(f"[+] Captcha accepted ({label}, attempt {attempt}/{total}).")
+        return _done(code, "accepted")
     log(f"[!] Captcha not accepted ({label}, attempt {attempt}/{total}); loading a new official image.")
     _note_captcha_retry(ledger)
-    return None
+    return _done(None, "rejected")
+
+
+def _fetch_and_solve(session, csrf: str, solver_fn, log, attempt: int, total: int, label: str, ledger=None) -> Optional[str]:
+    """Backward-compatible wrapper: returns the accepted code or None."""
+    return _attempt(session, csrf, solver_fn, log, attempt, total, label, ledger)[0]
+
+
+_SUBMITTED_OUTCOMES = ("rejected", "verify_error")
 
 
 def solve_and_verify_session_captcha(
@@ -332,10 +398,15 @@ def solve_and_verify_session_captcha(
 ) -> Optional[str]:
     """Device-side captcha: auto (OCR then human), ocr only, or manual prompt.
 
-    An installed/injected solver is used as the typed-prompt solver (and, in
-    manual mode, as the only solver). Returns the accepted code, or None
-    (caller should treat that as CAPTCHA_UNSOLVED). Never logs the code.
-    """
+    1. REFRESH FIRST: the image shown on first load is discarded; one extra SimpleCaptcha GET.
+    2. OCR: up to OCR_MAX_ATTEMPTS submitted codes. Reads that fail the accuracy gates are not
+       submitted; a fresh image is fetched (at most OCR_MAX_REJECTS times, then the gates are
+       relaxed so the flow still ends).
+    3. Typed prompt fallback (Tk / CLI) when allowed.
+
+    An installed/injected solver is used as the typed-prompt solver (and, in manual mode, as the
+    only solver). Returns the accepted code, or None (caller should treat that as
+    CAPTCHA_UNSOLVED). Never logs the code."""
     def log(m):
         if log_callback:
             log_callback(m)
@@ -344,24 +415,58 @@ def solve_and_verify_session_captcha(
 
     mode = captcha_mode()
     installed = captcha_solver or get_captcha_solver()
-    ocr = ocr_fn or ocr_solve_image
+    ocr = ocr_fn
+    if ocr is None:
+        try:
+            from ec_captcha_ocr import get_default_solver
+            ocr = get_default_solver()
+        except Exception:
+            ocr = ocr_solve_image
     typed = human or installed or human_solver()
+    sid = uuid.uuid4().hex[:8]
 
     # Injected solver in tests / extension: honour it as the human (typed) solver.
     # auto still tries OCR first unless the caller is in manual mode.
     if mode == "manual" and installed is not None:
         typed = installed
 
+    # Refresh first (all modes): never solve or show the image that came with the page load.
+    if refresh_captcha(session):
+        log("[*] Captcha refreshed; the first-load image is discarded and a fresh one will be captured.")
+    else:
+        log("[*] Captcha refresh request did not answer; continuing with a fresh image fetch.")
+
     if mode in ("auto", "ocr"):
-        log(f"[*] Captcha mode: {mode} (OCR first, up to {OCR_MAX_ATTEMPTS} attempt(s); codes are not logged).")
-        for attempt in range(1, OCR_MAX_ATTEMPTS + 1):
-            code = _fetch_and_solve(session, csrf, ocr, log, attempt, OCR_MAX_ATTEMPTS, "OCR", ledger)
+        log(f"[*] Captcha mode: {mode} (OCR first, up to {OCR_MAX_ATTEMPTS} submitted attempt(s); "
+            f"low-confidence reads are refreshed, not submitted; codes are not logged).")
+        submitted, rejects, ocr_ok = 0, 0, True
+        if hasattr(ocr, "relaxed"):
+            ocr.relaxed = False
+        while submitted < OCR_MAX_ATTEMPTS:
+            relaxed = rejects >= OCR_MAX_REJECTS
+            if hasattr(ocr, "relaxed"):
+                ocr.relaxed = relaxed
+            code, outcome = _attempt(session, csrf, ocr, log, submitted + 1, OCR_MAX_ATTEMPTS, "OCR", ledger, sid)
             if code:
+                if hasattr(ocr, "relaxed"):
+                    ocr.relaxed = False
                 return code
+            if outcome == "ocr_unavailable":
+                ocr_ok = False
+                break
+            if outcome in _SUBMITTED_OUTCOMES or relaxed:
+                submitted += 1          # a real submission (or, past the reject cap, a spent try)
+            else:
+                rejects += 1            # unsubmitted reject / fetch problem: cost = one image GET
+        if hasattr(ocr, "relaxed"):
+            ocr.relaxed = False
         if mode == "ocr":
-            log(f"[!] CAPTCHA_UNSOLVED: OCR failed after {OCR_MAX_ATTEMPTS} attempt(s).")
+            log(f"[!] CAPTCHA_UNSOLVED: OCR failed ({submitted} submitted, {rejects} refreshed).")
             return None
-        log(f"[*] OCR did not succeed after {OCR_MAX_ATTEMPTS} attempt(s); falling back to a typed prompt.")
+        if ocr_ok:
+            log(f"[*] OCR did not succeed after {submitted} submitted attempt(s); falling back to a typed prompt.")
+        else:
+            log("[*] OCR is unavailable; falling back to a typed prompt.")
 
     if mode == "manual":
         log("[*] Captcha mode: manual (typed official image; codes are not logged).")
@@ -373,8 +478,8 @@ def solve_and_verify_session_captcha(
     for attempt in range(1, HUMAN_MAX_ATTEMPTS + 1):
         def _human_fn(image, _s=typed):
             return _s.solve(image)
-        log("[*] Official TNREGINET captcha loaded. Type the code in the prompt — it is not written to the log.")
-        code = _fetch_and_solve(session, csrf, _human_fn, log, attempt, HUMAN_MAX_ATTEMPTS, "typed", ledger)
+        log("[*] Official TNREGINET captcha loaded. Type the code in the prompt (capital letters; it is not written to the log).")
+        code, _ = _attempt(session, csrf, _human_fn, log, attempt, HUMAN_MAX_ATTEMPTS, "typed", ledger, sid)
         if code:
             return code
     log(f"[!] CAPTCHA_UNSOLVED: typed prompt did not succeed after {HUMAN_MAX_ATTEMPTS} attempt(s).")

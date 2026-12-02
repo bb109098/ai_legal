@@ -206,6 +206,17 @@ class ECMatrixPlanner:
                 "snippet": f"PR deed confirmed downloaded from {meta_name}",
                 "provenance": "portal_confirmed_pr_fetch",
             }
+        if meta_name and meta_prov == "cascade_fallback":
+            return {
+                "ok": False,
+                "name": meta_name,
+                "source_field": "document_metadata.sro_name",
+                "snippet": meta_name,
+                "provenance": "cascade_fallback",
+                "flag": "UNSOURCED_SRO",
+                "reason": ("Deed was found via the fallback SRO cascade; its office is not named in the deed "
+                           "or remarks (not verbatim-confirmed). Verify in the full EC."),
+            }
         if meta_name and meta_prov == "cli_fallback":
             return {
                 "ok": False,
@@ -644,11 +655,23 @@ class ECMatrixPlanner:
                     missing = []
             except Exception as e:
                 print(f"[!] Warning: failed reading {missing_path}: {e}")
+        fallback_resolved = []
+        if os.path.isfile(missing_path):
+            try:
+                with open(missing_path, "r", encoding="utf-8") as fp:
+                    payload2 = json.load(fp)
+                if isinstance(payload2, dict) and isinstance(payload2.get("fallback_resolved"), list):
+                    fallback_resolved = payload2["fallback_resolved"]
+            except Exception:
+                fallback_resolved = []
         plan["missing_documents"] = missing
+        plan["fallback_resolved"] = fallback_resolved
         env = plan.setdefault("harvested_envelope", {})
         env["missing_documents"] = missing
+        env["fallback_resolved"] = fallback_resolved
         for uq in plan.get("union_queries") or []:
             uq["missing_documents"] = missing
+            uq["fallback_resolved"] = fallback_resolved
         return plan
 
     TAMIL_SUBDIVISION_LETTER_MAP = {

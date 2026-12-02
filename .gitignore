@@ -46,3 +46,7 @@ _capture/**/*.har
 
 # Device-local SRO office-history cache (merged across runs; not a source of truth to commit)
 data/sro_history.json
+
+# Device-local captcha attempt stats (timings/outcomes, never captcha text) and opt-in labelled samples.
+data/captcha_stats.jsonl
+data/captcha_samples/

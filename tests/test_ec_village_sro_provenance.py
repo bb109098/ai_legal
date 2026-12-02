@@ -189,3 +189,36 @@ def test_unsourced_cli_sro_flags_unknown_search_sro():
     # Jobs may be planned, but every SRO on them is blank and must not be resolved.
     assert all(not (j.get("sro_name") or "").strip() for j in plan["search_jobs"])
 
+
+
+def test_cascade_fallback_sro_is_never_verbatim_confirmed_or_searched():
+    """A deed found only via the mother-SRO fallback cascade: its office is UNSOURCED, never a search SRO."""
+    parent = _deed("1644/2007", "", "Kambarasampettai", "131/1C",
+                   raw_text="S.R.O /சா.ப.அ: Date / நாள்: 01-Dec-2026 Village: Kambarasampettai",
+                   meta_sro="Trichy Joint 1", meta_prov="cascade_fallback")
+    root = _deed("3086/2007", "Srirangam", "Kambarasampettai", "131/1B")
+    plan = ECMatrixPlanner.plan_from_deeds([root, parent])
+    env = plan["harvested_envelope"]
+    uns = [u for u in env["unsourced_sros"] if u["document_id"] == "1644/2007"]
+    assert uns and uns[0]["flag"] == "UNSOURCED_SRO" and uns[0]["name"] == "Trichy Joint 1"
+    assert "Trichy Joint 1" not in [s["sro_name"] for s in env["sros_by_era"]]
+    assert env["search_sro"]["sro_name"] != "Trichy Joint 1"
+
+
+def test_plan_passes_through_fallback_resolved(tmp_path):
+    import json
+    run = tmp_path / "run_fb"
+    root = run / "deeds" / "01_Root_Doc_3086_2007"
+    root.mkdir(parents=True)
+    entry = _deed("3086/2007", "Srirangam", "Kambarasampettai", "131/1B")
+    (root / "02_pdf_detailed_extraction.json").write_text(
+        json.dumps({"success": True, "entries": [entry], "document_metadata": entry["document_metadata"]}), encoding="utf-8")
+    fb = {"document_id": "1644/2007", "source": "cascade_fallback", "found_in_sro": {"sro_name": "Trichy Joint 1", "sro_id": "20445:1"},
+          "remarks": "found via fallback SRO cascade in Trichy Joint 1; not named in remarks; verify in full EC",
+          "hint": "possible SRO split; check in full EC"}
+    (run / "engine_a_missing_documents.json").write_text(
+        json.dumps({"documents": [], "fallback_resolved": [fb]}), encoding="utf-8")
+    plan = ECMatrixPlanner.plan_from_engine_a_run(str(run))
+    assert plan["fallback_resolved"][0]["document_id"] == "1644/2007"
+    assert plan["harvested_envelope"]["fallback_resolved"][0]["source"] == "cascade_fallback"
+    assert plan["union_queries"][0]["fallback_resolved"][0]["found_in_sro"]["sro_name"] == "Trichy Joint 1"

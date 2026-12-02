@@ -56,9 +56,9 @@ class _Sess:
 
 
 def test_sanitize_captcha_and_mode(monkeypatch):
-    assert sanitize_captcha_text("ab12cd") == "ab12cd"
+    assert sanitize_captcha_text("ab12cd") == "AB12CD"   # portal captcha is always capitals
     assert sanitize_captcha_text("ab") == ""
-    assert sanitize_captcha_text("ab-12-cd") == "ab12cd"
+    assert sanitize_captcha_text("ab-12-cd") == "AB12CD"
     monkeypatch.setenv("AI_LEGAL_CAPTCHA_MODE", "ocr")
     assert captcha_mode() == "ocr"
     monkeypatch.setenv("AI_LEGAL_CAPTCHA_MODE", "")
@@ -326,7 +326,8 @@ def test_auto_ocr_succeeds_on_first_attempt(monkeypatch):
         human=FixedSolver("SHOULDNOTUSE"),
     )
     assert code == "AB12CD"
-    assert len(sess.gets) == 1 and len(sess.posts) == 1
+    # refresh-first: one discarded GET (page-load image) + one fresh GET that is solved
+    assert len(sess.gets) == 2 and len(sess.posts) == 1
     blob = "\n".join(logs)
     assert "AB12CD" not in blob and "csrf-token" not in blob
     assert "OCR" in blob and "accepted" in blob.lower()

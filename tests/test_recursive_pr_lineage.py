@@ -125,8 +125,10 @@ def test_8396_parent_not_at_child_sro_is_missing_not_district_swept(tmp_path, mo
     assert rec["reason"] == "NOT_GENERATED_INTERNALLY"
     assert rec["hint"] == "possible SRO split; check in full EC"
     assert rec["referenced_by"]["document_id"] == "8396/2022"
-    assert rec["tried_sros"] and all(t["sro_name"] == "Trichy Joint 3" for t in rec["tried_sros"])
-    # Sister/mother offices were not queried; the genuine Srirangam copy is not auto-fetched.
+    # Child SRO first, then the district mother SRO as the last-resort FALLBACK; sister offices
+    # (Srirangam, Manachanallur) are never queried, so the genuine Srirangam copy is not auto-fetched.
+    assert [t["sro_name"] for t in rec["tried_sros"]] == ["Trichy Joint 3", "Trichy Joint 1"]
+    assert [t["source"] for t in rec["tried_sros"]] == ["child_sro", "cascade_fallback"]
     assert lin["master_deeds"]["3086/2007"]["verification_status"] == "NOT_GENERATED_INTERNALLY"
     assert "1572/2007" not in lin["master_deeds"]
     assert (tmp_path / "engine_a_missing_documents.json").is_file()
@@ -155,9 +157,29 @@ def test_remarks_cited_sro_is_tried_and_can_resolve_the_parent(tmp_path, monkeyp
     assert d["sro_name"] == "Srirangam"
     assert d["verification_status"] == "CONCORDANCE_CONFIRMED"
     assert "3086/2007" not in {m["document_id"] for m in lin["missing_documents"]}
-    # 1572 is at the same SRO as the resolved parent; 1644 lives at Trichy Joint 1 and is not guessed.
+    assert d["sro_source"] == "remarks_named" and d["verbatim_sro_confirmed"] is True
+    # 1572 is at the same SRO as the resolved parent. 1644 lives at Trichy Joint 1: it is NOT guessed
+    # at a sister office, but the last-resort mother-SRO fallback finds it, clearly marked.
     assert "1572/2007" in lin["master_deeds"]
-    assert any(m["document_id"] == "1644/2007" for m in lin["missing_documents"])
+    d1644 = lin["master_deeds"]["1644/2007"]
+    assert d1644["sro_source"] == "cascade_fallback" and d1644["verbatim_sro_confirmed"] is False
+    assert "found via fallback SRO cascade in Trichy Joint 1; not named in remarks; verify in full EC" in d1644["fallback_note"]
+    assert "1644/2007" not in {m["document_id"] for m in lin["missing_documents"]}
+    fb = {r["document_id"]: r for r in lin["fallback_resolved"]}
+    assert fb["1644/2007"]["found_in_sro"]["sro_name"] == "Trichy Joint 1"
+    assert fb["1644/2007"]["source"] == "cascade_fallback"
+    assert fb["1644/2007"]["hint"] == "possible SRO split; check in full EC"
+    assert fb["1644/2007"]["referenced_by"]["document_id"] == "3086/2007"
+    assert any(m["document_id"] == "1904/2007" for m in lin["missing_documents"])
+    payload = json.loads((tmp_path / "engine_a_missing_documents.json").read_text(encoding="utf-8"))
+    assert [r["document_id"] for r in payload["fallback_resolved"]] == ["1644/2007"]
+    edge = _edge(lin, "3086/2007", "1644/2007")
+    assert edge["sro_source"] == "cascade_fallback" and edge["verbatim_sro_confirmed"] is False
+    folder = d1644["folder"]
+    res = json.loads(open(os.path.join(folder, "03_lineage_resolution.json"), encoding="utf-8").read())
+    assert res["sro_source"] == "cascade_fallback" and res["verbatim_sro_confirmed"] is False
+    ext = json.loads(open(os.path.join(folder, "02_pdf_detailed_extraction.json"), encoding="utf-8").read())
+    assert ext["document_metadata"]["sro_name_provenance"] == "cascade_fallback"
 
 
 def test_mismatch_at_child_sro_is_flagged_and_not_kept(tmp_path, monkeypatch):
@@ -285,3 +307,34 @@ def test_download_failed_reason_when_portal_errors(tmp_path, monkeypatch):
     rec = next(d for d in lin["missing_documents"] if d["document_id"] == "3086/2007")
     assert rec["reason"] == "DOWNLOAD_FAILED"
     assert "CONNECTION_RESET" in json.dumps(rec["tried_sros"])
+
+
+def test_candidate_order_remarks_then_child_then_cascade_last_and_root_never_cascaded():
+    child = {"doc_id": "8396/2022", "pdf_data": {"entries": [{"document_remarks": "R/Srirangam/Book 1/3086/2007"}]}}
+    cands = RecursivePREngine._build_parent_sro_candidates("SRO_TJ3", "Trichy Joint 3", child, mother_sro=TJ1)
+    assert [c["source"] for c in cands] == ["remarks_named", "child_sro", "cascade_fallback"]
+    assert cands[0]["sro_name"] == "Srirangam" and cands[-1]["sro_name"] == "Trichy Joint 1"
+    # mother == child SRO -> no duplicate cascade entry
+    same = RecursivePREngine._build_parent_sro_candidates("SRO_TJ1", "Trichy Joint 1", None, mother_sro=TJ1)
+    assert [c["source"] for c in same] == ["child_sro"]
+    # remarks naming the mother office are tried once, as remarks_named (first), not again as fallback
+    child2 = {"doc_id": "X/2020", "pdf_data": {"entries": [{"document_remarks": "R/Trichy Joint 1/Book 1/5/2001"}]}}
+    c2 = RecursivePREngine._build_parent_sro_candidates("SRO_TJ3", "Trichy Joint 3", child2, mother_sro=TJ1)
+    assert [x["source"] for x in c2].count("cascade_fallback") == 0
+
+
+def test_cascade_fallback_deed_must_still_match_survey_or_village(tmp_path, monkeypatch):
+    """A homonym at the mother SRO with unrelated survey/village is not accepted just because it exists."""
+    reg = {
+        (TJ3["sro_id"], "8396/2022"): ROOT_8396,
+        (TJ1["sro_id"], "3086/2007"): dict(villages=["Samayapuram"], surveys=["22/3"],
+                                           ext=_extraction("3086/2007", ["Unrelated Seller"], ["Unrelated Buyer"],
+                                                           ["PR Number/முந்தைய ஆவண எண்:", "77/1990"], "Samayapuram", "22/3")),
+    }
+    _install_fakes(monkeypatch, reg)
+    lin = _run(tmp_path)
+    rec = next(d for d in lin["missing_documents"] if d["document_id"] == "3086/2007")
+    assert rec["reason"] == "MISMATCH_SURVEY_VILLAGE"
+    assert any(t["source"] == "cascade_fallback" and t["result"] == "MISMATCH_SURVEY_VILLAGE" for t in rec["tried_sros"])
+    assert lin["fallback_resolved"] == []
+

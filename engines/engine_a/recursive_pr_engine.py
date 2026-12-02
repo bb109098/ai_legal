@@ -137,6 +137,7 @@ class RecursivePREngine:
         master_deeds: Dict[str, Dict[str, Any]] = {}
         lineage_edges: List[Dict[str, Any]] = []
         missing_documents: List[Dict[str, Any]] = []
+        fallback_resolved: List[Dict[str, Any]] = []
 
         # Enqueue Root Document
         root_key = f"{root_doc_no}/{root_year}"
@@ -198,10 +199,15 @@ class RecursivePREngine:
             _log(f"\n---> [{deed_counter}] Investigating Deed {doc_key} (Depth {depth}) via {path}...")
 
             # -------------------------------------------------------------
-            # Parent SRO attempts: child deed's SRO, then remarks-cited offices only.
-            # No mother/sister district sweep (t94u / t96u).
+            # Parent SRO attempts, in this order (t100u): (1) office named in the child's
+            # remarks, (2) the child deed's SRO, (3) LAST, the district mother-SRO cascade as a
+            # clearly marked FALLBACK ('cascade_fallback': never verbatim-confirmed).
+            # The Tier-3 district sister sweep stays off.
             # -------------------------------------------------------------
-            candidate_sros = cls._build_parent_sro_candidates(curr_sro_id, curr_sro_name, child_doc)
+            candidate_sros = cls._build_parent_sro_candidates(
+                curr_sro_id, curr_sro_name, child_doc,
+                mother_sro=(mother_sro if depth > 0 else None),
+            )
             tried_sros: List[Dict[str, Any]] = []
             
             resolved_deed_data = None
@@ -234,7 +240,8 @@ class RecursivePREngine:
                 c_sname = sro_cand.get("sro_name")
                 tier_label = sro_cand.get("tier", "Sister SRO")
 
-                _log(f"  [Checking {tier_label}] Querying Doc {curr_doc}/{curr_year} at '{c_sname}' ({c_sid})...")
+                _log(f"  [Checking {tier_label}] Querying Doc {curr_doc}/{curr_year} at '{c_sname}' ({c_sid})"
+                     f"{' [FALLBACK cascade; not verbatim-confirmed]' if sro_cand.get('source') == cls.SRC_CASCADE else ''}...")
 
                 # Live Portal Query with Automated Government EC PDF Download
                 portal_res = EngineACore.fetch_portal_document(
@@ -247,8 +254,8 @@ class RecursivePREngine:
                     log_callback=_log
                 )
                 if portal_res.get("daily_limit") or portal_res.get("error") == "PORTAL_DAILY_LIMIT":
-                    tried_sros.append({"sro_name": c_sname, "sro_id": c_sid, "result": "DOWNLOAD_FAILED",
-                                       "error": "PORTAL_DAILY_LIMIT"})
+                    tried_sros.append({"sro_name": c_sname, "sro_id": c_sid, "source": sro_cand.get("source"),
+                                       "result": "DOWNLOAD_FAILED", "error": "PORTAL_DAILY_LIMIT"})
                     _log(f"  [!] PORTAL_DAILY_LIMIT reached while querying {curr_doc}/{curr_year}; deed NOT resolved (not 'no records').")
                     break
                 if portal_res.get("official_pdf_saved"):
@@ -260,12 +267,14 @@ class RecursivePREngine:
                         result = "DOWNLOAD_FAILED"
                     else:
                         result = "NO_RECORDS"
-                    tried_sros.append({"sro_name": c_sname, "sro_id": c_sid, "result": result, "error": err})
+                    tried_sros.append({"sro_name": c_sname, "sro_id": c_sid, "source": sro_cand.get("source"),
+                                       "result": result, "error": err})
 
                 if portal_res.get("success") and portal_res.get("total_records_found", 0) > 0:
                     # If this is the root target deed, it is accepted automatically
                     if depth == 0:
-                        tried_sros.append({"sro_name": c_sname, "sro_id": c_sid, "result": "DOWNLOADED"})
+                        tried_sros.append({"sro_name": c_sname, "sro_id": c_sid, "source": sro_cand.get("source"),
+                                       "result": "DOWNLOADED"})
                         resolved_deed_data = portal_res
                         resolved_sro = sro_cand
                         winning_score = 100.0
@@ -322,7 +331,8 @@ class RecursivePREngine:
                     else:
                         candidate_evaluations[-1]["decision"] = "RETAINED_DISCORDANT_CITED_CANDIDATE"
                         _log(f"  [-] Geographic discordance at '{c_sname}' (different village/survey).")
-                        tried_sros.append({"sro_name": c_sname, "sro_id": c_sid, "result": "MISMATCH_SURVEY_VILLAGE"})
+                        tried_sros.append({"sro_name": c_sname, "sro_id": c_sid, "source": sro_cand.get("source"),
+                                           "result": "MISMATCH_SURVEY_VILLAGE"})
                         discordant_candidates.append({
                             "cascade_index": cand_idx,
                             "sro_cand": sro_cand,
@@ -402,6 +412,10 @@ class RecursivePREngine:
                         }, f, indent=2, ensure_ascii=False)
                 continue
 
+            # Provenance of the SRO that produced this deed (t100u).
+            resolved_source = cls.SRC_ROOT if depth == 0 else ((resolved_sro or {}).get("source") or cls.SRC_CHILD)
+            via_cascade = depth > 0 and resolved_source == cls.SRC_CASCADE
+
             # -------------------------------------------------------------
             # Deep Deterministic PDF Extraction
             # -------------------------------------------------------------
@@ -429,6 +443,29 @@ class RecursivePREngine:
                         ent = pdf_res["entries"][0]
                         _log(f"  [+] Extracted: Parties={len(ent['parties']['executants'])} vendor(s) / {len(ent['parties']['claimants'])} buyer(s) | PRs={ent['pr_lineage']['pr_raw'] or 'None'}")
 
+            fallback_note = ""
+            if via_cascade:
+                fallback_note = cls._fallback_remark(doc_key, resolved_sro)
+                cls._stamp_cascade_provenance(pdf_res, resolved_sro)
+                _log(f"  [!] {fallback_note}")
+                fallback_resolved.append({
+                    "doc_no": curr_doc,
+                    "year": curr_year,
+                    "document_id": doc_key,
+                    "found_in_sro": {"sro_name": resolved_sro.get("sro_name"), "sro_id": resolved_sro.get("sro_id")},
+                    "source": cls.SRC_CASCADE,
+                    "verbatim_sro_confirmed": False,
+                    "tried_sros_before_fallback": [t for t in tried_sros if t.get("source") != cls.SRC_CASCADE],
+                    "referenced_by": {
+                        "document_id": (child_doc or {}).get("doc_id") or "",
+                        "snippet": cls._pr_reference_snippet(child_doc, doc_key),
+                        "source_field": "pr_lineage.pr_raw",
+                    },
+                    "survey_or_village_overlap": True,
+                    "remarks": fallback_note,
+                    "hint": cls.HINT_SRO_SPLIT,
+                })
+
             # Save the Dual JSON files in this deed's subfolder
             if curr_deed_folder:
                 with open(os.path.join(curr_deed_folder, "01_portal_summary.json"), "w", encoding="utf-8") as f:
@@ -443,6 +480,9 @@ class RecursivePREngine:
                             "relationship": relationship,
                             "verification_status": verification_status,
                             "resolved_sro": resolved_sro,
+                            "sro_source": resolved_source,
+                            "verbatim_sro_confirmed": not via_cascade,
+                            "fallback_note": fallback_note,
                             "concordance_score": winning_score,
                             "reasons": winning_reasons,
                             "candidate_evaluations": candidate_evaluations,
@@ -463,7 +503,10 @@ class RecursivePREngine:
                 "reasons": winning_reasons,
                 "relationship": relationship if depth > 0 else "ROOT",
                 "verification_status": verification_status,
-                "candidate_evaluations": candidate_evaluations
+                "candidate_evaluations": candidate_evaluations,
+                "sro_source": resolved_source,
+                "verbatim_sro_confirmed": not via_cascade,
+                "fallback_note": fallback_note,
             }
             master_deeds[doc_key] = master_entry
 
@@ -474,7 +517,10 @@ class RecursivePREngine:
                     "relationship": relationship,
                     "verification_status": verification_status,
                     "concordance_score": winning_score,
-                    "reasons": winning_reasons
+                    "reasons": winning_reasons,
+                    "sro_source": resolved_source,
+                    "verbatim_sro_confirmed": not via_cascade,
+                    **({"fallback_note": fallback_note} if via_cascade else {}),
                 })
 
             # -------------------------------------------------------------
@@ -516,6 +562,7 @@ class RecursivePREngine:
             "master_deeds": master_deeds,
             "lineage_edges": lineage_edges,
             "missing_documents": missing_documents,
+            "fallback_resolved": fallback_resolved,
             "portal_daily_limit": bool(getattr(EngineACore, "DAILY_LIMIT_HIT", False)),
             "logs": logs,
             "timestamp": datetime.datetime.now().isoformat()
@@ -527,11 +574,14 @@ class RecursivePREngine:
                 "root_document": f"{root_doc_no}/{root_year}@{root_sro_name}",
                 "hint": "possible SRO split; check in full EC",
                 "documents": missing_documents,
+                # Deeds found ONLY via the fallback district-mother cascade (not named in remarks,
+                # not at the child SRO). Not verbatim-confirmed; Engine B should verify in the full EC.
+                "fallback_resolved": fallback_resolved,
             }
             missing_file = os.path.join(run_folder, "engine_a_missing_documents.json")
             with open(missing_file, "w", encoding="utf-8") as f:
                 json.dump(missing_payload, f, indent=2, ensure_ascii=False)
-            _log(f"[+] Missing-documents handoff written: {missing_file} ({len(missing_documents)} record(s))")
+            _log(f"[+] Missing-documents handoff written: {missing_file} ({len(missing_documents)} missing, {len(fallback_resolved)} fallback-resolved)")
             lineage_package["missing_documents"] = missing_documents
 
         if run_folder:
@@ -581,34 +631,87 @@ class RecursivePREngine:
             })
         return out
 
+    SRC_REMARKS = "remarks_named"
+    SRC_CHILD = "child_sro"
+    SRC_CASCADE = "cascade_fallback"
+    SRC_ROOT = "root_sro"
+
     @classmethod
     def _build_parent_sro_candidates(
         cls,
         curr_sro_id: str,
         curr_sro_name: str,
         child_doc: Optional[Dict[str, Any]] = None,
+        mother_sro: Optional[Dict[str, Any]] = None,
     ) -> List[Dict[str, Any]]:
-        """Child deed's SRO first, then any office named in that deed's remarks. No district sweep."""
+        """Order (t100u): remarks-named office -> child deed's SRO -> district mother SRO LAST.
+
+        The mother-SRO entry is the old Tier-2 cascade kept as a clearly marked FALLBACK
+        (source 'cascade_fallback'; never verbatim-confirmed). No Tier-3 district sweep.
+        """
         cascade: List[Dict[str, Any]] = []
         seen = set()
-        if curr_sro_id or curr_sro_name:
+
+        def _key(name, sid):
+            return ((name or "").lower().strip(), str(sid or ""))
+
+        def _seen(name, sid):
+            n = (name or "").lower().strip()
+            if n and any(n == s_name for s_name, _ in seen):
+                return True
+            if sid and any(s_id == str(sid) for _, s_id in seen if s_id):
+                return True
+            return False
+
+        for cited in cls._remarks_sro_candidates(child_doc):
+            if _seen(cited.get("sro_name"), cited.get("sro_id")):
+                continue
+            seen.add(_key(cited.get("sro_name"), cited.get("sro_id")))
+            cascade.append({**cited, "source": cls.SRC_REMARKS})
+        if (curr_sro_id or curr_sro_name) and not _seen(curr_sro_name, curr_sro_id):
+            seen.add(_key(curr_sro_name, curr_sro_id))
             cascade.append({
                 "sro_id": curr_sro_id,
                 "sro_name": curr_sro_name,
                 "tier": "Child deed SRO",
+                "source": cls.SRC_CHILD,
             })
-            seen.add(((curr_sro_name or "").lower(), str(curr_sro_id or "")))
-        for cited in cls._remarks_sro_candidates(child_doc):
-            key = ((cited.get("sro_name") or "").lower(), str(cited.get("sro_id") or ""))
-            if key in seen:
-                continue
-            seen.add(key)
-            cascade.append(cited)
+        m_id = (mother_sro or {}).get("sro_id")
+        m_name = (mother_sro or {}).get("sro_name")
+        if mother_sro and (m_id or m_name) and not _seen(m_name, m_id):
+            seen.add(_key(m_name, m_id))
+            cascade.append({
+                "sro_id": m_id,
+                "sro_name": m_name,
+                "tier": "Fallback: district mother-SRO cascade",
+                "source": cls.SRC_CASCADE,
+            })
         return cascade or [{
             "sro_id": curr_sro_id,
             "sro_name": curr_sro_name,
             "tier": "Child deed SRO",
+            "source": cls.SRC_CHILD,
         }]
+
+    @classmethod
+    def _fallback_remark(cls, doc_key: str, resolved_sro: Optional[Dict[str, Any]]) -> str:
+        name = (resolved_sro or {}).get("sro_name") or (resolved_sro or {}).get("sro_id") or "the mother SRO"
+        return (f"Deed {doc_key} found via fallback SRO cascade in {name}; not named in remarks; "
+                f"verify in full EC. Its SRO is not verbatim-confirmed.")
+
+    @classmethod
+    def _stamp_cascade_provenance(cls, pdf_res: Dict[str, Any], resolved_sro: Optional[Dict[str, Any]]) -> None:
+        """Mark the extraction so the planner never treats this SRO as verbatim/confirmed."""
+        if not isinstance(pdf_res, dict):
+            return
+        sro_name = (resolved_sro or {}).get("sro_name") or ""
+        metas = [pdf_res.setdefault("document_metadata", {})]
+        for ent in pdf_res.get("entries") or []:
+            metas.append(ent.setdefault("document_metadata", {}))
+        for meta in metas:
+            if isinstance(meta, dict):
+                meta["sro_name"] = meta.get("sro_name") or sro_name
+                meta["sro_name_provenance"] = cls.SRC_CASCADE
 
     @classmethod
     def _pr_reference_snippet(cls, child_doc: Optional[Dict[str, Any]], doc_key: str) -> str:
@@ -661,8 +764,8 @@ class RecursivePREngine:
         if reason == "POSSIBLE_WRONG_PR_NUMBER":
             return (f"Cited PR {doc_key} (referenced by {child_id}) may be a wrong PR number; "
                     f"a document came back that did not match the citation. Tried: {tried}.")
-        return (f"Cited PR {doc_key} (referenced by {child_id}) was not generated at the child deed's "
-                f"SRO or any office named in the remarks. Tried: {tried}.")
+        return (f"Cited PR {doc_key} (referenced by {child_id}) was not generated at an office named in the "
+                f"remarks, the child deed's SRO, or the fallback mother-SRO cascade. Tried: {tried}.")
 
 
     @classmethod

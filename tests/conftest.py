@@ -53,3 +53,12 @@ def benchmark_extractions():
 def _isolate_sro_history(tmp_path, monkeypatch):
     """Keep device-local sro_history.json out of the repo and isolated per test."""
     monkeypatch.setenv("AI_LEGAL_SRO_HISTORY", str(tmp_path / "sro_history.json"))
+
+
+@pytest.fixture(autouse=True)
+def _isolate_captcha_stats(tmp_path, monkeypatch):
+    """Captcha attempt stats / learned charset must never touch (or read) the real data/ folder."""
+    monkeypatch.setenv("AI_LEGAL_CAPTCHA_STATS", str(tmp_path / "captcha_stats.jsonl"))
+    for k in ("AI_LEGAL_CAPTCHA_CHARSET", "AI_LEGAL_CAPTCHA_LENGTH", "AI_LEGAL_CAPTCHA_COLLECT",
+              "AI_LEGAL_CAPTCHA_MIN_CHAR_CONF", "AI_LEGAL_CAPTCHA_MIN_MEAN_CONF", "AI_LEGAL_CAPTCHA_MIN_AGREEMENT"):
+        monkeypatch.delenv(k, raising=False)

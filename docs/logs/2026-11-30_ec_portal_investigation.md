@@ -2465,3 +2465,137 @@ inconclusive test.
 Do not hit the portal until the user says go. The exact resume command
 (Engine A reused; Engine B will search the EC and will use portal hits)
 is in the increment report.
+
+## 27. t100u: marked mother-SRO fallback; accuracy-first, refresh-first, uppercase captcha
+
+Offline only. No portal calls were made.
+
+### 27.1 Engine A: the mother-SRO cascade is kept, as a marked LAST-RESORT fallback
+
+Owner decision: keep it; best practice is ours to choose. Parent-deed
+SRO candidates are now tried in this order, each tagged with `source`:
+
+1. `remarks_named`: office cited by the deed's own `R/<office>/Book` remark.
+2. `child_sro`: the referencing deed's own office.
+3. `cascade_fallback`: the district mother SRO (`find_district_sros`). Tried
+   only below the root (`depth > 0`), after the two sourced offices, and
+   never twice (a name or id already tried is skipped).
+
+Rules for anything found by step 3:
+
+- A deed is accepted only on a real survey or village overlap, exactly as
+  before. Existing-record alone is not enough (test added).
+- Its extraction metadata is stamped `sro_name_provenance =
+  "cascade_fallback"`. The planner treats that as `UNSOURCED_SRO`; it is
+  never verbatim-confirmed, never becomes the EC search SRO and is left out
+  of `sros_by_era`.
+- `03_lineage_resolution.json`, `master_deeds` and the lineage edges carry
+  `sro_source`, `verbatim_sro_confirmed` (false) and `fallback_note`
+  ("found via fallback SRO cascade in <SRO>; not named in remarks; verify in
+  full EC").
+- `engine_a_missing_documents.json` gains a parallel `fallback_resolved`
+  list (document, found_in_sro, referenced_by, source, remarks, hint). It
+  is copied by the planner onto the plan, the harvested envelope and every
+  union query, so Engine B and the report can show "found, but unverified".
+- `tried_sros` entries in missing-document records now include `source`.
+
+Quirk found, not changed: `find_district_sros` picks the mother SRO with
+`"joint i" in name`, which matches "Trichi Joint III" (20440:1) before
+"Trichy Joint 1" (20445:1) in the Trichy list. That accidental choice is why
+the 12/2025 run found 1858/2015 and 1331/1975 at Joint III. Selection is
+left as is so that behaviour is preserved; the fallback label keeps it honest.
+It should be replaced by an explicit mother-SRO table when the user says so.
+
+### 27.2 Captcha: what changed and why
+
+Baseline from the 12/2025 `gui.log` (counts only): 29 OCR attempts, 8
+accepted (about 28% per submitted attempt); 3 of about 11 sessions fell back
+to typing after 5 failures. The old OCR read the image once with three
+crude variants (fixed threshold 120), kept lowercase and digits, and
+submitted whatever came back, wasting a `checkCaptcha` on every wrong guess.
+
+New flow (`ec_captcha.py`, new `ec_captcha_ocr.py`, `ec_captcha_stats.py`):
+
+1. **Refresh first.** Before the first solve, one extra `SimpleCaptcha` GET
+   is made and discarded (what the page's refresh button does); the next
+   fresh image is the one that is solved or shown. This applies in every mode,
+   including the typed prompt. Test: the page-load image is never passed to
+   the solver.
+2. **Uppercase.** Everything is forced to capitals (`sanitize_captcha_text`,
+   the OCR decode, `verify_captcha`). The typed prompt says to type capitals.
+3. **Charset whitelist, A-Z.** No repo evidence exists on digits: no
+   captcha image exists anywhere in the repo, `D:\Ai_legal\testing_lab`,
+   `D:\Clone_testing lab\testing_lab_12nov26` or `D:\ai_legal_clean`, and the
+   live log never records codes. So default is A-Z only. It widens to A-Z0-9
+   when `AI_LEGAL_CAPTCHA_CHARSET=alnum` is set, or automatically as soon as
+   one portal-accepted code with a digit is recorded in the local stats file.
+4. **Multi-variant preprocessing** (8 variants): upscale x3 / x4; grayscale;
+   channel-minimum (coloured lines drop out); median denoise; background
+   flattening (divide by a morphological-close estimate); Otsu and adaptive
+   Gaussian thresholds; thin-line removal (morphological opening plus one
+   geodesic dilation to restore glyph corners); speck removal (connected
+   components); closing; polarity normalisation; white padding; 3-channel
+   output.
+5. **Restricted CTC decode.** The raw RapidOCR recognition probabilities are
+   decoded so that the lowercase twin and the classic confusables are merged
+   into the uppercase letter (0->O, 1->I, 5->S, 8->B, 2->Z, 6->G, `|`->I)
+   when the charset is letters only. Forbidden glyphs act as "no character",
+   not as noise letters. Every character keeps its own confidence. If an
+   installed RapidOCR does not expose its internals, the public API is used
+   with the same post-filter.
+6. **Consensus.** Vote the length first, then each position (confidence
+   weighted) across variants.
+7. **Gates.** A read is not submitted when its length is not allowed, any
+   character is under 0.45, the mean is under 0.70, per-position agreement is
+   under 0.5, or a lone surviving read is under 0.90. A rejected read costs
+   one image GET and no `checkCaptcha`. After 8 gated rejects the confidence
+   gates are relaxed (length and charset stay enforced) so the flow ends.
+   Submitted attempts are still capped at 5, then the typed prompt. Length is
+   4-8 by default; it is learned (>=8 accepted codes, >=85% share) or set
+   with `AI_LEGAL_CAPTCHA_LENGTH`.
+8. **Local stats.** `data/captcha_stats.jsonl` (gitignored; override or
+   disable with `AI_LEGAL_CAPTCHA_STATS`): per attempt, fetch / solve /
+   verify milliseconds, outcome, gate reason, confidences, variant counts. For
+   an accepted code only its length and has-digit flag are kept. No code, no
+   cookie, no CSRF. `ec_captcha_stats.summarize()` gives the rates.
+9. **Opt-in labelled samples** (`AI_LEGAL_CAPTCHA_COLLECT=1`, default off):
+   portal-accepted images are saved under `data/captcha_samples/<LABEL>_<hash>`
+   (gitignored). `scripts/captcha_eval.py <folder>` reports gate-pass rate and
+   exact-match accuracy as counts only. This is the data a later small
+   template/CNN classifier would be trained on (not built; not cheap enough to
+   build without real samples).
+
+Do refreshes cost a search hit? In code, no: captcha GETs and `checkCaptcha`
+are not recorded in `RequestLedger` (only session, getVillageDetails,
+search, print and download are; the live ledger showed `captcha=0`).
+Whether the portal counts captcha GETs on its side cannot be proven offline.
+The earlier remark in this log that captcha fetches count against the budget
+(around line 1072) is not what the code does.
+
+### 27.3 Honest limits
+
+- Real accuracy is unmeasured. No captcha sample exists offline, and the
+  gate thresholds above are starting values, not tuned values.
+- The gates raise the accuracy of what is SUBMITTED and spare wrong
+  submissions, but cannot make the portal's own distortion readable; the
+  chance a given image is solvable is what bounds it. Refreshing until the
+  read is confident is the main gain: the 5 submitted tries are spent on
+  reads the model is sure about.
+- Expect, as a plausible range rather than a measured figure, a submit
+  success rate meaningfully above the 28% baseline. Measure it from the stats
+  file after a few sessions and tune `AI_LEGAL_CAPTCHA_MIN_*`.
+- If real captchas contain digits, the A-Z whitelist costs those images
+  until the first typed/accepted code with a digit is recorded (or alnum is
+  set).
+- `PROJECT_RULES_TNREGINET_360.md` says "never bypass CAPTCHA". The owner
+  authorised automatic solving (t88u, pt100u) and it was already in the code;
+  the typed fallback stays. This conflict is flagged for the owner.
+
+### 27.4 Tests
+
+New: `tests/test_captcha_accuracy.py` (uppercase, charset learning, CTC
+decode, consensus, gates, preprocessing on a synthetic image, refresh-first,
+reject cap, no forever-loop, stats without codes); updated Engine A order /
+cascade / `fallback_resolved` tests and two planner tests. Captcha tests
+use a faked recogniser and synthetic images only; no real captcha literal is
+committed.
