@@ -2920,3 +2920,44 @@ not the bug; the planning assumption (a smaller window gives a smaller print) is
   only survey rows split.
 * Cosmetic items from §30.5 (misleading "Retrieved 10 official records" line, label inconsistency, double
   console lines) are still open.
+
+## 32. Start-date probe — 17-Dec-2000 .. 02-Dec-2026, both survey rows, one fresh session (live, 2 Dec 2026, 17:25 IST)
+
+Approved by the user (t112s444). Offline diagnosis in §31 left the start date unproven. This was the cheap discriminator only: one fresh session, both verbatim rows together (173/2 and 173/2H), villages as the 16:57 run, Trichy Joint 1 (`20445:1`), search 17-Dec-2000 .. today (02-Dec-2026), then print/download in that same session. The full pipeline and the survey-row split were not run. The 190 cap was not raised. No captcha values or cookie values are recorded here.
+
+Output folder (Asia/Calcutta): `D:\ai_legal_clean\output\start_date_probe_20261202_172501`
+
+### 32.1 What ran
+
+- Brand-new `requests.Session` (empty jar). Health GET on that session, then `init_ec_session`, captcha OCR (accepted on submitted attempt 2/5 after one gated reject; no typed prompt), `match_villages_with_dual_registry`, official `getVillageDetails`, one `searchDocYearWise`, then `directPrintDwnLoad` + download. `print_attempts=1` (no retry).
+- Matched villages (same ids as 16:57): K-Abishekapuram (`17908`), Ward -AG (K.Abishekapuram) (`700545855`). Deed string `K.Abishekapuram` collapsed to the first option, as before. Four search items (2 villages × 2 rows).
+- Session trace (`ec_session_trace.jsonl`, cookie names + optional JSESSIONID hash only):
+
+| seq | step (IST) | cookies | names | jsid_hash |
+|---:|---|---:|---|---|
+| 1 | create_session 17:25:01 | 0 | (none) | — |
+| 2 | after_health_get 17:25:03 | 1 | `PORTALJSESSIONID` | — |
+| 3 | after_init_ec_session 17:25:06 | 1 | `PORTALJSESSIONID` | — |
+| 4 | after_search_or_print 17:25:11 | 1 | `PORTALJSESSIONID` | — |
+
+The jar started empty. The portal set a single cookie, `PORTALJSESSIONID`, on the health GET; it stayed the only cookie through print. No `JSESSIONID`, and no load-balancer / login cookies (`ROUTEID`, `BIGip`, `TS*`, `AWSALB`). The current fingerprint helper only hashes a cookie named `JSESSIONID`, so `jsid_hash` is null and cannot be compared with an earlier run (no prior trace existed anyway; this is the first). Freshness is shown by the empty jar at create, a new process, and a single session cookie with no other names.
+
+### 32.2 Result
+
+- **Search `countNoRecords`: 123** (count field present). This is the same late-window count as the 16:58 Phase-1 leaf for 17-Dec-2000 .. 02-Dec-2026. **The search honours the start date.**
+- Print payload: window dates `17-Dec-2000` .. `02-Dec-2026`, `countNoRecords=123`, new `appTransId=674262073` (usable), template 8400004. Acknowledgement phrase present; the generate page itself had no record count (`ack_record_count` null).
+- Download: **not a certificate**. 12,776-byte, 1-page error PDF, `PORTAL_ERROR_PAGE`, text **“EC No Of Records:: 206”**, classified `ACK_COUNT_MISMATCH` against the window count 123. Saved under the probe folder `rejected/`. No second download.
+
+### 32.3 Hits
+
+Ledger 2 Dec 2026 (Asia/Calcutta), `output/ec_request_ledger.json`: **13 → 18** (+5). This probe: session 1, getVillageDetails 1, search 1, print 1, download 1. Captcha image GETs/checks and the village-combo lookup are not ledgered. Health GET is not ledgered. Remaining **82 / 100**. Wall time 17:25:01–17:25:11 IST.
+
+### 32.4 Conclusion and recommended split
+
+**Print does not honour the start date.** Search of a late window returns 123; printing that search, in the same brand-new session, tries to emit **206** — the full-period count of these criteria (SRO + the two villages + both survey rows). Together with Job 05 (§18: a 23-count 1975–2021 search printed 42 rows running to 2026, so the *end* date is ignored) this is enough to treat print scope as the **full period**. A date split cannot shrink a print for this property.
+
+Residual caveat, stated so it is not over-claimed: this machine already had a 206 first-contact search for the same criteria earlier today (16:58). A “print is pinned to the first/oldest same-day transaction” story would also return 206 here. Job 05 already showed a window-ignoring *certificate* without an over-cap prior search, so the unifying explanation remains “print emits the full period.” A first-probe-of-the-day on a later date could close the residual point; it is not required to choose the split design.
+
+**Recommended design (already in `491998f`, cap stays 190):** do not date-split this query. Split by verbatim survey row (173/2H and 173/2 separately) so each print’s *full-period* count can fall under the cap (83 and 123 if those leaf counts hold per row). Rows-first: skip the combined over-cap count; print each row immediately in its own fresh session. A single row that is itself > 190 is a visible hole, not a date split. The next useful live run, when the owner says go, is that per-row plan (§31.4), preferably as the first Engine B searches of that portal day.
+
+No code change in this section (log only). The fingerprint helper should also recognise `PORTALJSESSIONID` if a later change is wanted; not done here.
