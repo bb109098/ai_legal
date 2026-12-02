@@ -61,3 +61,8 @@ captures/raw/
 captures/sanitized/
 captures/**/*.har
 !captures/README.md
+
+# Official app APK pull and decompile output (static analysis only). Never commit.
+captures/app_apk/
+captures/**/*.apk
+captures/**/*.dex

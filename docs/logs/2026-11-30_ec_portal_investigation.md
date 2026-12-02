@@ -3523,3 +3523,139 @@ Pktmon was stopped and its filters were removed. The emulator was
 left running. No live website portal calls were made for this
 comparison.
 
+## 38. Static analysis of the official app — how EC is posted without a captcha (2 Dec 2026, 19:25 IST)
+
+Owner-approved static read only of the Play-installed official app
+`com.tnreginet.tnigrs` (version 1.3 / versionCode 40, see §36.2). The APK
+was pulled from `emulator-5554` with `adb pull` into
+`D:\ai_legal_clean\captures\app_apk\` (gitignored). No runtime intercept,
+no TLS decrypt, no certificate work, and no pinning bypass. No live REST
+calls were made in this section. No secrets are written here.
+
+### 38.1 What was opened, and where it lives
+
+- `base.apk` only (12,156,190 bytes, SHA-256
+  `86757A3C18356B590AD2483BC7A8ABF2F5580209481494857EF3D137DF359538`).
+  Language/density splits were not needed for the JS and config.
+- Tools installed under D only: JADX 1.5.7 at `D:\Android\tools\jadx`,
+  apktool 3.0.3 at `D:\Android\tools\apktool_3.0.3.jar`. JDK 17 on D.
+  JADX wrote `captures/app_apk/jadx_out/` (exit 3, sources still
+  produced). The web bundle was also read directly from the APK zip.
+- The app is a Capacitor / Ionic / Angular package with leftover
+  Cordova plugins (`capacitor.config.json`: appId `com.tnreginet.tnigrs`,
+  webDir `www`). The interesting logic is in
+  `assets/public/main.6fccd684a239f47d.js` (environment and HTTP
+  gateway), `assets/public/4015.e96959ff83352487.js` (survey / ward-block
+  View EC page), and `assets/public/3520.f9c41b2f3dcd65d1.js`
+  (document-wise EC). HTTP is `cordova-plugin-advanced-http`.
+
+### 38.2 Captcha
+
+The word "captcha" does not appear in any extracted `.js`, `.json`,
+`.xml`, or `.html` from the APK. There is no captcha field, no
+`/portal/SimpleCaptcha` URL, and no captcha header in the HTTP gateway.
+Public EC and document calls are built without a captcha parameter.
+
+### 38.3 How a request is posted (no captcha)
+
+Base URL, production environment:
+
+`https://tnreginet.gov.in/portal/rest/`
+
+That is the **same host** as the website (`tnreginet.gov.in`, matching
+§37 SNI), but a **different path family** from the website engines'
+`/portal/webHP` and `/portal/SimpleCaptcha`.
+
+The shared gateway `postAPIWithLoader(body, endpoint)` (in `main.js`):
+
+- Method: **POST**
+- URL: `apiBaseUrl + endpoint`
+- Body: JSON (`JSON.stringify(...)`), `Content-Type: application/json`
+- Headers when the user is **not** logged in (the public EC case):
+  `Content-Type: application/json`, plus a **`deviceUUID`** header set
+  from Capacitor `Device.getId()` at runtime (not a compiled secret).
+- Headers when logged in: the same, plus `Authorization` set to a
+  **JWT issued after login**. That token is not hardcoded. Public EC
+  does not take this branch.
+- GET helpers on the same base URL send only `Content-Type` (no
+  `deviceUUID`). EC search and PDF download use the POST-with-loader
+  path.
+
+No hardcoded API key, client secret, or static token was found in the
+web bundle or in the app's own JADX sources. A Cordova WebView bridge
+secret exists in stock Apache code (`CordovaBridge.java`); it is
+generated at runtime for JS-to-native calls and is not sent to the
+portal.
+
+### 38.4 EC and document endpoints (field names only)
+
+All under `https://tnreginet.gov.in/portal/rest/`:
+
+- Survey-wise EC: `ECViewRest/surveyWise`
+- Ward-block-wise EC: `ECWardBlockViewRest/wardBlockWise`
+- Document-wise property/EC search: `ECRestController/getDocSearchPropBean`
+- Official PDF (document-wise, and also used to download a listed
+  deed): `ECRestController/getDocument`
+- Email when the in-app limit is exceeded: `ECViewRest/MailEC`
+- Combo loaders used first: `ECViewRest/loadAllDistrict`,
+  `loadDistrict`, `loadSro`, `loadVillage`, `loadZone`, plus revenue /
+  town / ward / block loaders (`loadRevenueDistrict`,
+  `loadRevenueTaluk`, `loadRevenueVillage`, `loadTownFromRegVillage`,
+  `loadWardFromTown`, `loadBlockFromTown`,
+  `loadRegVillageFromRevVillage`)
+
+Survey / ward-block search (`4015…js`, `getECAndSurveyWiseEC`): POST
+JSON copied from `viewECModel`, then:
+
+- `langId`
+- `sroId` (the dropdown value is split on `":"`; `regSroName` is filled
+  from the selected label)
+- `districtId`, `regZoneId` (when searching by registration office)
+- `ecPeriodStartDate`, `ecPeriodEndDate` (strings as `dd-MMM-yyyy`;
+  default start is 1 Jan 1975; the end date is capped at yesterday)
+- `frmECSurveyBeans[]` with `surVillageId`, `villageName`, `surveyNo`,
+  `surveySubDiv` (empty string if missing), and, for ward-block mode,
+  `surRevTownId`, `surRevWardId`, `surBlockId` (and `townIds` /
+  `wardNos` / `blockNos` arrays built in `updateParams`)
+- flags: `isWardBlockWise`, `isPlotFlatWise`, `isRevenueVillage`,
+  optional `plotNos` / `flatNos`
+
+On success the PDF arrives as `base64String` and is saved as
+`temp.pdf` (this matches the 18:53 IST cache file in §36.2). Error
+`1015` is shown as a daily search limit. `serviceStatus === 1000002`
+is "limit exceeded": the app then asks for `name` and `mailId` and
+POSTs `ECViewRest/MailEC` instead of showing a PDF. That is the app's
+counterpart to the website's over-190-record print bind. Codes
+`1000001` / `1002` are "no documents".
+
+Document-wise (`3520…js`): POST the model plus `isPrDocWise` to
+`getDocSearchPropBean` (returns a list; fields include `docNO`,
+`regYear`, `docTypeId`, `sroId`, `langId`). A listed or direct
+download POSTs `ECRestController/getDocument` and again expects
+`base64String`. Same `1015` daily-limit handling. No captcha field.
+
+### 38.5 Can we call this from Python without a captcha?
+
+From the static contract: **yes, the official public EC path is a
+JSON POST to `/portal/rest/…` with no captcha parameter.** It is not
+the website form post to `/portal/webHP`. A Python client could
+mirror `postAPIWithLoader`: POST JSON, `Content-Type:
+application/json`, and a `deviceUUID` header.
+
+That has not been live-tested in this section. Open points before any
+engine switch:
+
+- Whether the server requires a well-formed `deviceUUID`, and whether
+  it is rate-limited per device.
+- The daily-limit code `1015`, and the email overflow `1000002` (a
+  206-record survey like 1579/2021 may still not return a PDF).
+- Exact dropdown values for `sroId` / village IDs (often loaded from
+  the combo endpoints first; `sroId` may arrive as `value:extra`).
+- Login JWT is irrelevant for the public, no-login EC flow the owner
+  described.
+
+Do not ship a Python REST client until an owner-approved dry run on
+their PC has confirmed a PDF or a documented limit/error, with the
+same count checks and daily hit ledger as the website path. The
+website `/portal/webHP` client remains the fallback.
+
