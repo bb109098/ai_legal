@@ -3430,3 +3430,96 @@ That is less reliable on API 34 + netsim Wi-Fi than a host pktmon, and
 it is not required if the host trace works. No website live calls were
 made for this comparison.
 
+## 37. Host pktmon capture — official app called tnreginet.gov.in (2 Dec 2026, 19:03 IST)
+
+Owner (t134u) said the EC in the official app (and possibly document
+1579/2021) was done. The approved host-side pktmon capture was stopped
+at 19:03:33 IST, converted on D, and read passively. No HTTP Toolkit,
+no certificate, no Frida, and no TLS decryption. Capture files stay
+gitignored under `captures/raw/` and were not staged or committed.
+
+### 37.1 Capture mechanics
+
+- Started 18:59:48 IST, stopped 19:03:33 IST (Asia/Calcutta). Duration
+  224 seconds. Filters: ports 53, 80, 443. Snapshot 256 bytes, NICs
+  only. 0 events lost, 0 drops.
+- Final counters (Intel Wi-Fi 6 AX101): Rx 7,728 packets / 4,617,311
+  bytes, Tx 4,966 / 1,216,939.
+- Files: `D:\ai_legal_clean\captures\raw\emu_host_20261202_185943.etl`
+  (1,278,488 bytes after flush) and
+  `...emu_host_20261202_185943.pcapng` (1,865,152 bytes, 11,305
+  packets). Converted with `pktmon pcapng`.
+- Pcapng timestamps matched the host clock (18:59:48.690–19:03:33.068
+  IST). Frames are 802.11 + LLC SNAP + IPv4, all NAT'd as
+  `192.168.1.4`, so emulator vs PC process cannot be split by source
+  IP. Separation is by DNS name, TLS SNI, and timing.
+- The 256-byte snapshot truncated large ClientHellos (one TNREGINET
+  hello was 589 bytes on the wire, 256 captured). The SNI still sat
+  early enough to read.
+
+A connectivity check (`dns.google` / `www.example.com`) at 19:00:14 IST
+is setup traffic, not app traffic.
+
+### 37.2 What the official-app session called
+
+In the window after the capture was reported live (19:00:20–19:03:33
+IST), one new HTTPS connection stood out:
+
+- TLS SNI **`tnreginet.gov.in`** (not `www.tnreginet.gov.in`).
+- Destination **`103.59.65.24:443`**. TCP SYN at **19:00:51.769 IST**,
+  ClientHello SNI at **19:00:51.856 IST**, last packet to that IP at
+  **19:03:00.690 IST**. One connection (`192.168.1.4:51952`), 77
+  packets, about 157,201 bytes of original frame length, all TCP/443.
+- ALPN in the truncated ClientHello begins `http/` (length 8), which
+  matches `http/1.1`.
+- No UDP/53 DNS query for `tnreginet.gov.in` was in this file (the
+  name was probably already cached from the earlier 18:50 Play-Store
+  install / 18:53 app use, or went over encrypted DNS). SNI is enough
+  to name the host.
+- No plaintext HTTP on port 80. No hostname or path string for
+  `/portal/webHP` or `/portal/SimpleCaptcha` appears, as expected
+  inside TLS. Those paths cannot be confirmed or ruled out from this
+  capture.
+- No other government or mobile-API hostname appeared (`tnigrs`,
+  other `*.gov.in` / `*.nic.in`, or a separate app backend). Four
+  tiny TCP/443 packets to `164.100.134.195` (an Indian NIC address
+  range) at 19:00:30–19:01:15 have no visible hostname and look like
+  keep-alives; they are not treated as the EC API.
+
+### 37.3 Background traffic (not the app)
+
+Most of the 11,305 packets are the PC and ordinary Google/Android
+noise, present before and after the EC:
+
+- Cursor (`api2.cursor.sh`, `api3.cursor.sh`, `downloads.cursor.com`)
+  — the large majority of packets, throughout the capture.
+- Google / Android (`content-autofill.googleapis.com`,
+  `people-pa.googleapis.com`, `signaler-pa.clients6.google.com`,
+  `accounts.google.com`, plus UDP/443 to `142.250.66.10`, likely QUIC).
+- `mcp-for-docs.appwrite.io` (this bot's docs connector) at 19:01:18.
+- The pre-session test lookups `dns.google` and `www.example.com`.
+
+None of those hosts is the Registration Department service.
+
+### 37.4 Comparison with the website
+
+The website engines use `https://tnreginet.gov.in/portal/webHP` and
+`https://tnreginet.gov.in/portal/SimpleCaptcha` (`PORTAL_ORIGIN` /
+`BASE_URL` in `ec_constants.py` and `engine_a_core.py`). The official
+app, in this EC session, opened HTTPS to the **same host**:
+`tnreginet.gov.in` on port 443.
+
+**Conclusion:** the app is not calling a different public API host in
+this session. It uses the same registration-portal hostname as the
+website. What we still cannot see, and will not decrypt, is whether
+the paths and parameters are the same (`/portal/webHP`,
+`searchDocYearWise`, `directPrintDwnLoad`, `SimpleCaptcha`, and so
+on), whether a captcha is requested on that host, and whether the
+app's EC print honours date windows or the 190-record bind. Those
+remain open. A later official HAR from the department, or a
+documented API, would be needed for the path-level contract.
+
+Pktmon was stopped and its filters were removed. The emulator was
+left running. No live website portal calls were made for this
+comparison.
+
