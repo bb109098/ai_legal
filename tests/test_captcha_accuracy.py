@@ -4,6 +4,8 @@ faked (the real RapidOCR runs on the user's PC); preprocessing runs on a synthet
 import io
 import json
 import os
+import random
+import sys
 
 import numpy as np
 import pytest
@@ -58,47 +60,55 @@ class _GatedSolver:
         return self.code
 
 
-# ---------------------------------------------------------------- uppercase / charset
+# ---------------------------------------------------------------- uppercase / charset / length
 def test_all_output_is_uppercase():
     assert sanitize_captcha_text("abCd12") == "ABCD12"
-    assert ocr.normalize_text("aB-c", ocr.UPPER) == "ABC"
+    assert ocr.normalize_text("aB-c", ocr.ALNUM) == "ABC"
 
 
-def test_alpha_only_folds_confusables_and_drops_other_glyphs():
-    assert ocr.normalize_text("5I0B8", ocr.UPPER) == "SIOBB"      # 5->S, 1/I->I, 0->O, 8->B
-    assert ocr.normalize_text("a1b0", ocr.UPPER) == "AIBO"
-    assert ocr.normalize_text("a1b0", ocr.UPPER + ocr.DIGITS) == "A1B0"
-    assert ocr.normalize_text("a b.c", ocr.UPPER) == "ABC"
+def test_digits_are_never_folded_into_letters_and_all_36_glyphs_are_allowed():
+    # O/0, I/1, S/5, B/8 are all valid characters: nothing is folded, only lowercase -> uppercase
+    assert ocr.normalize_text("O0I1S5B8Z2G6", ocr.ALNUM) == "O0I1S5B8Z2G6"
+    assert ocr.normalize_text("a1b0", ocr.ALNUM) == "A1B0"
+    assert ocr.normalize_text("a b.c", ocr.ALNUM) == "ABC"
+    assert set(ocr.allowed_charset()) == set("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
 
 
-def test_charset_default_env_and_learned(monkeypatch):
+def test_charset_and_length_defaults_and_env(monkeypatch):
+    assert ocr.allowed_charset() == ocr.ALNUM and ocr.expected_lengths() == (5,)
+    monkeypatch.setenv("AI_LEGAL_CAPTCHA_CHARSET", "alpha")
     assert ocr.allowed_charset() == ocr.UPPER
-    monkeypatch.setenv("AI_LEGAL_CAPTCHA_CHARSET", "alnum")
-    assert ocr.allowed_charset() == ocr.UPPER + ocr.DIGITS
     monkeypatch.setenv("AI_LEGAL_CAPTCHA_CHARSET", "abc12")
     assert ocr.allowed_charset() == "12ABC"
-    monkeypatch.delenv("AI_LEGAL_CAPTCHA_CHARSET")
-    # portal-accepted letters-only codes do not widen the set...
-    stats.record_event({"mode": "OCR", "outcome": "accepted", "code_len": 6, "code_has_digit": False})
-    assert ocr.allowed_charset() == ocr.UPPER
-    # ...one portal-accepted code with a digit does (evidence-driven)
-    stats.record_event({"mode": "typed", "outcome": "accepted", "code_len": 6, "code_has_digit": True})
-    assert ocr.allowed_charset() == ocr.UPPER + ocr.DIGITS
-
-
-def test_expected_length_env_and_learned(monkeypatch):
-    assert ocr.expected_lengths() == (4, 5, 6, 7, 8)
     monkeypatch.setenv("AI_LEGAL_CAPTCHA_LENGTH", "5-6")
     assert ocr.expected_lengths() == (5, 6)
     monkeypatch.setenv("AI_LEGAL_CAPTCHA_LENGTH", "6")
     assert ocr.expected_lengths() == (6,)
-    monkeypatch.delenv("AI_LEGAL_CAPTCHA_LENGTH")
-    for _ in range(9):
-        stats.record_event({"mode": "OCR", "outcome": "accepted", "code_len": 6, "code_has_digit": False})
-    assert ocr.expected_lengths() == (6,)
 
 
-# ---------------------------------------------------------------- CTC whitelist decode
+def test_no_letter_digit_composition_rule_by_default(monkeypatch):
+    """All digits, all letters or any mix are valid (t108u)."""
+    assert ocr.require_mixed() is False
+    for code in ("12345", "ABCDE", "A1B2C"):
+        reads = [R(code, 0.95) for _ in range(4)]
+        text, _, _, _ = ocr.consensus(reads, (5,), ocr.ALNUM, ocr.require_mixed())
+        assert text == code
+    monkeypatch.setenv("AI_LEGAL_CAPTCHA_REQUIRE_MIXED", "1")
+    assert ocr.require_mixed() is True
+
+
+def test_optional_mixed_rule_picks_best_sequence_by_dp():
+    K = len(ocr.ALNUM)
+    M = np.full((5, K), 0.001)
+    for p, ch in enumerate("ABCDE"):
+        M[p, ocr.ALNUM.index(ch)] = 0.9
+    M[3, ocr.ALNUM.index("0")] = 0.3          # position 3 is the cheapest place to put a digit
+    text, confs = ocr.constrained_best(M, ocr.ALNUM, need_mixed=True)
+    assert text == "ABC0E" and any(c.isdigit() for c in text)
+    assert ocr.constrained_best(M, ocr.ALNUM, need_mixed=False)[0] == "ABCDE"
+
+
+# ---------------------------------------------------------------- CTC -> segments -> 5 positions
 CHARS = ["blank", "0", "O", "o", "A", "1", "I", "#", "5", "S", "B", "8"]
 
 
@@ -110,32 +120,47 @@ def _probs(seq, top=0.9):
     return P
 
 
-def test_ctc_restricted_decode_merges_confusables_into_uppercase():
-    # raw model says: '0' blank 'o' '5' '#'(not allowed) '1' '8' -> O O S (# dropped) I B
-    seq = [1, 0, 3, 0, 8, 7, 0, 5, 0, 11]
-    text, confs = ocr.ctc_decode_restricted(_probs(seq), CHARS, ocr.UPPER)
-    assert text == "OOSIB"
-    assert len(confs) == len(text) and all(0.0 < c <= 1.0 for c in confs)
-    # with digits allowed the digits survive
-    text2, _ = ocr.ctc_decode_restricted(_probs(seq), CHARS, ocr.UPPER + ocr.DIGITS)
-    assert text2 == "0" + "O" + "5" + "1" + "8"
+def test_segments_keep_digits_and_letters_apart_and_merge_only_lowercase():
+    # '0' blank 'o' blank '5' blank '#'(not in charset) blank 'S' 'S' blank '1' blank 'B'
+    seq = [1, 0, 3, 0, 8, 0, 7, 0, 9, 9, 0, 5, 0, 10]
+    segs = ocr.ctc_segments(_probs(seq), CHARS, ocr.ALNUM)
+    got = "".join(ocr.ALNUM[int(s.vec.argmax())] for s in segs)
+    assert got == "0O5S1B"                      # '0' stays a digit, 'o'->'O' (case only), '5' stays 5; '#' ignored
+    assert all(0.0 < s.peak <= 1.0 for s in segs)
 
 
-def test_ctc_collapses_repeats_and_blank_separates_doubles():
-    text, _ = ocr.ctc_decode_restricted(_probs([4, 4, 4, 0, 4, 4]), CHARS, ocr.UPPER)
-    assert text == "AA"
+def test_confusable_pair_is_decided_by_probability_mass_not_a_rule():
+    P = np.zeros((1, len(CHARS)))
+    P[0, 0] = 0.1
+    P[0, 1] = 0.25      # '0'
+    P[0, 2] = 0.30      # 'O'
+    P[0, 3] = 0.30      # 'o'  (merges into O: O total 0.60 beats 0 at 0.25)
+    P[0, 4] = 0.05
+    seg = ocr.ctc_segments(P, CHARS, ocr.ALNUM)[0]
+    assert ocr.ALNUM[int(seg.vec.argmax())] == "O"
+    P[0, 1], P[0, 2], P[0, 3] = 0.70, 0.08, 0.07
+    seg = ocr.ctc_segments(P, CHARS, ocr.ALNUM)[0]
+    assert ocr.ALNUM[int(seg.vec.argmax())] == "0"
 
 
-def test_ctc_probability_mass_merge_beats_single_column():
-    # '0' slightly ahead of 'O' per column, but 'O'+'o' together outweigh -> merged class O
-    P = np.full((1, len(CHARS)), 0.0)
-    P[0, 0] = 0.1      # blank
-    P[0, 1] = 0.30     # '0'
-    P[0, 2] = 0.25     # 'O'
-    P[0, 3] = 0.25     # 'o'
-    P[0, 4] = 0.10     # 'A'
-    text, confs = ocr.ctc_decode_restricted(P, CHARS, ocr.UPPER)
-    assert text == "O" and confs[0] == pytest.approx(0.8 / 1.0, abs=0.01)  # 0 + O + o all fold to O
+def test_blurry_confusable_glyph_is_one_segment_not_two():
+    seq = [1, 1, 2, 2, 0, 4]                    # 0,0,O,O then A: one blurry O/0 glyph, then A
+    segs = ocr.ctc_segments(_probs(seq), CHARS, ocr.ALNUM)
+    assert len(segs) == 2
+
+
+def test_fit_to_five_drops_noise_and_splits_a_doubled_char():
+    def seg(ch, peak=0.95, frames=2):
+        v = np.zeros(len(ocr.ALNUM)); v[ocr.ALNUM.index(ch)] = peak
+        return ocr.Segment(v, peak, frames)
+    five = [seg(c) for c in "AB12C"]
+    assert ocr.fit_segments(five, 5).shape == (5, len(ocr.ALNUM))
+    noisy = five + [seg("Z", peak=0.2, frames=1)]
+    assert "".join(ocr.ALNUM[i] for i in ocr.fit_segments(noisy, 5).argmax(axis=1)) == "AB12C"
+    assert ocr.fit_segments(five + [seg("Z", 0.9)], 5) is None          # a strong extra char is ambiguous
+    doubled = [seg("A"), seg("5", frames=5), seg("B"), seg("C")]          # '55' collapsed into one wide run
+    assert "".join(ocr.ALNUM[i] for i in ocr.fit_segments(doubled, 5).argmax(axis=1)) == "A55BC"
+    assert ocr.fit_segments([seg("A"), seg("B"), seg("C")], 5) is None
 
 
 # ---------------------------------------------------------------- consensus
@@ -143,16 +168,24 @@ def R(text, c=0.9, name=""):
     return ocr.Read(text, [c] * len(text), name)
 
 
-def test_consensus_votes_per_position_and_length_first():
-    reads = [R("ABCDEF"), R("ABCDEF"), R("ABXDEF", 0.6), R("ABCDE", 0.9), R("ZZZZZZZZZZ")]
-    text, confs, weakest, n = ocr.consensus(reads, (4, 5, 6, 7, 8))
-    assert text == "ABCDEF" and n == 3 and len(confs) == 6
-    assert 0.5 < weakest < 1.0          # position 3: C (0.9+0.9) vs X (0.6)
+def test_consensus_averages_per_position_and_picks_length_first():
+    reads = [R("AB1DE"), R("AB1DE"), R("ABXDE", 0.6), R("ABCD", 0.9), R("ZZZZZZZZZZ")]
+    text, confs, weakest, n = ocr.consensus(reads, (4, 5, 6), ocr.ALNUM)
+    assert text == "AB1DE" and n == 3 and len(confs) == 5
+    assert 0.5 < weakest < 1.0
 
 
 def test_consensus_rejects_when_no_read_has_allowed_length():
-    assert ocr.consensus([R("AB"), R("ABCDEFGHIJ")], (4, 5, 6))[0] is None
-    assert ocr.consensus([], (6,))[0] is None
+    assert ocr.consensus([R("AB"), R("ABCDEFGHIJ")], (5,), ocr.ALNUM)[0] is None
+    assert ocr.consensus([], (5,), ocr.ALNUM)[0] is None
+
+
+def test_look_alike_resolved_by_voting_over_variants():
+    # three variants say 0, two say O at the same position, with similar confidence -> majority mass wins
+    reads = [R("AB0DE", 0.8), R("AB0DE", 0.8), R("AB0DE", 0.8), R("ABODE", 0.8), R("ABODE", 0.8)]
+    assert ocr.consensus(reads, (5,), ocr.ALNUM)[0] == "AB0DE"
+    reads = [R("ABODE", 0.9), R("ABODE", 0.9), R("AB0DE", 0.5)]
+    assert ocr.consensus(reads, (5,), ocr.ALNUM)[0] == "ABODE"
 
 
 # ---------------------------------------------------------------- decision gates (fake recogniser)
@@ -160,7 +193,7 @@ class _FakeRec:
     def __init__(self, reads):
         self.reads, self.i = reads, 0
 
-    def recognize(self, img, charset):
+    def recognize(self, img, charset, fit_length=None):
         r = self.reads[self.i % len(self.reads)]
         self.i += 1
         return r.text, r.confs
@@ -173,101 +206,161 @@ def _solver(reads, n_variants=None):
 
 
 def test_decision_accepts_consistent_confident_reads_and_uppercases():
-    s = _solver([R("ABCDEF", 0.95)] * 5)
-    assert s(b"x") == "ABCDEF"
+    s = _solver([R("AB1DE", 0.95)] * 5)
+    assert s(b"x") == "AB1DE"
     assert s.last_decision.reason == "ok" and s.last_decision.agreement == 1.0
+    assert _solver([R("12345", 0.95)] * 3)(b"x") == "12345"        # all digits is valid
+    assert _solver([R("ABCDE", 0.95)] * 3)(b"x") == "ABCDE"        # all letters is valid
 
 
-def test_decision_rejects_wrong_length_low_conf_and_weak_agreement():
-    assert _solver([R("AB", 0.99)] * 4)(b"x") is None
-    s = _solver([R("ABCDEF", 0.99)] * 3 + [R("ABCDEF", 0.99)])
-    s.recognizer.reads = [R("ABCDEF", 0.95), R("ABCDEF", 0.30)]   # one character confidence too low
+def test_decision_rejects_wrong_length_low_conf_and_weak_agreement(monkeypatch):
+    assert _solver([R("AB1", 0.99)] * 4)(b"x") is None               # too short
+    assert _solver([R("AB12CD", 0.99)] * 4)(b"x") is None            # too long (exactly 5 required)
+    s = _solver([R("AB1DE", 0.5)] * 3)
     assert s(b"x") is None and s.last_decision.reason == "low_confidence"
-    weak = _solver([R("ABCDEF", 0.9), R("ABXDEF", 0.9), R("ABYDEF", 0.9), R("ABZDEF", 0.9)])
+    monkeypatch.setenv("AI_LEGAL_CAPTCHA_MIN_CHAR_CONF", "0.05")
+    monkeypatch.setenv("AI_LEGAL_CAPTCHA_MIN_MEAN_CONF", "0.3")
+    weak = _solver([R("AB1DE", 0.9), R("AB2DE", 0.9), R("AB3DE", 0.9), R("AB4DE", 0.9)])
     assert weak(b"x") is None and weak.last_decision.reason == "weak_agreement"
-    lone = _solver([R("ABCDEF", 0.8)], n_variants=1)
-    assert lone(b"x") is None            # a single unconfirmed read below the single-read bar
-    assert _solver([R("ABCDEF", 0.97)], n_variants=1)(b"x") == "ABCDEF"
+    assert _solver([R("AB1DE", 0.8)], n_variants=1)(b"x") is None     # a single unconfirmed read below the bar
+    assert _solver([R("AB1DE", 0.97)], n_variants=1)(b"x") == "AB1DE"
 
 
 def test_relaxed_mode_still_enforces_length_but_drops_confidence_gates():
-    s = _solver([R("ABCDEF", 0.2)] * 3)
+    s = _solver([R("AB1DE", 0.2)] * 3)
     assert s(b"x") is None
     s.relaxed = True
-    assert s(b"x") == "ABCDEF" and s.last_decision.reason == "ok_relaxed"
-    s2 = _solver([R("AB", 0.99)] * 3)
+    assert s(b"x") == "AB1DE" and s.last_decision.reason == "ok_relaxed"
+    s2 = _solver([R("AB1", 0.99)] * 3)
     s2.relaxed = True
     assert s2(b"x") is None
 
 
 def test_tunable_thresholds_from_env(monkeypatch):
-    s = _solver([R("ABCDEF", 0.6)] * 3)
+    s = _solver([R("AB1DE", 0.6)] * 3)
     assert s(b"x") is None
     monkeypatch.setenv("AI_LEGAL_CAPTCHA_MIN_CHAR_CONF", "0.3")
     monkeypatch.setenv("AI_LEGAL_CAPTCHA_MIN_MEAN_CONF", "0.5")
-    assert s(b"x") == "ABCDEF"
+    assert s(b"x") == "AB1DE"
 
 
 def test_ocr_unavailable_when_recogniser_cannot_load():
     class Boom:
         unavailable = True
-        def recognize(self, img, charset):
+        def recognize(self, img, charset, fit_length=None):
             raise ImportError("no rapidocr")
     s = ocr.CaptchaOcrSolver(recognizer=Boom(), variants_fn=lambda b: [("v", np.zeros((8, 8, 3), np.uint8))])
     assert s(b"x") is None and s.last_decision.reason == "ocr_unavailable"
 
 
-# ---------------------------------------------------------------- preprocessing (synthetic image)
-def _synthetic_png():
-    from PIL import Image, ImageDraw, ImageFont
-    img = Image.new("RGB", (160, 50), (235, 235, 245))
-    d = ImageDraw.Draw(img)
-    try:
-        font = ImageFont.load_default(size=30)
-    except TypeError:
-        font = ImageFont.load_default()
-    d.text((12, 6), "QWERTY", fill=(20, 20, 90), font=font)
-    for y in (12, 25, 38):                       # thin noise lines across the glyphs
-        d.line([(0, y), (160, y + 6)], fill=(150, 60, 60), width=1)
-    rng = np.random.RandomState(7)
-    arr = np.array(img)
-    for _ in range(80):
-        arr[rng.randint(0, 50), rng.randint(0, 160)] = (0, 0, 0)
-    buf = io.BytesIO()
-    Image.fromarray(arr).save(buf, format="PNG")
-    return buf.getvalue()
+# ---------------------------------------------------------------- preprocessing: GRID REMOVAL FIRST
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+import captcha_synth as synth  # noqa: E402
 
 
-def test_preprocess_makes_multiple_clean_variants():
-    variants = ocr.preprocess_variants(_synthetic_png())
-    names = [n for n, _ in variants]
-    assert len(variants) >= 7 and len(set(names)) == len(names)
-    for name, v in variants:
-        assert v.dtype == np.uint8 and v.ndim == 3 and v.shape[2] == 3
-        assert v.shape[0] >= 3 * 50 and v.shape[1] >= 3 * 160, name   # upscaled (>= x3) incl. padding
-        assert v.mean() > 128, name                                    # text dark on a light background
+def _png(label, seed=3, **kw):
+    return synth.render(label, random.Random(seed), **kw)
 
 
-def test_thin_line_removal_keeps_thick_glyph_strokes():
-    import cv2
+def _variants(png):
+    return dict(ocr.preprocess_variants(png))
+
+
+def test_every_variant_is_derived_from_the_grid_free_image():
+    v = _variants(_png("A7K2Z"))
+    assert len(v) >= 8
+    assert not any(n in ("color_x3", "gray_flat_x3") for n in v)            # the raw image never reaches the OCR
+    assert all(n.startswith("gridfree_") for n in v)
+    for name, img in v.items():
+        assert img.dtype == np.uint8 and img.ndim == 3 and img.shape[2] == 3
+        assert img.shape[0] >= 3 * 50 and img.shape[1] >= 3 * 150, name       # upscaled
+        assert img.mean() > 170, name                                         # characters on a clean light page
+
+
+def _longest_run(v):
+    best = cur = 0
+    for x in v:
+        cur = cur + 1 if x else 0
+        best = max(best, cur)
+    return best
+
+
+def test_grid_is_removed_completely_from_every_variant():
+    """The same image with and without the grid must give (almost) identical grid-free variants,
+    and no long straight horizontal/vertical run may survive in the binary variants."""
+    with_grid = _variants(_png("H5N7Q", grid=True))
+    no_grid = _variants(_png("H5N7Q", grid=False))
+    for name in ("gridfree_ink_x3", "gridfree_lab_x3", "gridfree_ink_nostrike_x3", "gridfree_ink_inpaint_x3"):
+        a = with_grid[name][:, :, 0] < 128
+        b = no_grid[name][:, :, 0] < 128
+        diff = (a ^ b).sum() / max(1, (a | b).sum())
+        assert diff < 0.06, (name, diff)
+        H, W = a.shape
+        row_run = max(_longest_run(r) for r in a)
+        col_run = max(_longest_run(c) for c in a.T)
+        assert row_run < 0.3 * W and col_run < 0.8 * H                        # no grid line left
+    # the colour/gray variants have a pure white page where the grid was
+    color = with_grid["gridfree_color_x3"]
+    bgmask = no_grid["gridfree_ink_x3"][:, :, 0] > 200
+    assert (color[bgmask][:, 0] > 240).mean() > 0.97
+
+
+def test_thin_line_removal_keeps_thick_glyph_strokes_and_grid_lines_go():
     white = np.zeros((90, 200), np.uint8)
     white[20:70, 30:42] = 255              # thick glyph stroke (12px)
     white[44:46, 0:200] = 255              # 2px noise line crossing it
     out = ocr._remove_thin_lines(white, 3, 1)
-    assert out[20:70, 30:42].mean() > 240                  # stroke intact
-    assert out[44:46, 100:200].max() == 0                  # line gone away from the glyph
-    speck = np.zeros((90, 200), np.uint8)
-    speck[5, 5] = 255
-    speck[30:70, 60:90] = 255
-    cleaned = ocr._remove_specks(speck)
-    assert cleaned[5, 5] == 0 and cleaned[40, 70] == 255
+    assert out[20:70, 30:42].mean() > 240
+    assert out[44:46, 100:200].max() == 0
+    grid = np.zeros((150, 450), np.uint8)
+    for x in range(0, 450, 30):
+        grid[:, x:x + 3] = 255
+    for y in range(0, 150, 30):
+        grid[y:y + 3, :] = 255
+    grid[40:110, 200:215] = 255             # a glyph stem crossing grid lines
+    cleaned = ocr._remove_thin_lines(ocr._remove_grid_lines(grid, 3), 3, 2, k=7)   # as in the pipeline
+    assert cleaned[45:105, 202:213].mean() > 200          # stem kept
+    assert cleaned[:, :190].sum() == 0                    # grid gone away from the stem
+
+
+def test_strike_line_is_detected_and_glyphs_are_not():
+    import cv2
+    white = np.zeros((150, 450), np.uint8)
+    white[30:120, 40:56] = 255                                  # tall stem (no strike)
+    cv2.line(white, (250, 15), (430, 130), 255, 12)             # thick diagonal strike
+    mask, found = ocr.strike_line_mask(white)
+    assert found
+    assert mask[75, 340] > 0                                    # on the strike
+    assert mask[30:120, 40:56].sum() == 0                       # glyph stem untouched
+    none, found2 = ocr.strike_line_mask(np.where(np.zeros_like(white) == 0, 0, 0).astype(np.uint8) + _stem_only())
+    assert not found2
+
+
+def _stem_only():
+    w = np.zeros((150, 450), np.uint8)
+    w[30:120, 40:56] = 255
+    w[100:116, 40:90] = 255
+    return w
+
+
+def test_debug_images_are_written_only_when_enabled(monkeypatch, tmp_path):
+    png = _png("A7K2Z")
+    ocr.preprocess_variants(png)
+    assert not list(tmp_path.glob("*.png"))
+    monkeypatch.setenv("AI_LEGAL_CAPTCHA_DEBUG", str(tmp_path / "dbg"))
+    ocr.preprocess_variants(png)
+    names = sorted(p.name.split("_")[0] for p in (tmp_path / "dbg").glob("*.png"))
+    assert names == ["grid", "variants"]
+    gi = open(os.path.join(os.path.dirname(__file__), "..", ".gitignore"), encoding="utf-8").read()
+    assert "data/captcha_debug/" in gi
 
 
 def test_end_to_end_real_preprocessing_with_fake_recogniser_votes_over_all_variants():
-    rec = _FakeRec([R("QWERTY", 0.95)])
+    rec = _FakeRec([R("A7K2Z", 0.95)])
     s = ocr.CaptchaOcrSolver(recognizer=rec)
-    assert s(_synthetic_png()) == "QWERTY"
-    assert rec.i >= 7 and s.last_decision.n_variants == rec.i
+    assert s(_png("A7K2Z")) == "A7K2Z"
+    assert rec.i >= 8 and s.last_decision.n_variants == rec.i
+
 
 
 # ---------------------------------------------------------------- refresh-first + gated loop

@@ -50,3 +50,6 @@ data/sro_history.json
 # Device-local captcha attempt stats (timings/outcomes, never captcha text) and opt-in labelled samples.
 data/captcha_stats.jsonl
 data/captcha_samples/
+
+# Local cleaned captcha debug images (AI_LEGAL_CAPTCHA_DEBUG=1). Never commit.
+data/captcha_debug/
