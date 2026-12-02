@@ -1,283 +1,314 @@
-# Captcha-free REST EC — product plan (before any code change)
+# Ai_legal — Briefing for CTO review: captcha-free REST as the main EC route
 
-**Status:** plan only. No engine code is changed in this pass, and no live TNREGINET calls are made here.
+**Audience:** external CTO review (Claude).  
+**Date:** 2 Dec 2026, Asia/Calcutta.  
+**Status:** review only. No engine code is changed in this pass, and no new live TNREGINET calls are made here. We will build only after this review.
 
-**Date:** 2 Dec 2026, Asia/Calcutta.
+**Repo:** `github.com/bb109098/ai_legal`, branch `fix/pr-lineage-citation-traversal-and-urban-tslr`. Working copy: `D:\ai_legal_clean` on DESKTOP-CDU07D5.  
+**Product:** deterministic Python title-scrutiny pipeline for Tamil Nadu TNREGINET records. No LLM at runtime. Engine A = deed + PR lineage. Engine B = EC fetch and resolution. Engine C = scrutiny opinion. Intended delivery: website, PWA, Chrome extension, Play Store, and App Store.
 
-**Case used as the worked example:** Engine A run `output/run_20261202_165728_Doc_1579_2021_Trichy_Joint_1` (started 16:57 IST). Official-app REST dry run is recorded in the investigation log §§38–39 (19:25–19:31 IST).
+This note has three jobs:
 
-This plan answers three owner decisions:
-
-1. Engine B may search only villages and survey numbers that already appear in the **main deed and PR / parent deed entries** (what Engine A already extracts). Nothing is invented from the SRO village dropdown.
-2. The official public REST path (`https://tnreginet.gov.in/portal/rest/`) becomes the **main** EC route. The existing website path (`/portal/webHP` + captcha) becomes the **secondary fallback**.
-3. Before any wiring: how `deviceUUID` and tokens work as a product across desktop, website, PWA, Chrome extension, Android, and iOS, so customers do not all share one device identity and burn one daily limit.
-
----
-
-## 1. Decision summary
-
-- **Primary EC fetch:** JSON POST to the official public REST API, no captcha, no login, no JWT.
-- **Fallback EC fetch:** the website engines already in the repo (captcha, `/portal/webHP`).
-- **Inputs:** only the Engine A harvested envelope (verbatim deed villages, official spellings of those same deed villages, verbatim surveys, current search SRO).
-- **Calls run on the user's device**, with a **per-install** `deviceUUID`, from the **user's IP**. Our servers must not call the portal on behalf of customers, and must not reuse one shared UUID.
-- **Do not rotate the UUID on every request** to dodge the daily limit. That would be abuse of a public government cap. One stable id per install, like the official app.
-- For 1579/2021, Engine A cites **two villages and two surveys at one SRO**. The REST dry run searched only one of those villages and got 42 entries. The website earlier counted 206 for both villages together. The next live check (after this plan is approved) should search **both Engine A villages**, not Ward AA / Ward AK or any other Abishekapuram row.
+1. Describe **what already exists**.
+2. Describe **what we want to build next** (REST as the main EC path, no captcha in the happy path).
+3. List **open questions and suggestions** we want the reviewer to answer before we touch the engines.
 
 ---
 
-## 2. Input contract (Engine A → Engine B)
+## 1. What we want the reviewer to do
 
-Engine B does not pick villages or surveys itself. It consumes the envelope Engine A already writes (`harvested_envelope` / `ec_query_plan` / `01_ec_search_matrix_plan.json`).
+Please read this as a design briefing, not as a request to write code. We especially want a view on:
 
-### 2.1 Fields Engine B may use
+- Whether the proposed REST “combine → count → date-split under 180 → download” flow is the right main path.
+- How to do **count-first** on REST, given that the dry run returned a PDF (count only in the footer) and had no `countNoRecords` field.
+- What the **website + captcha fallback** should do when the combined count is over 180, knowing that website *print* ignores date windows.
+- Whether the **device identity / multi-surface** plan is sound for a real product (so we do not burn one shared daily limit).
+- Any risks we are underestimating (ToS, UUID format, multi-village REST payload, MailEC, `getDocument`).
 
-| Field | Rule |
+Specific questions are in **§6**.
+
+---
+
+## 2. Product in one page
+
+A user (or our desktop tool) starts from a registered document — for example Sale deed **1579/2021** at Trichy Joint 1. The pipeline should:
+
+1. Download that deed and every **parent / PR deed it cites**, then every PR those parents cite, until each branch ends (no further PR, or the 1975 horizon, or the safety depth cap). This is Engine A. The number of deeds is **not fixed**.
+2. From **all deeds in that chain**, collect every village name and every survey number **verbatim**. Those, plus the current search SRO, are the only legal inputs to an EC search. We do not invent neighbouring wards or hierarchy-expanded subdivisions.
+3. Run an encumbrance (EC) search on that combined set, get a complete official EC, convert it to JSON, and later give a title opinion (Engine C). Engine C is out of scope for this briefing except that it needs a certified EC.
+
+The bottleneck has been Engine B on the **website**: captcha, a print path that ignores date windows, and a practical cap around 190 records per printed certificate. On 2 Dec 2026 we found that the official public Android app calls a **different path on the same host** — `https://tnreginet.gov.in/portal/rest/` — with **no captcha**. A live dry run returned a valid EC PDF in about 2.5 seconds. We now want that REST path to be the **main** EC route, and the website path to become the **secondary fallback**.
+
+---
+
+## 3. What exists today
+
+### 3.1 Engine A — recursive PR lineage (not a two-deed system)
+
+Implementation: `engines/engine_a/recursive_pr_engine.py` (`RecursivePREngine`). Pure Python, no LLM.
+
+It starts from the **main / root deed** the user named. It reads the PR / parent citations on that deed, fetches each cited parent, reads *that* deed’s PR citations, and continues **breadth-first** until each branch stops. This is the general rule. A given property may have two deeds or many.
+
+Stops when:
+
+- a deed cites no further PR;
+- a cited deed is at or before the **1975** title horizon (`EARLIEST_YEAR_HORIZON = 1975`) and is marked as an ancestral root;
+- depth reaches **`MAX_RECURSION_DEPTH = 6`** (safety cap);
+- a cited parent cannot be downloaded or confirmed (listed in `engine_a_missing_documents.json` for later EC cross-check, not silently dropped if it was explicitly cited).
+
+Parent SRO order (already in code): try the child deed’s SRO first, then any SRO named in the child’s remarks. An older “mother SRO / district cascade” remains only as a clearly marked `cascade_fallback` and is never treated as verbatim-confirmed.
+
+Concordance uses survey overlap, village overlap, geographic anchor, chain-of-title party continuity, and district identity. A deed **explicitly cited** in a child’s PR field is not dropped merely because village or survey notation changed (for example rural village → urban ward). It is kept and flagged if geography is unconfirmed, and its own PRs are still queued.
+
+Examples already on disk (same pipeline, different properties):
+
+| Run | Root | Deeds discovered | Lineage depth | Why it stopped |
+|---|---|---|---|---|
+| `run_20261202_165728_Doc_1579_2021_Trichy_Joint_1` (16:57 IST) | 1579/2021 @ Trichy Joint 1 | **2** | 1 | Parent 2776/1983 cited no further PR |
+| `run_20261201_182040_Doc_12_2025_Thillai_Nagar` | 12/2025 @ Thillai Nagar | **9** | 5 | Longer PR chain (12/2025 → 2064/2024 → 1856/2023 → 1858/2015 → 666/2013, plus 1331/1975, 1912/1978, 2216/1979, 2217/1979) |
+
+So: **1579/2021 having two deeds is a fact about that title, not the engine’s design.** The next property can be much longer. EC planning must assume a variable-length chain.
+
+### 3.2 How Engine A hands villages and surveys to Engine B
+
+The planner harvests a `harvested_envelope` (see `ec_query_plan.json` and `_debug/ec_engine_full_trace/01_ec_search_matrix_plan.json`).
+
+**EC inputs must be the union, across the whole chain, of:**
+
+- every schedule **village** on the root deed and on every fetched PR / parent deed (`provenance: from_deed`);
+- official portal **spellings of those same deed villages** when the dropdown label differs slightly (`portal_spelling_of_deed_village`) — only if that exact label exists in the official list;
+- every schedule **survey / subdivision** on those deeds (`FROM_DEED`);
+- the **current search SRO** (existing policy: search the latest / current office; do not open a second search at predecessor offices; the portal includes linked old SROs).
+
+**Must not be invented:**
+
+- other dropdown villages that merely share a place name (for the 1579 case: not `WARD - AA (K.Abishekapuram)`, not `WARD -AK (K.Abhishekapuram)`);
+- hierarchy-expanded subdivisions that do not appear on a deed schedule;
+- plot / flat filters used to shrink the portal search.
+
+Urban TSLR tuples (ward / block / town-survey) are harvested from deed remarks when present. They are supplementary (a ward-block search using only those verbatim values), not a licence to add extra villages.
+
+Worked envelope for **1579/2021** (short chain, for illustration only):
+
+| Source deed | Village (verbatim) | Survey (verbatim) | SRO |
+|---|---|---|---|
+| Root 1579/2021, Sale 11-Mar-2021 | `Ward -AG (K.Abishekapuram)` | `173/2H` | Trichy Joint 1, `20445:1` |
+| Parent 2776/1983, Sale registered 27-Apr-1983 | `K-Abishekapuram` | `173/2` | Trichy Joint 1, `20445:1` |
+
+Optional TSLR from root remarks only: ward `AG`, block `0014`, TS `13`.
+
+A longer chain would simply add more rows to the same kind of table. Engine B should combine **all** of them.
+
+### 3.3 Engine B today — website EC
+
+Implementation: `engines/engine_b/` (`ec_portal_client.py`, `ec_count_first.py`, `ec_matrix_planner.py`, `ec_constants.py`, captcha modules). Path family: `https://tnreginet.gov.in/portal/webHP` plus `SimpleCaptcha`.
+
+What it already does, and should keep as the fallback:
+
+- Builds a **union query**: all verbatim surveys and villages, current SRO, default period 01-Jan-1975 to an as-on date pinned at run start.
+- **Count-first:** search and read `countNoRecords` *before* trying to print a PDF.
+- If the count is within the cap, search and print (today’s cap in code is **190**, with a split *target* of **160**).
+- If the count is over the cap, **split the date range** and count again, recursively, aiming for slices under the cap.
+- Device-local daily request ledger (self-imposed budget **~100 hits/IST day**, because of the portal’s “Maximum Limit of 100 request” banner). Circuit breaker after consecutive print failures. Session rules: fresh website session per print window (the website print was shown to bind to first contact / ignore the later window).
+
+**Known website failure (investigation log §§31–32, and later 1579 runs):** the website **print / download ignores the search date window** and emits the full-period certificate (or an error page such as 206 / 606 citing the full-period count). So date-split can shrink a *count*, but it often **cannot shrink a website print**. That is why 1579/2021 could be *counted* as 206 (then 83 + 123) and still never yielded a certified Master EC PDF on the website path. Survey-row split was explored and then rejected by the owner (“split by survey will not work,” because the same deed repeats under each survey).
+
+Owner direction for the new main path (t140u): **combine all surveys and villages, find the number of records first, keep each download below 180, separate by date, split, then download.** On REST this is viable because REST **honours the date window** (see §3.5). On the website print path, that same date-split is still unreliable. That is a fallback-design question for the reviewer (§6).
+
+Current code still uses overflow threshold **190**. The owner has now said **below 180**. We propose to adopt **180 as the new download cap for the REST main path** (download only when count is strictly below 180; split when count ≥ 180), and to ask the reviewer whether to keep 160 as the split *target* so slices land comfortably under 180.
+
+### 3.4 Captcha OCR (website path only)
+
+Website sessions require a captcha. Confirmed format: **exactly 5 characters**, uppercase **A–Z** and digits **0–9**, any mix including all letters or all digits; characters may repeat. Look: grid background, coloured warped letters, a strike line.
+
+Current pipeline (`ec_captcha_ocr.py`): refresh and **discard the first captcha image**, then capture a fresh one; remove the grid first; several preprocess variants; RapidOCR with an A–Z0–9 whitelist; consensus / confidence gates; up to **5** submitted attempts, then a manual prompt. Codes are never logged. OCR is for the local/desktop website fallback. It should not be the default in store / extension builds if a user-typed captcha is still needed there.
+
+The REST main path should make captcha the exception, not the rule.
+
+### 3.5 Official-app REST — what we already proved (log §§38–39)
+
+Static analysis of the official public Android app `com.tnreginet.tnigrs` version 1.3, plus one owner-approved live dry run at **19:31 IST on 2 Dec 2026**. No TLS intercept, no pinning bypass, no HTTP Toolkit in the successful analysis. No hardcoded API key. The word “captcha” does not appear in the app’s EC flow.
+
+**Transport**
+
+- Base: `https://tnreginet.gov.in/portal/rest/` (same host as the website, different path family).
+- `POST` JSON, `Content-Type: application/json`.
+- Public EC headers: `Content-Type` + runtime **`deviceUUID`** (from Capacitor `Device.getId()` in the official app; not a compiled secret) + a normal browser **User-Agent**.
+- The default Python-requests User-Agent was **dropped with no HTTP status**. A Chrome-on-Windows UA worked.
+- No captcha field. No login. A JWT `Authorization` header exists in the app only **after login**; public EC does not use it.
+
+**Endpoints already identified**
+
+| Purpose | Path |
 |---|---|
-| Search SRO | `search_sro.sro_name` and `search_sro.sro_id` (example: `Trichy Joint 1`, `20445:1`). On REST, split `sroId` on `:` and send the left part (`20445`). `regSroName` is the label. |
-| Villages | Every village with provenance `from_deed` or `portal_spelling_of_deed_village`. Each must be matched to an official `loadVillage` option by **exact label**. If a documented portal spelling is not in the REST dropdown, skip that spelling (do not guess a neighbour ward). |
-| Surveys | Every `FROM_DEED` pair `[surveyNo, surveySubDiv]` from the root and parent / PR schedules. Put the main number in `surveyNo` and the subdivision in `surveySubDiv` (empty string if none). |
-| Date window | Default start `01-Jan-1975` (`dd-MMM-yyyy`). End date is **yesterday** (official-app rule), not "today". |
-| Language | `langId` = `1` (English), unless a later product setting says otherwise. |
+| Districts / SROs / villages | `ECViewRest/loadAllDistrict`, `loadSro`, `loadVillage` (plus zone / revenue / town / ward / block loaders) |
+| Survey-wise EC | `ECViewRest/surveyWise` |
+| Ward-block EC | `ECWardBlockViewRest/wardBlockWise` |
+| Document search | `ECRestController/getDocSearchPropBean` |
+| Document / deed PDF | `ECRestController/getDocument` (**HTTP 500** on the first live try; do not depend on it yet) |
+| Email when in-app size limit exceeded | `ECViewRest/MailEC` |
 
-### 2.2 Fields Engine B must not invent
+**Survey-wise body (field names):** `langId` (1 = English); `sroId` (dropdown value split on `:`; Trichy Joint 1 is `"20445:1"` → send `"20445"`); `regSroName`; `ecPeriodStartDate` / `ecPeriodEndDate` as `dd-MMM-yyyy` (default start 1 Jan 1975; official app caps the end date at **yesterday**); `frmECSurveyBeans[]` with `surVillageId`, `villageName`, `surveyNo`, `surveySubDiv`; flags `isWardBlockWise`, `isPlotFlatWise`, `isRevenueVillage`.
 
-- Other dropdown villages that merely contain the same place name (for this case: not `WARD - AA (K.Abishekapuram)`, not `WARD -AK (K.Abhishekapuram)`).
-- Hierarchy-expanded subdivisions that are not on a deed schedule (`hierarchy_expanded_surveys` is empty in the current envelope and must stay unused).
-- A second SRO that is not the current search SRO. Predecessor offices stay unsearched (existing policy: the portal includes linked old SROs).
-- Plot / flat filters as a way to shrink the portal search (`isPlotFlatWise` stays false unless a later, separately approved rule says otherwise). Plot No. 26 is scrutiny context, not an extra village.
+**Result codes**
 
-### 2.3 Supplementary urban TSLR (not a new village)
+| Signal | Meaning |
+|---|---|
+| HTTP 200, `{base64String}` | Official EC PDF (decode; entry count is in the PDF footer, not in the JSON) |
+| `1000001` / `1002` | No documents (genuine nil) |
+| `1015` | Daily search limit — hard stop for that install for the IST day |
+| `serviceStatus === 1000002` | Size overflow — app asks for name + email and posts `MailEC` instead of a PDF |
 
-The root deed remarks already yielded a TSLR tuple in the same envelope: ward `AG`, block `0014`, TS `13` (document 1579/2021). That is not a schedule village, and it is not an invented row. Keep it as an **optional second** `ECWardBlockViewRest/wardBlockWise` call, using only those verbatim values, after the survey-wise PDFs. It does not authorise extra Abishekapuram wards.
+**Dry run result (Ward AG only, not the full Engine A union):** `surveyWise` for `Ward -AG (K.Abishekapuram)`, surveys 173/2 and 173/2H, 01-Jan-1975 to 01-Dec-2026 (yesterday). HTTP 200 in 2.56 s, valid 22-page PDF, **42 entries**, including 1579/2021. Date window **honoured**. No `1015`, no `1000002`. Document search for 1579/2021 also worked. `getDocument` returned HTTP 500.
 
-### 2.4 Grouping
+The same website union (both Engine A villages + both surveys) had earlier been **counted as 206**. The 42-entry PDF is therefore the REST result for **one** of the two deed villages, not proof that 42 is the full title set. Under the owner’s rule we will combine **both** villages (and, on a longer chain, every village and survey in the chain), count, and date-split if needed.
 
-- Group by current SRO.
-- Prefer **one REST call per village**, with **all of that village's deed surveys** in `frmECSurveyBeans`. Do not combine every village into a single `surveyWise` call if that can push the result over the official overflow threshold (see §4 and §9). The website's "up to 3 villages in one search" rule was a website-print constraint; on REST, per-village calls give a clean count and a PDF in hand.
-- Unlimited surveys per village call, same as today's planner.
-
----
-
-## 3. Exact Engine A list for 1579/2021 (latest run)
-
-Source: `D:\ai_legal_clean\output\run_20261202_165728_Doc_1579_2021_Trichy_Joint_1`, generated 16:57 IST on 2 Dec 2026 (Asia/Calcutta). Lineage depth 1; no missing documents; no further parent after 2776/1983.
-
-### Root (main) deed — 1579/2021, Sale, 11-Mar-2021
-
-- SRO: Trichy Joint 1, id `20445:1` (source: root / portal-confirmed).
-- Village (schedule, verbatim): `Ward -AG (K.Abishekapuram)`
-- Survey (schedule, verbatim): `173/2H` (survey `173`, subdivision `2H`)
-- Also on the schedule, not used as extra villages: street Indian Bank Colony (including David Colony); plot 26; ward AG; block 14; property type Plot With Building; 2340 sq ft.
-- PR cited: 2776/1983.
-
-### Parent / PR deed — 2776/1983, Sale, execution 23-Apr-1983, registration 27-Apr-1983
-
-- SRO: Trichy Joint 1, id `20445:1` (resolved as child-deed SRO; concordance confirmed; no further PR cited).
-- Village (schedule, verbatim): `K-Abishekapuram`
-- Survey (schedule, verbatim): `173/2` (survey `173`, subdivision `2`)
-- Also on the schedule, not used as extra villages: street ABDULKABOORSTREET; property type Agricultural Land; 0.42 acre.
-
-### Official spelling of a deed village (already in the envelope, not invented)
-
-- `K.Abishekapuram` is recorded as a **website** portal spelling of the deed villages above. The REST `loadVillage` list for this SRO, from the 19:31 IST dry run, showed `K-Abishekapuram` and `Ward -AG (K.Abishekapuram)` as exact labels, and did **not** list a bare `K.Abishekapuram`. REST matching should therefore use the two exact dropdown labels. Do not add `WARD - AA` or `WARD -AK` just because they also mention Abishekapuram (one of those even uses a different spelling, `K.Abhishekapuram`).
-
-### What Engine B should actually search for this case
-
-| # | Village label to resolve in `loadVillage` | Surveys in that call | Why |
-|---|---|---|---|
-| 1 | `Ward -AG (K.Abishekapuram)` | 173/2 and 173/2H | Root village; both deed surveys |
-| 2 | `K-Abishekapuram` | 173/2 and 173/2H | PR village; both deed surveys |
-| Optional | ward-block AG / block 0014 / TS 13 | wardBlockWise | Root-deed TSLR remarks only |
-
-SRO for both: Trichy Joint 1, REST `sroId` `20445`, `regSroName` `Trichy Joint 1`. Period: `01-Jan-1975` to yesterday.
+We have **not** yet live-tested: a multi-village `frmECSurveyBeans` payload in one `surveyWise` call; a dedicated count-only REST method (none was seen in the APK notes); `MailEC`; or a combined search that would have produced ~206 entries.
 
 ---
 
-## 4. Why 42 is not yet the full title set (and 206 is not a third village)
+## 4. What we are trying to build
 
-The 19:31 IST dry run posted `surveyWise` for **only** `Ward -AG (K.Abishekapuram)` with surveys 173/2 and 173/2H, dates 01-Jan-1975 to 01-Dec-2026. It returned a valid 22-page PDF, 42 entries, including 1579/2021. No daily-limit code, no MailEC overflow. The date window was honoured (unlike the website print path).
+### 4.1 Routing
 
-The website count-first plan for the **same run family** searched **both** `K-Abishekapuram` and `Ward -AG (K.Abishekapuram)` with both surveys, and counted **206** for the full period (then split 83 + 123). That 206 was never printed.
+- **Main route:** official public REST (`/portal/rest/`), no captcha, no login, no JWT.
+- **Secondary fallback:** existing website `/portal/webHP` + captcha engines, clearly marked, not removed until REST is proven on more than one live case.
+- Engine A deed PDF download stays on the current website path until `getDocument` is re-checked.
+- Engine A lineage logic stays as it is: follow every PR until the branch ends. We only change how Engine B fetches the EC.
 
-So:
+### 4.2 EC inputs
 
-- 42 is the complete REST result for the **root village only**.
-- 206 is the website count for **both Engine A villages together**.
-- The gap is very likely the PR village `K-Abishekapuram`, plus any overlap once the two PDFs are merged and deduped.
-- It is **not** a reason to chase `WARD - AA` or `WARD -AK`.
-- After approval, one live confirmation run should fetch village 2 (`K-Abishekapuram`) the same way, then merge. Until that is done, do not treat 42 as the full EC for this title.
+From the finished Engine A graph, take **all** villages and **all** survey numbers on the main deed and every PR / parent deed in the chain (verbatim + official spellings of those same names). Combine them into **one logical EC query** at the current search SRO, period 01-Jan-1975 to yesterday (REST rule). Do not invent villages. Depth is whatever Engine A actually discovered (2, 9, or otherwise).
 
----
+### 4.3 Proposed EC flow (the owner’s rule)
 
-## 5. Primary REST client behaviour
+1. **Combine** every chain village and every chain survey into one search set.
+2. **Count first** — learn how many records that combined set has for the full period.
+3. If the count is **below 180**, download that official EC PDF once.
+4. If the count is **180 or more**, **separate by date and split**, count each slice, and download only slices that are below 180. Recurse until every slice is under the cap (or a documented minimum span is reached). Do **not** split by survey (same deed would repeat under each survey).
+5. Merge and dedupe the downloaded windows into one certified ledger.
+6. Only if a slice still cannot be returned as a PDF (`1000002` / MailEC after sensible date-split), see §4.6.
+7. If REST itself is unreachable or repeatedly unhealthy, use the website fallback (§4.4).
 
-Mirror the official public app (`postAPIWithLoader`). This is the same host as the website, a different path family.
+On REST, date-split is the right tool because the dry run showed the certificate **honours** `ecPeriodStartDate` / `ecPeriodEndDate`. That is the important difference from website print.
 
-### 5.1 Transport
+**Count-first on REST is an open implementation question.** The website exposes `countNoRecords` before print. The REST dry run returned only `base64String` (count in the PDF footer). Overflow arrived in the official app as `1000002` (mail the EC) rather than as a pre-count. We do not yet have a confirmed count-only REST endpoint. See §6, questions 2 and 3. Until the reviewer comments, our working idea is:
 
-- Base URL: `https://tnreginet.gov.in/portal/rest/`
-- Method: POST, body JSON, `Content-Type: application/json`
-- TLS verify on
-- Headers: `Content-Type`, a per-install `deviceUUID` (see §7), and a **normal browser User-Agent**. The dry run showed that the default Python-requests User-Agent is dropped with no HTTP status. A Chrome-on-Windows UA worked from the PC. Native apps should send an ordinary mobile UA, not a script UA.
-- No captcha parameter, no login, no `Authorization` / JWT for public EC.
-- No hardcoded API key exists in the official app, and we will not invent one.
+- Try the combined `surveyWise` for the full period.
+- If a PDF comes back and the footer count is below 180, we are done (the “count” and the “download” are the same response).
+- If the footer count is 180 or more, date-split and request again (possible, because the window is honoured).
+- If the server returns `1000002` and no PDF, we have no count; date-bisect the period until PDFs (and footer counts) appear, then refine.
+- Do not blindly MailEC as the first reaction to a large set.
 
-### 5.2 Sequence for one property
+### 4.4 Website fallback
 
-1. `ECViewRest/loadAllDistrict` `{langId: 1}` → pick the district (`Trichy` was `20034` in the dry run; still resolve live, do not freeze ids as the only path).
-2. `ECViewRest/loadSro` `{langId: 1, districtId}` → pick the Engine A SRO; split `optionValue` on `:`.
-3. `ECViewRest/loadVillage` `{sroId, langId: 1}` → match Engine A village labels exactly.
-4. For each matched village, `ECViewRest/surveyWise` with all deed surveys in `frmECSurveyBeans` (`surVillageId`, `villageName`, `surveyNo`, `surveySubDiv`, flags `isWardBlockWise` / `isPlotFlatWise` / `isRevenueVillage` false).
-5. If the optional TSLR tuple is present, `ECWardBlockViewRest/wardBlockWise` with only those verbatim ward / block / TS values (combo loaders for town / ward / block as the app does).
-6. On HTTP 200 with a `base64String` key: decode, save the official PDF, SHA-256 it, parse to JSON, read the entry count from the PDF footer (the JSON has no `countNoRecords`).
-7. Document-wise list (`ECRestController/getDocSearchPropBean`) is confirmed and can stay available for deed/EC cross-check. **Do not** depend on `ECRestController/getDocument` yet: the first live attempt returned HTTP 500. Engine A keeps the current website deed-PDF download until that payload is re-checked.
-8. End date is always yesterday. If a single village still overflows, **date-split on REST** (this path honours the window) and retry those slices. Do not split by survey (same deed would repeat under each survey).
+Use the existing captcha website path when REST cannot be reached, the User-Agent / protocol is rejected after one careful retry, or `surveyWise` itself returns repeated unexpected errors.
 
-### 5.3 Result codes (from the official app and the dry run)
+**Do not rely on website print to finish a job that REST already told us is over the cap.** Website print still ignores date windows. Preferred fallback policy (please confirm or replace in §6): if REST is down *and* a previous count (or a website count-only search) is already below 180, a website print may be attempted; if the combined count is ≥ 180, stay on REST date-split / MailEC-to-the-user, and do not expect the website to print the full period safely.
 
-| Signal | Meaning | Product behaviour |
+### 4.5 Device identity, tokens, and product surfaces
+
+This is unchanged in substance from the previous internal plan, and is in scope for the review.
+
+**`deviceUUID`** is not a login token and not a compiled secret. It is the install’s identity for the portal’s daily limit (code `1015`). We must assume the cap can apply per UUID and/or per IP.
+
+**JWT:** not required for public EC. We will not collect TNREGINET usernames, passwords, or portal tokens.
+
+**Rules for every client**
+
+1. One **stable UUID per install**, created on first run, persisted on that device, reused later (like the official app).
+2. **Never** one shared UUID in our backend, repo, or a config shipped to all customers (that would put every user on a single cap).
+3. **Never** mint a new UUID per request to slip past `1015`.
+4. **Never** log, commit, chat, or write the UUID value into the investigation log. Gitignore the local store. Redact HAR and crash reports.
+5. **Portal HTTP runs on the user’s device and the user’s IP.** Our server may plan queries and parse PDFs the device uploads. It must not hold the UUID or call the portal “on behalf of” customers.
+
+The portal does **not** send `Access-Control-Allow-Origin` for our origin. That decides who can call REST directly:
+
+| Client | `deviceUUID` | Who calls `tnreginet.gov.in` |
 |---|---|---|
-| HTTP 200, body `{base64String}` | Official EC PDF | Decode, certify, keep |
-| HTTP 200, `serviceStatus` / codes `1000001` or `1002` | No documents | Genuine nil for that village / window; keep as certified empty, do not invent another village |
-| Code `1015` | Daily search limit | Hard stop for that install for the IST day; tell the user; do not rotate the UUID; do not burn the website fallback just to dodge it unless the user explicitly retries and the ledger says the website path is still allowed |
-| `serviceStatus === 1000002` | In-app size overflow (MailEC) | See §9. Prefer date-split first |
-| Connection aborted / no status | Often a bad User-Agent | Retry once with a known-good ordinary UA, then fallback |
-| Unexpected HTML / HTTP 5xx | Unhealthy | Retry once, then website fallback (except `getDocument`, which is already known-unreliable) |
+| Desktop Python (first build target) | Persistent per-machine id in a gitignored local file | Local process, user’s IP, ordinary desktop browser User-Agent |
+| Chrome extension | `chrome.storage.local` | Extension `fetch` with `host_permissions` for `https://tnreginet.gov.in/*` (not bound by page CORS) |
+| Android / iOS apps | Install / vendor id in app private storage | Native HTTP (OkHttp / `URLSession`), not a hidden WebView scrape |
+| Website and PWA in a normal browser tab | Must not be a server-wide UUID | **Cannot** `fetch` the portal (CORS). **Do not** proxy the portal through our backend. UI + report + PDF upload, or hand-off to the extension or native app |
 
-Hit accounting: every combo load and every `surveyWise` / `wardBlockWise` / document call counts against the local daily ledger. This path is cheap (typically a handful of calls per property, versus many captcha sessions on the website).
+Recommended delivery order after the desktop REST client is proven: Chrome extension, then Play Store, then App Store. Website / PWA remain the scrutiny UI.
 
----
+If two of the same user’s installs share one public IP, they may still share an IP-level cap. That is acceptable; it is still far better than every customer sharing one cloud IP and one UUID.
 
-## 6. Fallback (website + captcha)
+### 4.6 MailEC, daily limit, security
 
-Keep the existing `/portal/webHP` + `SimpleCaptcha` engines as a clearly marked **secondary** route.
-
-Use them when:
-
-- REST cannot be reached from that client (blocked UA after retry, TLS or DNS failure, unexpected payload);
-- REST returns a repeated server error on `surveyWise` itself;
-- a given client cannot legally or technically call REST (see website / PWA in §8).
-
-Do **not** use the website print path as the answer to REST overflow (`1000002`). Website print still ignores the date window and cannot certify a 206-row set. Date-split on REST is the right overflow tool.
-
-Do not remove the captcha website path until REST has been proven on more than one live case.
-
-Engine A deed download stays on the current website path until `getDocument` is re-checked.
+- Honour official **`1015`** as a hard stop for that install for the IST day. Keep the device-local hit ledger. Keep a conservative safety ceiling (today’s ~100 website-hit budget can remain until we know more). **Do not probe** the official cap.
+- **MailEC (`1000002`):** first date-split. If a slice still overflows, ask **that user** for their name and email, post MailEC in their name, and ingest the official PDF when they upload it. Never mail every overflow to a company inbox.
+- TLS verify on. No pinning bypass, no HTTP Toolkit, no Frida. No TNREGINET login collection. Never commit captcha values, cookies, JWTs, or raw unsanitized HARs.
+- Legal / ToS (not legal advice): we intend to use the same public REST endpoints as the official public app, from the user’s device. That is not a legal clearance. A lawyer should review portal terms and store / extension rules before a store release. No data-centre farming, no shared UUID, no UUID rotation to evade 1015.
 
 ---
 
-## 7. Device identity and tokens
+## 5. Suggested rollout (subject to this review)
 
-### 7.1 What `deviceUUID` is
+1. Desktop REST client in Engine B, REST primary / website fallback, consuming the full Engine A chain envelope. Tests from recorded fixtures; no live portal calls until an explicit go.
+2. One approved live confirmation on 1579/2021: **combined** Ward AG + `K-Abishekapuram`, both surveys, end date yesterday, count / date-split under 180, merge. Explain 42 vs 206. Optional TSLR ward-block after that.
+3. If that is sound, make REST the default on the desktop pipeline; keep website fallback.
+4. Later: re-check `getDocument`; portable HTTP contract for the extension, then Android, then iOS; website / PWA hand-off only.
+5. Report “time until EC is ready” in chat / run logs only, not on the front end (already agreed).
 
-It is **not** a login token and **not** a compiled secret. The official app sets a `deviceUUID` header from Capacitor `Device.getId()` at runtime. Public EC works with that header and no JWT.
-
-We should treat it as **the install's identity for the portal's daily limit**. The exact server-side key (UUID, IP, or both) is not published. Product design assumes the conservative case: the cap can apply per UUID **and** per IP.
-
-### 7.2 What a JWT is (and is not)
-
-A JWT appears in the official app only **after a user logs in**, in the `Authorization` header. Public EC does not take that branch. Our product will **not** ask for TNREGINET usernames or passwords, will not store a portal JWT, and does not need one for survey-wise or ward-block EC.
-
-### 7.3 Rules that every client must follow
-
-1. **One stable UUID per install**, created on first run, persisted on that device, reused for later searches. This matches the official app.
-2. **Never one shared UUID** in our backend, in the repo, or in a config file shipped to every customer. That would put every user on a single daily cap.
-3. **Never mint a new UUID per request** to slip past code `1015`.
-4. **Never log, print, commit, or put in the investigation log or chat** the value of `deviceUUID`. Store it in a gitignored, user-local location. Redact it from HAR, debug dumps, and crash reports.
-5. **Portal HTTP runs on the user's device and the user's IP.** Our server may plan queries and parse PDFs that the device uploads. It must not hold the cookie jar, the UUID, or a portal session "on behalf of" customers.
-6. For today's local Python tool on Bala's PC: one persistent UUID in a user-local gitignored file on D, created once, never printed.
+Out of scope for the first wiring: Engine C changes; the parked Engine B AI reviewer; switching deed PDF download to REST before `getDocument` works; official IGR helpdesk API; any intercept or decrypt.
 
 ---
 
-## 8. How this works on each product surface
+## 6. Open questions and suggestions we want the reviewer to answer
 
-The portal does not send `Access-Control-Allow-Origin` for our origin. That, not our preference, decides who can call REST directly. This is the same constraint already recorded in `docs/DESIGN_DEVICE_SESSION_EC.md` §3.3, now applied to REST (which no longer needs a captcha, but still cannot be called cross-origin from an ordinary web page).
+Please answer these directly. Where you disagree, propose a concrete alternative we can implement.
 
-| Client | Who generates `deviceUUID` | Who calls `tnreginet.gov.in` | Notes |
-|---|---|---|---|
-| **Desktop Python** (current Engine B on the user's PC) | Persistent per-machine id in a gitignored local file | The local Python process, user's IP | First implementation target after this plan is approved. Ordinary desktop browser User-Agent. |
-| **Chrome extension** | Persist in `chrome.storage.local` | Extension service worker / extension `fetch` with `host_permissions` for `https://tnreginet.gov.in/*` | Extension-context fetch is not bound by page CORS. Best way to offer "it works in the browser" without a server-side portal proxy. |
-| **Android (Play Store)** | Android installation id (or equivalent), stored in app private storage, sent as `deviceUUID` | Native HTTP (OkHttp / Cronet), not a hidden WebView scrape | Same public REST contract. No captcha in the happy path. |
-| **iOS (App Store)** | Identifier for Vendor (or equivalent), app private storage | `URLSession`, not a hidden `WKWebView` | Same contract as Android. |
-| **Website (our origin in a normal tab)** | Must **not** be a server-wide UUID | The **page cannot** `fetch` the portal (CORS). Do not proxy the portal through our backend. | Website UI plans the job, shows progress, and shows the report. EC fetch is done by a companion extension or the native app, or the user uploads an official EC PDF. |
-| **PWA in a browser** | Same CORS wall as the website | Same as website: no direct portal fetch | A Trusted Web Activity that is only a UI over a native HTTP stack is an Android app, not a PWA. Offer PDF upload, or hand off to the extension / native app. |
+1. **Combine-then-date-split.** The owner wants one combined set of all chain surveys and villages, count first, then date-split so each download is below 180. An earlier internal draft had suggested one REST call per village to avoid a 206-row overflow. We now treat that as wrong for the main path. Do you agree with combine + date-split as the primary design? Any case where per-village calls should still be used (for example if the REST API rejects mixed `surVillageId` in one `frmECSurveyBeans` array)?
 
-**Recommended delivery order after the desktop REST client is proven:** Chrome extension (covers browser users without pretending a PWA can cross-origin the portal), then Play Store, then App Store. The website and PWA remain the scrutiny UI and report surface.
+2. **Count-first on REST.** We have not found a count-only REST endpoint. A successful `surveyWise` returns a PDF whose footer has the count; overflow may be `1000002` with no PDF and no count. Is the working idea in §4.3 (try full period → use footer count, or bisect on `1000002`) acceptable, or should we spend a short, approved static/live pass to look for a count API before wiring Engine B?
 
-If two installs run on the same public IP (for example a user's phone and their PC), they may still share an IP-level cap. That is acceptable; it is still far better than every customer sharing one cloud IP and one UUID.
+3. **The 180 cap.** Code today uses 190, with a split target of 160. The owner now says keep each download **below 180**. We propose: download only when count ≤ 179; split when count ≥ 180; keep a split *target* around 160 so slices are not tight against the cap. Please confirm or adjust those numbers.
 
----
+4. **Website fallback when count ≥ 180.** Website print ignores date windows, so it cannot be the overflow valve. Do you accept the policy in §4.4 (website print only when REST is down *and* the count is already below 180)?
 
-## 9. Daily-limit budget
+5. **Multi-village REST payload.** The dry run sent two survey rows for **one** village. The official beans each have their own `surVillageId`. Should the first live wiring attempt a single `surveyWise` with beans for every chain village, and only change shape if the server rejects it? Any safer payload pattern you have seen on similar government APIs?
 
-- Honour official code `1015` as a hard stop for that install for the IST day.
-- Keep the device-local hit ledger (IST day). Combo loaders and EC posts all count.
-- The earlier self-imposed ~100 website-request budget can stay as a safety ceiling until we have evidence of the official 1015 threshold. **Do not probe the official cap.**
-- REST should usually stay well under that ceiling: for 1579/2021, a healthy run is on the order of 3 combo calls + 2 survey-wise calls (+ optional ward-block), not a stack of captcha sessions.
-- When `1015` fires, tell the user clearly, stop, and resume the next IST day. Do not silently switch UUID.
+6. **DeviceUUID format and stability.** Per-install, stable, never shared, never rotated to evade `1015`, never logged. Should we mimic a UUID4 / Capacitor-style id, or does the server likely accept any non-empty opaque string? Any other header the public app sent that we should treat as mandatory beyond User-Agent and `deviceUUID`?
 
----
+7. **Website / PWA.** We will not put a server-side portal proxy in front of TNREGINET. Extension + native apps do the fetch; the website accepts upload or hand-off. Is that the right product split, and is “extension second, stores third” the right order after desktop Python?
 
-## 10. MailEC overflow — product choice
+8. **MailEC.** Date-split first; MailEC only to the end user’s own email; ingest on upload. Any extra consent, retention, or failure-handling we should add?
 
-The official app, when `serviceStatus === 1000002`, asks for a name and email and posts `ECViewRest/MailEC`. The EC is mailed to that address instead of returning an on-screen PDF.
+9. **`getDocument` HTTP 500.** Leave Engine A deed download on the website path until a later approved dry run. Agree?
 
-**Product rules:**
+10. **TSLR / ward-block.** Keep it as an optional second REST call using only verbatim remark values, after the combined survey-wise EC, not mixed into the survey-wise beans. Agree?
 
-1. **First, avoid MailEC.** Search one village at a time. If a village still overflows, date-split (REST honours the window) until a PDF comes back.
-2. **Do not mail every overflow to a company inbox.** That mixes customer title records and is the wrong recipient.
-3. If a slice still returns `1000002` after a reasonable date-split: ask **that user** for their name and email, send MailEC in their name, and ingest the official PDF when they upload it (or attach it from their mailbox). Be explicit that the government office, not us, will send the file.
-4. Do not call MailEC in the first desktop wiring until the per-village + date-split path has been tried on the standing case.
+11. **Engine A horizon and depth.** The owner’s rule is “follow each PR until the oldest deed.” Code already does that, with a 1975 horizon and a depth cap of 6. Should we keep those safety stops, or follow citations older than 1975 when they are explicitly named? (Existing EC coverage policy also says a 30–35 year EC is enough unless Engine A actually found an older parent.)
+
+12. **Risks and ToS.** Anything in this plan you would not ship, or would ship only behind a lawyer review? Anything we should measure on the first live combined run besides 42 vs 206 and date-window honouring?
+
+13. **Any better suggestion** we have not listed — including a different main/fallback split, a different overflow strategy, or a phased rollout we should adopt before writing code.
 
 ---
 
-## 11. Security
+## 7. Standing constraints for anyone implementing after approval
 
-- Never log, commit, or paste `deviceUUID`, cookies, JWTs, captcha values, or raw unsanitized HARs.
-- Gitignore the local UUID file, APK, JADX output, and dry-run PDFs (already the rule under `captures/`).
-- TLS verification stays on. No certificate pinning bypass, no HTTP Toolkit, no Frida.
-- No TNREGINET login collection.
-- Server-side parse is allowed only for PDFs and metadata the device already holds.
-- Redact identifiers in support logs.
-
----
-
-## 12. Legal / ToS caution (not legal advice)
-
-TNREGINET is a government portal. This plan uses the **same public REST endpoints** as the official public Android app, from the **user's device**, without a captcha and without login, because that is how the official public EC flow is built. It is still not a legal clearance.
-
-A lawyer should review the current portal terms and app-store / extension rules before a Play Store, App Store, or Chrome Web Store release. Until then: no data-centre farming, no shared UUID, no UUID rotation to evade 1015, no server-side portal traffic for customers.
+- No live portal calls without an explicit go. There is a practical daily hit limit.
+- Credentials, captcha values, cookies, tokens, and `deviceUUID` values are never pasted in chat, docs, logs, or commits.
+- Fine-tune the existing engines; do not rebuild from scratch.
+- No force-push. Docs and code land on `D:\ai_legal_clean`, then commit and push.
+- Engine A stays deterministic Python. Any later AI reviewer sits on top of Engine B, not inside Engine A.
 
 ---
 
-## 13. Rollout (only after this plan is approved)
+## Appendix A — REST dry-run standing-case values (already confirmed live)
 
-1. **Desktop REST client in Engine B**, behind a clear "REST primary / website fallback" switch, consuming only the Engine A envelope. Tests use recorded fixtures; no live portal calls until an explicit go.
-2. **One approved live confirmation** for 1579/2021: both Engine A villages, end date yesterday, merge and dedupe, report 42 vs the second village vs the old 206. Optional TSLR ward-block after that. Still no `getDocument` dependency.
-3. If counts and PDFs look right, make REST the default main route on the desktop pipeline; keep website fallback.
-4. Re-check `getDocument` in a later, approved dry run; only then consider moving deed PDF download off the website path.
-5. Extract a small portable HTTP contract (URLs, headers, body, result codes) for the Chrome extension, then Android, then iOS.
-6. Website / PWA: UI + PDF upload + hand-off to extension or native app. No backend portal proxy.
-7. Timing: report "time until EC is ready" in chat / run logs only, not on the front end, as already agreed.
+For reviewers only; future code must still resolve ids from combo loaders, not hard-code them as the only path.
 
----
+- Trichy district `optionValue`: `20034`
+- Trichy Joint 1 `optionValue`: `20445:1` → REST `sroId` `20445`
+- `Ward -AG (K.Abishekapuram)` `optionValue`: `700545855`
+- `K-Abishekapuram` is present on the same `loadVillage` list (exact label). `K.Abishekapuram` was a website spelling and was **not** listed as a bare REST dropdown option in the dry run. `WARD - AA` and `WARD -AK` were listed and must **not** be used unless a deed in the chain actually names them.
 
-## 14. Out of scope for the first wiring
+## Appendix B — Pointers
 
-- Engine C opinion changes, except that it still requires a certified EC.
-- Engine B AI reviewer (already parked as a later layer on top of deterministic Engine B).
-- Switching deed PDF download to REST before `getDocument` is fixed.
-- Official IGR API email / helpdesk (offered earlier, not chosen).
-- Any intercept, decrypt, or pinning bypass.
-
----
-
-## 15. Approval needed before code
-
-Please confirm this plan, especially:
-
-- Per-village REST calls (not one combined 206-row call) for the two Engine A villages only.
-- Per-install stable `deviceUUID`, never a shared server id, never rotated to evade the cap.
-- Website / PWA do not call the portal themselves; extension and native apps do.
-- MailEC only to the user's own email, and only after date-split fails.
-- First live follow-up after wiring tests: search `K-Abishekapuram` as well as Ward AG, then put REST in as the main route.
+- Investigation log: `docs/logs/2026-11-30_ec_portal_investigation.md`, especially §§31–32 (website print vs date window), §38 (static REST contract), §39 (live dry run), and §40 (earlier internal plan, now superseded by this briefing where they differ).
+- Prior device / CORS matrix: `docs/DESIGN_DEVICE_SESSION_EC.md` §3 (still valid for who can call the portal; captcha becomes fallback-only under this plan).
+- Website EC design (count-first, 190-cap history): `docs/DESIGN_EC_FETCH_FOR_REVIEW.md`.
