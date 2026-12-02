@@ -3820,3 +3820,19 @@ The official public EC path works from the PC without a captcha:
    list-item-plus-`langId` attempt returned HTTP 500.
 
 The website `/portal/webHP` engines were not switched in this pass.
+
+## 40. Product plan for REST as the main EC route (2 Dec 2026, 19:45 IST)
+
+Plan only. No engine code was changed, and no new live portal calls were made in this section. The owner asked (t139u) for the build plan first: use only villages and surveys from the main deed and PR deed entries, make the official-app REST path the main EC route, keep the website captcha path as fallback, and explain device identity / tokens across website, PWA, Chrome extension, Android, and iOS so customers do not share one daily limit.
+
+The plan is in `docs/DESIGN_REST_EC_PRODUCT_PLAN.md`.
+
+Engine A source for the standing case: `output/run_20261202_165728_Doc_1579_2021_Trichy_Joint_1` (16:57 IST, Asia/Calcutta). Lineage is two deeds, no missing documents.
+
+- Root 1579/2021 at Trichy Joint 1 (`20445:1`): village `Ward -AG (K.Abishekapuram)`, survey `173/2H`.
+- Parent 2776/1983 at the same SRO: village `K-Abishekapuram`, survey `173/2`.
+- Optional TSLR from the root deed remarks only: ward AG, block 0014, TS 13. Not a reason to add other Abishekapuram wards.
+
+The §39 dry run searched only Ward AG and got a 42-entry PDF. The website earlier counted 206 for both Engine A villages together. The plan is to search those two villages only (one REST call per village, all deed surveys in each call), not `WARD - AA` or `WARD -AK`.
+
+Product rules recorded in the plan: per-install stable `deviceUUID` (never logged or committed, never shared, never rotated to evade code 1015); public EC needs no JWT; portal calls stay on the user's device and IP; website and PWA cannot cross-origin the portal, so they hand off to an extension or native app or accept an uploaded official PDF; MailEC only to the user's own email after date-split fails; website `/portal/webHP` remains the fallback. Wiring waits on owner approval of that plan.
