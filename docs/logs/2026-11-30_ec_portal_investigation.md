@@ -3187,3 +3187,246 @@ through to the PDF if the app offers a download, with HTTP Toolkit
 
 No portal or app traffic was generated for this section. No commit
 contains an APK, a HAR, or a secret.
+
+## 34. Website vs app calling — desktop status, no pinning bypass (2 Dec 2026, 18:35 IST)
+
+Owner (t128u, t129u) asked only to compare how the public website and the
+official TNREGINET app call the same public EC / document data. Officials
+told the owner that companies use the app for this public check. This
+section is a status and comparison note. No Frida, no SSL unpinning, and
+no certificate-pinning bypass were used. No APK was pulled, installed, or
+committed. No live portal or app API calls were made in this pass.
+
+### 34.1 Desktop inventory (DESKTOP-CDU07D5, checked 18:29 IST)
+
+- `D:\Android` is present (SDK, JDK 17, AVD, tmp). Marker
+  `D:\Android\DO_NOT_DELETE.txt` is dated 18:22 IST. Nothing from this
+  setup was left on C:.
+- AVD `TN_API34_GAPIS` (Android 14 / API 34, Google APIs x86_64, Pixel 6
+  profile, `PlayStore.enabled = no`) was **still running** at the check:
+  `emulator.exe` started 18:19:59 IST, `qemu-system-x86_64`, `adb`
+  `emulator-5554`. Boot completed. `adb` on the emulator is root, so a
+  later HTTP Toolkit "Android device via ADB" intercept can install a
+  **system CA** on this virtual phone without Frida.
+- The official app `com.tnreginet.tnigrs` is **not** installed on the
+  emulator. `D:\Android\apps\tnreginet` is an empty folder. The only
+  system image on disk is `android-34;google_apis;x86_64` — there is
+  **no Google Play image**, so the official app cannot be installed from
+  Play Store on this AVD as it stands.
+- HTTP Toolkit is installed at `D:\tools\HTTPToolkit` (`HTTP Toolkit.exe`).
+  It was **not running** at 18:29 IST.
+- The Moto Edge 60 Pro was still visible to `adb` (`ZA2235NDT6`) with
+  `com.tnreginet.tnigrs` installed. Do not start Intercept against the
+  phone; that would put a user CA back on it.
+
+### 34.2 What the phone capture already showed (earlier today)
+
+A USB + HTTP Toolkit "Android device via ADB" session on the physical
+phone did not decrypt, and almost did not see, app traffic. The View
+list had a single HTTP Toolkit `/config` row, then no `tnreginet`
+rows after a repeat with the app force-closed and reopened. No HAR was
+saved; `captures/raw/` is still empty. That is consistent with the app
+ignoring a **user** CA (common on current Android, and possible
+pinning). It is **not** a completed app-API inventory. Plaintext
+(non-TLS) app traffic also did not appear in that View list.
+
+### 34.3 Website calling (from this repo; not from a new live session)
+
+Host: `https://tnreginet.gov.in` (also `www.tnreginet.gov.in`). All
+engine traffic goes through `/portal/webHP` with
+`requestType=ApplicationRH`, plus `/portal/SimpleCaptcha`. CSRF and a
+session cookie are required. Document and EC searches use a captcha
+(`checkCaptcha`). Published daily portal cap is "Maximum Limit of 100
+request".
+
+Document (Engine A):
+
+- Open page: `actionVal=openDocumentSearch` (`screenId=8400001`,
+  `menuCode=8400008`)
+- Search: `actionVal=searchDocPropertyDtls` (Book 1, then Book 4
+  fallback)
+- Official PDF: `actionVal=directPrintDwnLoad` (`screenId=700786`,
+  `tmpltMstID=8400004`)
+
+EC (Engine B):
+
+- Open page: `actionVal=openEncumbranceCertSearch`
+- Village prelude: `actionVal=getVillageDetails`
+- Search: `actionVal=searchDocYearWise` (or `searchWardBlockDetails`)
+- Count field: `countNoRecords`. A window is printed only when the
+  count is <= 190
+- Print: same `directPrintDwnLoad` / `700786` / `8400004` as above
+
+Proven on the website (log section 32): print ignores the search date
+window and emits the full-period criteria. Date-splitting cannot shrink
+the printed EC.
+
+No official public mobile API document was found (log section 33).
+
+### 34.4 App calling (still unknown at the wire)
+
+From the Play listing and the owner's use of the app (log section 33):
+package `com.tnreginet.tnigrs`, developer Tamilnadu Registration
+Department, public EC and document flows, owner-reported no login and
+no captcha. Play Data safety self-reports collection of device IDs and
+"data isn't encrypted"; that form is often filled in incorrectly and
+is only a reason to inspect the URL scheme in a later HAR, not proof of
+plaintext. The app's hosts, paths, count/print contract, and whether
+it shares the website's 190-record print bind or 100-request budget
+are **still unknown**.
+
+### 34.5 Allowed next capture (no Frida)
+
+Preferred path: on the **emulator only**, HTTP Toolkit "Android device
+via ADB" (system CA, no Frida option). That can only be tried after the
+official app is on a Play Store-enabled AVD (new image
+`android-34;google_apis_playstore;x86_64` under `D:\Android\Sdk`, then
+install TNREGINET from Play). If View then shows decrypted app
+requests, export a HAR to `captures/raw/` and sanitize it. If the app
+still fails or stays opaque, stop — that would mean pinning or another
+block, and we will not bypass it.
+
+Fallback: a Chrome HAR of the public website (F12, Network, Preserve
+log) plus any plaintext or already-visible app rows, compared against
+section 34.3. No APK pull for reverse-engineering.
+
+## 35. Play Store virtual phone on D, prepared for a normal capture (2 Dec 2026, 18:45 IST)
+
+No Frida, no SSL unpinning, no pinning bypass, no APK pulled, no phone intercept, no live portal calls.
+
+- Installed `system-images;android-34;google_apis_playstore;x86_64` into `D:\Android\Sdk` (sdkmanager, temp in `D:\Android\tmp`, log `D:\Android\tmp\play_image_install.log`).
+- Created AVD `TN_API34_PLAY` in `D:\Android\avd` (Pixel 6, 3 GB RAM, 8 GB data, `PlayStore.enabled=yes`). `ANDROID_USER_HOME` / `ANDROID_AVD_HOME` / `TEMP` pointed at D for the work.
+- The old non-Play AVD `TN_API34_GAPIS` was no longer running when I went to stop it. It was left in place, not deleted.
+- `TN_API34_PLAY` booted visibly at `emulator-5554` (WHPX), `com.android.vending` and `com.google.android.gms` present. Build is `user` / `release-keys`; `adb root` is refused ("adbd cannot run as root in production builds").
+- Consequence: HTTP Toolkit cannot install a SYSTEM CA on this image, only a user CA. Apps that ignore user CAs (the usual case on Android 7+), or that pin, will show no decrypted rows — the same result as on the Moto. If that happens it is a stop condition, not something to bypass.
+- HTTP Toolkit launched from `D:\tools\HTTPToolkit\HTTP Toolkit.exe`. Intercept was NOT started. The Moto is still plugged in and visible to adb (`ZA2235NDT6`); it must be unplugged (or not chosen) before Intercept.
+
+## 36. Emulator built-in packet capture (no HTTP Toolkit) — session opened (2 Dec 2026, 18:43 IST)
+
+Owner (t130u, t131u) asked to watch the official app's calling method from the
+Play Store emulator, without HTTP Toolkit. HTTP Toolkit was closed and is
+not used. No Frida, no SSL unpinning, no certificate injection, and no
+pinning bypass. No live website portal calls were made.
+
+- AVD `TN_API34_PLAY` was restarted visibly with the emulator's own
+  `-tcpdump` flag. Packet file (gitignored, not to be committed):
+  `D:\ai_legal_clean\captures\raw\tnreginet_app_20261202_184219.pcap`.
+- Host DNS was left as the default (no `-dns-server` override), so the
+  pcap will show the emulator's real DNS queries.
+- A short connectivity check (three ICMP pings to `8.8.8.8` from the
+  emulator at 18:43 IST) confirmed the pcap was writing (file grew from
+  a 24-byte header to about 15 KB). Those pings are setup traffic, not
+  app traffic, and should be ignored in the later analysis.
+- Play Store (`com.android.vending`) is present. Official TNREGINET is
+  not installed yet. Capture is running and waiting for the owner to
+  sign in to Play, install `com.tnreginet.tnigrs` from Play (developer
+  Tamilnadu Registration Department), and do the EC and document
+  searches listed in the user taps.
+- The Moto remains visible to adb if still plugged in. It is not being
+  intercepted. The pcap records only the emulator's virtual network.
+- Analysis of DNS, TLS SNI, IPs, ports, HTTP vs HTTPS, and any plaintext
+  paths will be written in a follow-up to this section after the owner
+  says the searches are done. The emulator should stay running until
+  then so the pcap is flushed completely.
+
+### 36.2 Owner said done (t133u) — passive pcap read (2 Dec 2026, 18:54 IST)
+
+The live file `D:\ai_legal_clean\captures\raw\tnreginet_app_20261202_184219.pcap`
+was checked first at 18:54:01 IST: **34,465 bytes**, last written **18:51:40
+IST**. It had been about 34,339 bytes since ~18:47, then grew by only 126
+bytes to 18:51:40, and did not grow after that even though the emulator was
+still running and the owner had already used the app. The file is gitignored
+(`captures/raw/`) and was not staged or committed. A working copy was read
+from `D:\Android\tmp\` only.
+
+Pcap timestamps in the file are 5 hours 30 minutes behind the host clock
+(a Windows emulator quirk: `mktime(gmtime())`-style). After correcting to
+Asia/Calcutta they line up with the file mtime and the boot time (first
+packet 18:43:08 IST, last packet 18:51:39 IST).
+
+**What the 131 packets actually contain (no TLS decryption):**
+
+- Interface captured: the legacy slirp network `10.0.2.15` talking to the
+  emulator DNS `10.0.2.3`, plus IPv6 link-local and mDNS. Snaplen 65536,
+  Ethernet, 34,465 bytes total, 510 seconds of *file* span but almost all
+  bytes are in the first two minutes.
+- Per minute (IST): 18:43 = 117 packets / 26,803 bytes; 18:44 = 9 / 3,608;
+  18:45 = 3 / 1,714; 18:47 = 1 / 110; 18:51 = 1 / 110. The last two packets
+  are IPv6 router advertisements only.
+- DNS (4 queries, 4 answers), all at 18:43:09 IST, all to `10.0.2.3`:
+  `connectivitycheck.gstatic.com` A/AAAA and `www.google.com` A/AAAA.
+- TLS SNI (one ClientHello, not decrypted): `www.google.com` on
+  `142.251.156.119:443`.
+- Plaintext HTTP (paths and param names only; no values): one
+  `GET /generate_204` to `connectivitycheck.gstatic.com` on
+  `142.251.150.120:80`, response `204`. No query parameters.
+- Also: repeated TCP SYNs from `10.0.2.15` to `10.0.2.3:853` (DNS-over-TLS
+  to the emulator resolver, retries, no useful payload); IPv6 ICMP and
+  mDNS (UDP 5353). A successful guest ping to `8.8.8.8` done as a write
+  check at 18:43 IST is **not** in this pcap.
+- Keyword search of DNS/SNI/Host: **no** `tnreginet`, `tnigrs`, `gov.in`,
+  `portal`, `webhp`, or `nic.in`. Public IPs seen are only the two Google
+  addresses above (plus Google A/AAAA answers that were not then contacted
+  on this interface).
+
+**Comparison with the website:** none is possible from this file. The
+website client uses `https://tnreginet.gov.in/portal/webHP` and
+`/portal/SimpleCaptcha` (log §34.3). Those hosts and paths do not appear
+here. This is not evidence that the app uses a different API; the capture
+did not see the app's traffic.
+
+**Why the app session is missing:** `-tcpdump` is attached to the legacy
+10.0.2.x user-mode (slirp) path. This AVD's guest internet goes through
+**netsim Wi-Fi** (the boot log already said "Successfully initialized
+netsim WiFi"). Play Store installed the official app at 18:50:47 IST
+(multi-megabyte download) and the app wrote a PDF at 18:53 IST, but the
+pcap barely moved and has no Play or TNREGINET hosts. The file did not
+simply fail to flush: after 18:45 IST it only recorded two 110-byte IPv6
+RAs. So the app's calling method is still unknown at the wire.
+
+**Harmless adb (no root, no APK pull), device times as shown:**
+
+- Package `com.tnreginet.tnigrs` is installed. `versionName=1.3`,
+  `versionCode=40`, `minSdk=32`, `targetSdk=36`, installer
+  `com.android.vending` (Play Store). `firstInstallTime` /
+  `lastUpdateTime` = 2026-12-02 18:50:47.
+- Requested permissions match the Play listing (INTERNET, VIBRATE,
+  ACCESS_NETWORK_STATE, READ/WRITE_EXTERNAL_STORAGE). Runtime storage
+  permission was not granted, which is why nothing landed in Download.
+- The app is a WebView / Cordova-style package (`MainActivity`;
+  `io.github.pwlin.cordova.plugins.fileopener2.FileProvider`; it has
+  interacted with `com.google.android.webview`). That is an architecture
+  clue only, not a host or path.
+- Shared storage `Download/` is empty. App-private
+  `.../Android/data/com.tnreginet.tnigrs/files/` is empty.
+  `.../cache/temp.pdf` exists, **461,319 bytes**, mtime **18:53 IST**.
+  The file was not opened or copied; name, size and time only. That
+  timestamp is after the pcap's last packet, which fits "the EC ran, but
+  not on the interface `-tcpdump` was watching".
+
+**Proposed next capture (not run in this section):** do not use HTTP
+Toolkit, Frida, a user or system CA, or any TLS decrypt. Keep the pcap
+on D and gitignored. A host-side capture of the traffic that already
+leaves `qemu-system-x86_64.exe` on Windows will see DNS and TLS SNI
+regardless of netsim vs slirp, without touching the guest:
+
+1. Unplug the Moto so the trace is only the emulator.
+2. In an elevated Command Prompt, write under D only, for example:
+   `pktmon filter add -p 53`, `pktmon filter add -p 443`, then
+   `pktmon start --capture --pkt-size 256 --file-name D:\ai_legal_clean\captures\raw\emu_host.etl`.
+   A 256-byte snapshot is enough for DNS names and TLS SNI and avoids
+   storing application payload values.
+3. Repeat the same official-app EC and document steps on `TN_API34_PLAY`.
+4. `pktmon stop`, then
+   `pktmon pcapng D:\ai_legal_clean\captures\raw\emu_host.etl -o D:\ai_legal_clean\captures\raw\emu_host.pcapng`.
+5. The same passive read as above (DNS, SNI, IPs, ports, plaintext
+   paths/param names only). If SNI shows `tnreginet.gov.in` (or another
+   host) we can compare it with `/portal/webHP`; HTTPS paths inside TLS
+   will still not be visible, and we will not decrypt them.
+
+A guest-side fallback, also not run here, would be to try to put the
+AVD's internet onto the slirp path that `-tcpdump` already records.
+That is less reliable on API 34 + netsim Wi-Fi than a host pktmon, and
+it is not required if the host trace works. No website live calls were
+made for this comparison.
+
