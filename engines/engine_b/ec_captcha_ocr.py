@@ -456,19 +456,22 @@ def _clean_mask(score, scale: int, remove_grid: bool = True, remove_strike: bool
     return cv2.morphologyEx(w, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
 
 
-def _inpaint_strike(score, scale: int):
+def _inpaint_strike(score, scale: int, want_mask: bool = False):
     """Detect the strike line, inpaint it away on the score image itself (so the glyph strokes it
-    covered are continued from their surroundings), then threshold and clean. No strike found -> plain clean."""
+    covered are continued from their surroundings), then threshold and clean. No strike found -> plain clean.
+    With ``want_mask`` returns (character mask, strike mask or None)."""
     import cv2
     base = _text_white(_otsu(score))
     base = _remove_thin_lines(_remove_grid_lines(base, scale), scale, 2, k=_odd(2 * scale + 1))
     m, found = strike_line_mask(base)
     if not found:
-        return _remove_specks(base)
+        out = _remove_specks(base)
+        return (out, None) if want_mask else out
     inp = cv2.inpaint(score, m, 3, cv2.INPAINT_TELEA)
     w = _text_white(_otsu(inp))
     w = _remove_thin_lines(_remove_grid_lines(w, scale), scale, 2, k=_odd(2 * scale + 1))
-    return _remove_specks(w)
+    out = _remove_specks(w)
+    return (out, m) if want_mask else out
 
 
 def _on_white(src, mask, grow: int = 3):
@@ -526,28 +529,29 @@ def preprocess_variants(image_bytes: bytes) -> List[Tuple[str, "np.ndarray"]]:
     ink4 = cv2.medianBlur(_ink_channel(s4), 3)
     m_ink = _clean_mask(ink3, 3, remove_strike=False)
     m_lab = _clean_mask(lab3, 3, remove_strike=False)
-    m_ink4 = _clean_mask(ink4, 4, remove_strike=False)
 
     gray3 = cv2.cvtColor(s3, cv2.COLOR_BGR2GRAY)
     flat3 = _flatten_background(cv2.medianBlur(gray3, 3))
     pad = lambda a, v: cv2.copyMakeBorder(a, 20, 20, 20, 20, cv2.BORDER_CONSTANT, value=v)
 
-    # ---- step 2: variants of the grid-free image (strike line kept / erased / inpainted)
+    # ---- step 2: variants of the grid-free image. The strike line is kept in some and inpainted in
+    # others; hard-erasing it was measured to be the worst option (it deletes the glyph under it), so it is not used.
     variants: List[Tuple[str, Any]] = []
     color_clean = pad(_on_white(s3, m_ink), (255, 255, 255))               # coloured characters on pure white
     variants.append(("gridfree_color_x3", color_clean))
     variants.append(("gridfree_gray_x3", cv2.cvtColor(pad(_on_white(flat3, m_ink), 255), cv2.COLOR_GRAY2BGR)))
     variants.append(("gridfree_ink_x3", _finish(m_ink)))
     variants.append(("gridfree_lab_x3", _finish(m_lab)))
-    for name, m in (("gridfree_ink_nostrike_x3", m_ink), ("gridfree_lab_nostrike_x3", m_lab)):
-        w = m.copy()
-        sm, found = strike_line_mask(w)
-        if found:
-            w = _remove_specks(cv2.bitwise_and(w, cv2.bitwise_not(sm)))
-        variants.append((name, _finish(w)))
+    m_ii, strike = _inpaint_strike(ink3, 3, want_mask=True)
+    variants.append(("gridfree_ink_inpaint_x3", _finish(m_ii)))
     variants.append(("gridfree_lab_inpaint_x3", _finish(_inpaint_strike(lab3, 3))))
-    variants.append(("gridfree_ink_inpaint_x3", _finish(_inpaint_strike(ink3, 3))))
-    variants.append(("gridfree_ink_x4", _finish(m_ink4)))
+    if strike is not None:
+        inp_color = cv2.inpaint(s3, strike, 3, cv2.INPAINT_TELEA)
+        variants.append(("gridfree_color_inpaint_x3", pad(_on_white(inp_color, m_ii), (255, 255, 255))))
+    else:
+        variants.append(("gridfree_color_inpaint_x3", color_clean))
+    variants.append(("gridfree_ink_inpaint_x4", _finish(_inpaint_strike(ink4, 4))))
+    variants.append(("gridfree_lab_inpaint_x4", _finish(_inpaint_strike(cv2.medianBlur(_lab_distance(s4), 3), 4))))
     _save_debug(variants, color_clean)
     return variants
 

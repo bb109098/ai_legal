@@ -290,7 +290,7 @@ def test_grid_is_removed_completely_from_every_variant():
     and no long straight horizontal/vertical run may survive in the binary variants."""
     with_grid = _variants(_png("H5N7Q", grid=True))
     no_grid = _variants(_png("H5N7Q", grid=False))
-    for name in ("gridfree_ink_x3", "gridfree_lab_x3", "gridfree_ink_nostrike_x3", "gridfree_ink_inpaint_x3"):
+    for name in ("gridfree_ink_x3", "gridfree_lab_x3", "gridfree_ink_inpaint_x3", "gridfree_lab_inpaint_x4"):
         a = with_grid[name][:, :, 0] < 128
         b = no_grid[name][:, :, 0] < 128
         diff = (a ^ b).sum() / max(1, (a | b).sum())
