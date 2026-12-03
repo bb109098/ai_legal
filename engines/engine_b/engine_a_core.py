@@ -131,6 +131,228 @@ class EngineACore:
         return None
 
     @classmethod
+    def _build_schedules_from_extracted(
+        cls,
+        extracted: Dict[str, Any],
+        sro_name: str,
+    ) -> Tuple[List[Dict[str, Any]], List[str], List[str]]:
+        """Project PDFDeterministicExtractor entry schedules into 01_portal_summary shape."""
+        entries = extracted.get("entries") or []
+        if not entries:
+            return [], [], []
+        first = entries[0] if isinstance(entries[0], dict) else {}
+        meta = extracted.get("document_metadata") or {}
+        sro_office = str(meta.get("sro_name") or sro_name or "").strip()
+        district = str(meta.get("district") or "").strip()
+
+        schedules: List[Dict[str, Any]] = []
+        village_set = set()
+        survey_set = set()
+
+        for r_idx, sc in enumerate(first.get("schedules") or [], start=1):
+            if not isinstance(sc, dict):
+                continue
+            vil_val = str(sc.get("village") or "").strip()
+            sn = sc.get("survey_number")
+            if isinstance(sn, dict):
+                sur_val = str(sn.get("raw") or "").strip()
+            else:
+                sur_val = str(sn or "").strip()
+            prop_type = str(sc.get("property_type") or "").strip()
+            plot_no = str(sc.get("plot_no") or "").strip() or cls._extract_plot_number(prop_type)
+
+            if vil_val:
+                village_set.add(vil_val)
+            if sur_val:
+                survey_set.add(sur_val)
+
+            schedules.append({
+                "schedule_index": r_idx,
+                "sr_no": str(r_idx),
+                "sro_office": sro_office,
+                "district": district,
+                "village": vil_val,
+                "survey_subdivision_raw": sur_val,
+                "survey_numbers_parsed": cls._parse_survey_string(sur_val),
+                "property_type_raw": prop_type,
+                "plot_no": plot_no,
+            })
+
+        return schedules, sorted(survey_set), sorted(village_set)
+
+    @classmethod
+    def fetch_portal_document_rest(
+        cls,
+        sro_id: str,
+        sro_name: str,
+        doc_no: str,
+        year: str,
+        book_no: str = "1",
+        run_folder: str = "",
+        log_callback=None,
+        rest_client=None,
+        request_ledger=None,
+        pdf_extractor=None,
+    ) -> Dict[str, Any]:
+        """Captcha-free official-app REST document-wise EC download (Book 1 only).
+
+        Uses ``ECRestController/getDocument`` with the form-model body. Never
+        falls back to website on daily limit ``1015`` and never probes Book 4.
+        """
+        import tempfile
+        from ec_rest_device_id import load_or_create_device_uuid
+        from ec_rest_http import (
+            KIND_DAILY_LIMIT,
+            KIND_ERROR,
+            KIND_NIL,
+            KIND_PDF,
+            KIND_UNREACHABLE,
+            RestEcClient,
+        )
+        from ec_rest_query import document_wise_body
+        from pdf_deterministic_extractor import PDFDeterministicExtractor
+
+        doc_str = str(doc_no).strip()
+        year_str = str(year).strip()
+        book_str = str(book_no or "1").strip() or "1"
+
+        result: Dict[str, Any] = {
+            "success": False,
+            "source": "TNREGINET_REST_DOCWISE",
+            "doc_no": doc_str,
+            "year": year_str,
+            "sro_id": str(sro_id).strip(),
+            "sro_name": str(sro_name).strip(),
+            "book_no": book_str,
+            "timestamp": datetime.datetime.now().isoformat(),
+            "total_records_found": 0,
+            "schedules": [],
+            "survey_numbers": [],
+            "villages": [],
+            "raw_html_saved": "",
+            "logs": [],
+            "error": None,
+            "fallback_allowed": False,
+        }
+
+        def _log(msg: str):
+            result["logs"].append(msg)
+            if log_callback:
+                log_callback(msg)
+            print(msg)
+
+        if cls.DAILY_LIMIT_HIT:
+            _log(f"[!] PORTAL_DAILY_LIMIT already reached in this run; not querying Doc {doc_str}/{year_str}.")
+            result["error"] = "PORTAL_DAILY_LIMIT"
+            result["daily_limit"] = True
+            return result
+
+        if book_str != "1":
+            _log(f"[-] REST document-wise download supports Book 1 only (requested Book {book_str}).")
+            result["error"] = "REST_BOOK1_ONLY"
+            return result
+
+        if request_ledger is not None:
+            try:
+                request_ledger.record("rest_docwise", f"{doc_str}/{year_str}")
+            except Exception as exc:
+                cls.mark_daily_limit()
+                _log(f"[!] PORTAL_DAILY_LIMIT: device daily budget reached ({exc}).")
+                result["error"] = "PORTAL_DAILY_LIMIT"
+                result["daily_limit"] = True
+                return result
+
+        _log(f"[*] Querying TNREGINET REST getDocument (Book 1) for Doc {doc_str}/{year_str} at '{sro_name}' ({sro_id})...")
+
+        try:
+            body = document_wise_body(
+                sro_id=sro_id,
+                doc_no=doc_str,
+                reg_year=year_str,
+                doc_type_id="1",
+                lang_id=1,
+                is_pr_doc_wise=False,
+            )
+            client = rest_client
+            if client is None:
+                device_uuid = load_or_create_device_uuid()
+                client = RestEcClient(device_uuid=device_uuid)
+
+            resp = client.get_document(body)
+        except Exception as exc:
+            _log(f"[!] REST document-wise call failed: {exc}")
+            result["error"] = f"REST_EXCEPTION: {exc}"
+            result["fallback_allowed"] = True
+            return result
+
+        if resp.kind == KIND_DAILY_LIMIT:
+            cls.mark_daily_limit()
+            _log("[!] PORTAL_DAILY_LIMIT (REST 1015): stopping portal calls for this run; no website fallback.")
+            result["error"] = "PORTAL_DAILY_LIMIT"
+            result["daily_limit"] = True
+            result["fallback_allowed"] = False
+            return result
+
+        if resp.kind == KIND_NIL:
+            _log(f"[-] TNREGINET REST reported no records for Book 1 Doc {doc_str}/{year_str} at '{sro_name}'.")
+            result["error"] = "NO_RECORDS_FOUND"
+            result["fallback_allowed"] = False
+            return result
+
+        if resp.kind != KIND_PDF or not resp.pdf_bytes or not resp.pdf_bytes.startswith(b"%PDF"):
+            _log(f"[-] REST document-wise returned {resp.kind} (status={resp.status_code}): {resp.message}")
+            result["error"] = f"REST_{str(resp.kind).upper()}"
+            result["fallback_allowed"] = resp.kind in (KIND_UNREACHABLE, KIND_ERROR)
+            return result
+
+        tmp_path = ""
+        extract_fn = pdf_extractor or PDFDeterministicExtractor.extract_from_pdf
+        try:
+            fd, tmp_path = tempfile.mkstemp(prefix=f"rest_doc_{doc_str}_{year_str}_", suffix=".pdf")
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(resp.pdf_bytes)
+            extracted = extract_fn(tmp_path)
+        except Exception as exc:
+            _log(f"[!] Failed to extract REST document-wise PDF: {exc}")
+            result["error"] = f"REST_PDF_EXTRACT_ERROR: {exc}"
+            result["fallback_allowed"] = True
+            return result
+        finally:
+            if tmp_path and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+        entries = (extracted or {}).get("entries") or []
+        if not (extracted or {}).get("success") or not entries:
+            _log("[-] REST document-wise PDF contained 0 parsed entries.")
+            result["error"] = "REST_PDF_NO_ENTRIES"
+            result["fallback_allowed"] = True
+            return result
+
+        schedules, survey_numbers, villages = cls._build_schedules_from_extracted(extracted, sro_name)
+        result["success"] = True
+        result["schedules"] = schedules
+        result["survey_numbers"] = survey_numbers
+        result["villages"] = villages
+        result["total_records_found"] = max(len(schedules), len(entries))
+
+        if run_folder:
+            os.makedirs(run_folder, exist_ok=True)
+            pdf_save_path = os.path.join(run_folder, f"Deed_{doc_str}_{year_str}.pdf")
+            with open(pdf_save_path, "wb") as f:
+                f.write(resp.pdf_bytes)
+            result["official_pdf_saved"] = pdf_save_path
+            _log(f"[+] REST document-wise PDF saved: {pdf_save_path} ({len(resp.pdf_bytes)} bytes)")
+
+        _log(
+            f"[+] REST extracted {len(schedules)} schedule(s), "
+            f"{len(survey_numbers)} survey number(s), {len(villages)} village(s)."
+        )
+        return result
+
+    @classmethod
     def fetch_portal_document(
         cls,
         sro_id: str,
@@ -139,12 +361,47 @@ class EngineACore:
         year: str,
         book_no: str = "1",
         run_folder: str = "",
-        log_callback=None
+        log_callback=None,
+        doc_route: Optional[str] = None,
+        rest_client=None,
+        fallback_to_website: bool = True,
+        request_ledger=None,
+        pdf_extractor=None,
     ) -> Dict[str, Any]:
         """
-        Executes live query against TNREGINET searchDocPropertyDtls.
-        Returns parsed results and saves raw government HTML.
+        Executes live query against TNREGINET document-wise search.
+        When ``doc_route`` resolves to ``rest`` (via argument, ``AI_LEGAL_DOC_ROUTE=rest``,
+        or ``AI_LEGAL_REST_DOCWISE=1``), tries captcha-free REST ``getDocument`` (Book 1 only)
+        first, falling back to website+captcha only when REST is unreachable/erroring and
+        never on daily limit ``1015`` or genuine nil.
         """
+        from ec_constants import DOC_ROUTE_REST, normalize_doc_route
+
+        route = DOC_ROUTE_REST if rest_client is not None else normalize_doc_route(doc_route)
+        if route == DOC_ROUTE_REST:
+            rest_res = cls.fetch_portal_document_rest(
+                sro_id=sro_id,
+                sro_name=sro_name,
+                doc_no=doc_no,
+                year=year,
+                book_no=book_no,
+                run_folder=run_folder,
+                log_callback=log_callback,
+                rest_client=rest_client,
+                request_ledger=request_ledger,
+                pdf_extractor=pdf_extractor,
+            )
+            if (
+                rest_res.get("success")
+                or rest_res.get("daily_limit")
+                or rest_res.get("error") in ("PORTAL_DAILY_LIMIT", "NO_RECORDS_FOUND", "REST_BOOK1_ONLY")
+                or not fallback_to_website
+                or not rest_res.get("fallback_allowed")
+            ):
+                return rest_res
+            if log_callback:
+                log_callback("[!] REST document-wise unavailable; falling back to website+captcha path.")
+
         result = {
             "success": False,
             "source": "TNREGINET_LIVE_PORTAL",

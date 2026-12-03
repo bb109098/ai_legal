@@ -191,3 +191,31 @@ def normalize_ec_route(value: str | None) -> str:
         return EC_ROUTE_REST
     return EC_ROUTE_DEFAULT
 
+
+# ---------------------------------------------------------------------------
+# Engine A document-wise route: default website until a live REST run is approved
+# ---------------------------------------------------------------------------
+DOC_ROUTE_REST = "rest"
+DOC_ROUTE_WEBSITE = "website"
+DOC_ROUTE_DEFAULT = DOC_ROUTE_WEBSITE
+ENV_DOC_ROUTE = "AI_LEGAL_DOC_ROUTE"
+ENV_REST_DOCWISE = "AI_LEGAL_REST_DOCWISE"
+
+
+def normalize_doc_route(value: str | None = None) -> str:
+    text = (value or "").strip().lower()
+    if text in ("", "default", "auto"):
+        import os
+        env = os.environ.get(ENV_DOC_ROUTE, "").strip().lower()
+        if env:
+            text = env
+        elif os.environ.get(ENV_REST_DOCWISE, "").strip().lower() in ("1", "true", "yes", "on"):
+            return DOC_ROUTE_REST
+        else:
+            text = DOC_ROUTE_DEFAULT
+    if text in ("rest", "app", "official-app", "official_app"):
+        return DOC_ROUTE_REST
+    if text in ("web", "website", "portal", "captcha"):
+        return DOC_ROUTE_WEBSITE
+    return DOC_ROUTE_DEFAULT
+
