@@ -494,7 +494,11 @@ class TitleScrutinyEngine:
 
     @classmethod
     def scrutinize_run(cls, run_dir: str, target_plot: Optional[str] = None, log_callback=None,
-                       target_flat: Optional[str] = None, target_door: Optional[str] = None) -> Dict[str, Any]:
+                       target_flat: Optional[str] = None, target_door: Optional[str] = None,
+                       revenue_files: Optional[List[Any]] = None,
+                       revenue_records: Optional[List[Dict[str, Any]]] = None,
+                       revenue_overrides: Optional[Dict[str, Any]] = None,
+                       allow_commercial_basemap_embed: bool = False) -> Dict[str, Any]:
         """
         Executes full legal scrutiny on a completed run directory.
 
@@ -1708,6 +1712,107 @@ class TitleScrutinyEngine:
         # The verdict is then passed through the tree integrity gate, so a failed self-check or
         # an unexplained record can never sit under a clean headline.
         audit_ref = report_data["title_scrutiny_audit"]
+
+        # PHASE 4B (Engine R — Offline Deterministic Revenue & Cadastral Verification):
+        # Runs strictly offline whenever local revenue files/records exist (passed via CLI/API
+        # or placed under <run_dir>/revenue_records/). Never touches the network.
+        # Verdict precedence is strictly monotonic: revenue findings can ONLY escalate or
+        # preserve overall_title_risk, NEVER soften an earlier deed-chain or EC verdict.
+        rev_inputs_files: List[Tuple[str, str]] = []
+        for item in (revenue_files or []):
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                rev_inputs_files.append((str(item[0]), str(item[1])))
+            elif isinstance(item, str) and item.strip():
+                rev_inputs_files.append((item.strip(), ""))
+        rev_folder = os.path.join(run_dir, "revenue_records")
+        if os.path.isdir(rev_folder):
+            for fname in sorted(os.listdir(rev_folder)):
+                fpath = os.path.join(rev_folder, fname)
+                if os.path.isfile(fpath) and os.path.splitext(fname)[1].lower() in (".json", ".pdf", ".txt"):
+                    if not any(os.path.abspath(p) == os.path.abspath(fpath) for p, _ in rev_inputs_files):
+                        rev_inputs_files.append((fpath, ""))
+
+        if rev_inputs_files or revenue_records or revenue_overrides:
+            log("\n[PHASE 4B] Engine R — Deterministic TN Revenue & Cadastral Verification (offline)...")
+            _eng_r_dir = os.path.join(os.path.dirname(_HERE), "engine_r")
+            if _eng_r_dir not in sys.path:
+                sys.path.insert(0, _eng_r_dir)
+            from revenue_identity_resolver import resolve_revenue_identity  # noqa: E402
+            from patta_document_parser import parse_revenue_file, normalize_revenue_record  # noqa: E402
+            from revenue_crosscheck_engine import (  # noqa: E402
+                verify_revenue_records,
+                apply_revenue_risk_escalation,
+                write_revenue_verification_log,
+            )
+
+            rev_identity = resolve_revenue_identity(
+                target_property=audit_ref["target_property"],
+                root_entry=root_entry,
+                all_deed_extractions=all_deed_extractions,
+                overrides=revenue_overrides,
+            )
+            parsed_rev_records: List[Dict[str, Any]] = []
+            for fpath, rhint in rev_inputs_files:
+                parsed_rev_records.extend(parse_revenue_file(fpath, record_type_hint=rhint))
+            for raw_rec in (revenue_records or []):
+                if isinstance(raw_rec, dict):
+                    parsed_rev_records.append(normalize_revenue_record(raw_rec))
+
+            # Build current owners + prior chain parties for 5-way Pattadar reconciliation
+            rev_current_owners = list(T.party_names(root_entry, "claimants"))
+            rev_prior_parties: List[Dict[str, str]] = []
+            for c_doc_id in full_title_chain:
+                if c_doc_id == target_doc_id:
+                    # Vendors (executants) on the target deed are immediate prior owners
+                    for nm in T.party_names(root_entry, "executants"):
+                        rev_prior_parties.append({"name": nm, "document_id": target_doc_id, "role": "target_executant"})
+                    continue
+                c_tx = tx_lookup.get(c_doc_id)
+                if not c_tx:
+                    continue
+                for role_key in ("claimants", "executants"):
+                    for nm in T.party_names(c_tx, role_key):
+                        rev_prior_parties.append({"name": nm, "document_id": c_doc_id, "role": role_key[:-1]})
+
+            # Immediate parent deed extent (for layout plot mother-survey corroboration)
+            parent_deed_ext: Optional[float] = None
+            for c_doc_id in full_title_chain:
+                if c_doc_id != target_doc_id and c_doc_id in tx_lookup:
+                    p_scheds = tx_lookup[c_doc_id].get("schedules") or []
+                    if p_scheds:
+                        p_val = cls.normalize_extent_to_sqft(p_scheds[0].get("extent"))
+                        if p_val and p_val > 0:
+                            parent_deed_ext = p_val
+                            break
+
+            rev_result = verify_revenue_records(
+                identity_profile=rev_identity,
+                revenue_records=parsed_rev_records,
+                deed_extent_sqft=target_extent_sqft if target_extent_sqft and target_extent_sqft > 0 else None,
+                deed_extent_kind=str(target_fp.get("extent_kind") or "UNKNOWN"),
+                current_owner_names=rev_current_owners,
+                prior_chain_parties=rev_prior_parties,
+                parent_deed_extent_sqft=parent_deed_ext,
+                allow_commercial_basemap_embed=allow_commercial_basemap_embed,
+            )
+            apply_revenue_risk_escalation(audit_ref, rev_result)
+
+            rev_log_path = os.path.join(run_dir, "revenue_verification_log.json")
+            rev_log_payload = write_revenue_verification_log(
+                rev_log_path,
+                rev_result,
+                run_label=os.path.basename(os.path.abspath(run_dir)),
+            )
+            rev_result["log_file"] = os.path.basename(rev_log_path)
+            rev_result["log_run_count"] = rev_log_payload["run_count"]
+            audit_ref["revenue_verification"] = rev_result
+            log(
+                f"  [✓] Engine R -> {rev_log_path} "
+                f"(gate={rev_result['overall_identity_gate']}, "
+                f"confirmed={rev_result['records_confirmed_count']}/{rev_result['records_evaluated_count']}, "
+                f"risk={audit_ref['overall_title_risk']})"
+            )
+
         title_tree: Optional[Dict[str, Any]] = None
         tree_failure: Optional[str] = None
         try:

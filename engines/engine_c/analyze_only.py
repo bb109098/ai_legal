@@ -42,6 +42,9 @@ def run_analyze_only(
     ec_windows: Sequence[Dict[str, Any]] = (),
     sro_name: str = "",
     refresh_ledger: bool = False,
+    revenue_files: Sequence[Any] = (),
+    revenue_overrides: Optional[Dict[str, Any]] = None,
+    allow_commercial_basemap_embed: bool = False,
     log_callback: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     log = log_callback or print
@@ -84,7 +87,10 @@ def run_analyze_only(
 
         report = TitleScrutinyEngine.scrutinize_run(
             run_dir=run_dir, target_plot=plot, log_callback=log,
-            target_flat=flat, target_door=door)
+            target_flat=flat, target_door=door,
+            revenue_files=list(revenue_files) if revenue_files else None,
+            revenue_overrides=revenue_overrides,
+            allow_commercial_basemap_embed=allow_commercial_basemap_embed)
         bundle = publish_scrutiny_bundle(run_dir, log)
 
     return {

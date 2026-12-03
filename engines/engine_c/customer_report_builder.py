@@ -855,6 +855,177 @@ def _render_customer_flowchart_svg(tree: Dict[str, Any], target_doc: str) -> str
 # ----------------------------------------------------------------------------------------
 # main HTML renderer
 # ----------------------------------------------------------------------------------------
+def _build_revenue_section_html(audit: Dict[str, Any], sec_num: int) -> str:
+    """Build the customer-facing Revenue & Cadastral Records Verification section.
+
+    Hard Identity Gate: asserts revenue facts ONLY when ``customer_display_allowed`` is
+    True (``CONFIRMED_EXACT`` or ``CONFIRMED_PARENT_SURVEY``). Any unconfirmed or
+    unresolved lookup renders strictly as a plain-English recommendation for manual
+    verification — zero unconfirmed facts and zero internal enum/filename leakage.
+    """
+    rev = audit.get("revenue_verification")
+    if not isinstance(rev, dict):
+        return ""
+
+    if not rev.get("customer_display_allowed"):
+        return (
+            "<section class='rpt-sec'>"
+            f"<h2>{sec_num}. Revenue &amp; Cadastral Records Verification</h2>"
+            "<p class='prose'>Automated verification of Tamil Nadu revenue records "
+            "(Patta, Chitta, TSLR Extract, and A-Register) could not be conclusively confirmed "
+            "for this parcel. Manual verification of the revenue records and Field Measurement Book "
+            "(FMB) / Town Survey Sketch at the jurisdictional Taluk Office or Tamil Nilam portal "
+            "is required before completing any transaction.</p>"
+            "</section>"
+        )
+
+    primary = rev.get("primary_evaluation") or {}
+    rec = primary.get("record") or {}
+    gate = primary.get("identity_gate") or {}
+    ext_chk = primary.get("extent_check") or {}
+    pat_chk = primary.get("pattadar_check") or {}
+    cls_chk = primary.get("classification_check") or {}
+    vis = primary.get("cadastral_visual") or {}
+
+    is_parent = gate.get("status") == "CONFIRMED_PARENT_SURVEY"
+    scope_label = (
+        "Mother / Parent Survey Record (individual plot sub-division Patta not yet issued)"
+        if is_parent else "Exact Parcel Sub-division Record"
+    )
+
+    regime_labels = {
+        "URBAN_TSLR": "Urban Town Survey Land Register (TSLR)",
+        "RURAL_RYOTWARI": "Rural Patta / Chitta (Ryotwari)",
+        "GRAMA_NATHAM": "Grama Natham House-Site Settlement",
+        "TRANSITIONAL_SEMI_URBAN": "Transitional Semi-Urban Revenue Record",
+    }
+    regime_str = regime_labels.get(str(rec.get("tenure_regime") or ""), "Tamil Nadu Revenue Record")
+
+    loc = rec.get("location") or {}
+    loc_str = ", ".join(
+        _clean(x) for x in (loc.get("village_or_town"), loc.get("taluk"), loc.get("revenue_district")) if _clean(x)
+    ) or "As per revenue register"
+
+    tslr = rec.get("urban_tslr") or {}
+    rural = rec.get("rural_or_natham") or {}
+    if tslr.get("ts_no"):
+        surv_str = (
+            f"Ward {tslr.get('ward') or ''}, Block {tslr.get('block') or ''}, "
+            f"T.S. No. {tslr.get('ts_no')}"
+            + (f"/{tslr['ts_subdivision']}" if tslr.get("ts_subdivision") else "")
+        )
+        old_list = [str(x) for x in (rec.get("old_survey_numbers") or []) if x]
+        if old_list:
+            surv_str += f" (Correlated Old S.F. No. {', '.join(old_list)})"
+    else:
+        surv_str = f"S.F. No. {rural.get('survey_no') or ''}" + (
+            f"/{rural['subdivision_no']}" if rural.get("subdivision_no") else ""
+        )
+
+    pattadars = [_clean(p) for p in (pat_chk.get("pattadars_verbatim") or rec.get("pattadars") or []) if _clean(p)]
+    pattadar_str = ", ".join(pattadars) if pattadars else "Not stated in revenue record"
+
+    cls_str = _clean(cls_chk.get("land_classification") or cls_chk.get("poramboke_status") or "") or "As per revenue register"
+
+    # Plain-English ownership / mutation reconciliation summary (zero internal enum strings)
+    pat_st = pat_chk.get("status")
+    prior_docs = ", ".join(str(d) for d in (pat_chk.get("matched_prior_doc_ids") or []) if d)
+    if pat_st == "GOVT_OR_RESTRICTED_HOLDING_ALERT":
+        owner_status_prose = (
+            "Adverse alert: the confirmed revenue record indicates Government, Poramboke, "
+            "waterbody, or restricted tenure. Private marketable title is not established."
+        )
+    elif pat_st == "MATCHES_CURRENT_OWNER":
+        owner_status_prose = "Registered holder in the revenue record matches the current registered owner."
+    elif pat_st == "MATCHES_CURRENT_OWNER_JOINT":
+        owner_status_prose = (
+            "Current registered owner appears as a joint holder in the mother survey / joint holding; "
+            "separate sub-division Patta / TSLR Extract may be obtained for exclusive demarcation."
+        )
+    elif pat_st == "MATCHES_CURRENT_OWNER_JOINT_WITH_UNEXPLAINED_COPATTADAR":
+        owner_status_prose = (
+            "Current registered owner is recorded jointly with another holder not appearing in the "
+            "verified title chain; clarification and sub-division Patta are required."
+        )
+    elif pat_st == "MATCHES_PRIOR_CHAIN_OWNER":
+        owner_status_prose = (
+            "Revenue record continues in the name of a predecessor owner in the verified chain of title"
+            + (f" (Document No. {_fmt_doc_prose(prior_docs)})" if prior_docs else "")
+            + "; revenue mutation (Patta / TSLR transfer) into the current owner's name is pending."
+        )
+    elif pat_st == "PRIOR_OWNER_JOINT_WITH_UNEXPLAINED_COPATTADAR":
+        owner_status_prose = (
+            "Revenue record stands in a predecessor owner's name jointly with an unrelated holder; "
+            "clarification and Patta / TSLR mutation are required."
+        )
+    elif pat_st == "STRANGER_NAME_MISMATCH_ALERT":
+        owner_status_prose = (
+            "Mismatch alert: the registered holder on this confirmed revenue record does not match "
+            "the current owner or any predecessor in the verified title chain. Verification of Patta "
+            "Transfer Orders and UDR A-Register at the Taluk Office is required."
+        )
+    else:
+        owner_status_prose = "Registered holder particulars require verification at the Taluk Office."
+
+    # Extent comparison prose
+    rev_sqft = ext_chk.get("revenue_extent_sqft")
+    deed_sqft = ext_chk.get("deed_extent_sqft")
+    ext_prose = _clean(ext_chk.get("explanation") or "")
+    if rev_sqft and deed_sqft:
+        extent_cell = f"{rev_sqft:,.2f} sq.ft in revenue record vs {deed_sqft:,.2f} sq.ft in deed. {ext_prose}"
+    elif rev_sqft:
+        extent_cell = f"{rev_sqft:,.2f} sq.ft in revenue record. {ext_prose}"
+    else:
+        extent_cell = ext_prose or "Extent not stated in revenue record."
+
+    rows = [
+        ("Verification Level", scope_label),
+        ("Revenue Register", regime_str),
+        ("Revenue Location", loc_str),
+        ("Survey / Town Survey Reference", surv_str),
+    ]
+    if rec.get("patta_no"):
+        rows.append(("Patta / TSLR Number", _clean(rec["patta_no"])))
+    rows.extend([
+        ("Registered Holder(s) on Revenue Record", pattadar_str),
+        ("Land Classification", cls_str),
+        ("Extent Comparison", extent_cell),
+        ("Mutation &amp; Ownership Reconciliation", owner_status_prose),
+    ])
+
+    table_html = (
+        "<table class='spec-table'><tbody>"
+        + "".join(f"<tr><th>{k}</th><td>{_esc(v)}</td></tr>" for k, v in rows)
+        + "</tbody></table>"
+    )
+
+    banner_html = ""
+    if pat_st == "GOVT_OR_RESTRICTED_HOLDING_ALERT":
+        banner_html = (
+            "<div class='enc-item'><p class='prose'><strong>Critical Revenue Alert:</strong> "
+            f"{_esc(owner_status_prose)}</p></div>"
+        )
+    elif is_parent:
+        banner_html = (
+            "<p class='prose muted-prose'><em>Note: The revenue record verified below pertains to the "
+            "mother / parent survey holding rather than an individually sub-divided plot Patta.</em></p>"
+        )
+
+    visual_html = ""
+    if vis.get("render_allowed") and vis.get("svg_markup"):
+        visual_html = (
+            "<h3 class='subhead'>Indicative Cadastral Boundary Diagram</h3>"
+            f"<div class='flow-wrap'>{vis['svg_markup']}</div>"
+        )
+
+    return (
+        "<section class='rpt-sec'>"
+        f"<h2>{sec_num}. Revenue &amp; Cadastral Records Verification</h2>"
+        f"{banner_html}{table_html}{visual_html}"
+        "</section>"
+    )
+
+
 def render_customer_scrutiny_report_html(
     report: Dict[str, Any],
     title_tree: Optional[Dict[str, Any]] = None,
@@ -1023,22 +1194,29 @@ def render_customer_scrutiny_report_html(
             + "".join(f"<p class='prose muted-prose'>{_esc(p)}</p>" for p in discharged_paras)
         )
 
-    # Section 5 & 6: Observations and Recommendations/Requisitions
+    # Optional Section 5: Revenue & Cadastral Records Verification (Engine R)
+    has_revenue = isinstance(audit.get("revenue_verification"), dict)
+    rev_section = _build_revenue_section_html(audit, 5) if has_revenue else ""
+    obs_num = 6 if has_revenue else 5
+    req_num = 7 if has_revenue else 6
+    flow_num = 8 if has_revenue else 7
+
+    # Observations and Recommendations/Requisitions
     observations, requisitions = _build_observations_and_requisitions(audit, tree, nodes_by_id, target_doc, raw_sro)
     obs_html = "<ul class='bullet-list'>" + "".join(f"<li>{_esc(o)}</li>" for o in observations) + "</ul>"
     req_html = "<ol class='req-list'>" + "".join(f"<li>{_esc(r)}</li>" for r in requisitions) + "</ol>"
 
-    # Section 7: Customer-safe inline SVG flow chart
+    # Customer-safe inline SVG flow chart
     flow_svg_html = _render_customer_flowchart_svg(tree, target_doc) if nodes_list else ""
     flow_section = (
         "<section class='rpt-sec'>"
-        "<h2>7. Title &amp; Encumbrance Flow Chart</h2>"
+        f"<h2>{flow_num}. Title &amp; Encumbrance Flow Chart</h2>"
         "<p class='prose muted-prose'>Visual summary of the ownership transfers and encumbrances described above.</p>"
         + flow_svg_html
         + "</section>"
     ) if flow_svg_html else ""
 
-    disclaimer_num = "8" if flow_section else "7"
+    disclaimer_num = str(flow_num + 1 if flow_section else flow_num)
     if ec_period_str:
         period_clause = (
             f"the official Encumbrance Certificate extracts examined for the period "
@@ -1131,11 +1309,12 @@ def render_customer_scrutiny_report_html(
         "<section class='rpt-sec'>"
         "<h2>4. Current Encumbrances</h2>"
         f"{enc_html}</section>"
+        f"{rev_section}"
         "<section class='rpt-sec'>"
-        "<h2>5. Observations</h2>"
+        f"<h2>{obs_num}. Observations</h2>"
         f"{obs_html}</section>"
         "<section class='rpt-sec'>"
-        "<h2>6. Recommendations &amp; Requisitions</h2>"
+        f"<h2>{req_num}. Recommendations &amp; Requisitions</h2>"
         f"{req_html}</section>"
         f"{flow_section}"
         f"<footer class='disc'><strong>{disclaimer_num}. Disclaimer:</strong> {_esc(disclaimer_text)}</footer>"

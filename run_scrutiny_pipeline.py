@@ -195,6 +195,16 @@ Example:
     parser.add_argument("--refresh-ledger", "--refresh_ledger", dest="refresh_ledger", action="store_true",
                         help="With --analyze-only: re-extract the run's downloaded EC PDFs offline and "
                              "refresh the master ledger before running Engine C. No portal calls.")
+    parser.add_argument("--patta-pdf", dest="patta_pdfs", action="append", default=[],
+                        help="With --analyze-only: ingest a local Patta / Chitta PDF offline (repeatable). No portal calls.")
+    parser.add_argument("--tslr-pdf", dest="tslr_pdfs", action="append", default=[],
+                        help="With --analyze-only: ingest a local Urban TSLR Extract PDF offline (repeatable). No portal calls.")
+    parser.add_argument("--areg-pdf", dest="areg_pdfs", action="append", default=[],
+                        help="With --analyze-only: ingest a local A-Register PDF offline (repeatable). No portal calls.")
+    parser.add_argument("--fmb-pdf", dest="fmb_pdfs", action="append", default=[],
+                        help="With --analyze-only: ingest a local FMB / Town Survey Sketch PDF offline (repeatable). No portal calls.")
+    parser.add_argument("--revenue-json", dest="revenue_jsons", action="append", default=[],
+                        help="With --analyze-only: ingest a local normalized revenue record JSON offline (repeatable). No portal calls.")
 
     if "--final-output-only" in sys.argv or "--analyze-only" in sys.argv or "--analyze_only" in sys.argv:
         for action in parser._actions:
@@ -239,6 +249,13 @@ Example:
         if not os.path.isdir(run_folder):
             print(f"[!] --resume_run folder not found: {run_folder}")
             sys.exit(1)
+        revenue_files = (
+            [(p, "PATTA_CHITTA") for p in (args.patta_pdfs or [])]
+            + [(p, "TSLR_EXTRACT") for p in (args.tslr_pdfs or [])]
+            + [(p, "A_REGISTER") for p in (args.areg_pdfs or [])]
+            + [(p, "FMB_SKETCH") for p in (args.fmb_pdfs or [])]
+            + [(p, "") for p in (args.revenue_jsons or [])]
+        )
         print("[OFFLINE] Analysing existing run (Engine C + bundle). Network access is blocked.")
         try:
             outcome = run_analyze_only(
@@ -249,6 +266,7 @@ Example:
                 ec_windows=ec_windows,
                 sro_name=str(args.sro or "").strip(),
                 refresh_ledger=bool(args.refresh_ledger),
+                revenue_files=revenue_files,
                 log_callback=print,
             )
         except FileNotFoundError as e_fnf:
@@ -267,6 +285,9 @@ Example:
         sys.exit(2)
     if getattr(args, "refresh_ledger", False):
         print("[!] --refresh-ledger is only valid with --analyze-only.")
+        sys.exit(2)
+    if any(getattr(args, k, None) for k in ("patta_pdfs", "tslr_pdfs", "areg_pdfs", "fmb_pdfs", "revenue_jsons")):
+        print("[!] --patta-pdf / --tslr-pdf / --areg-pdf / --fmb-pdf / --revenue-json are only valid with --analyze-only.")
         sys.exit(2)
 
 

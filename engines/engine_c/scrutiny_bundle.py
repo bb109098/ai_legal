@@ -39,6 +39,8 @@ TITLE_TREE_JSON = "Title_Tree.json"
 TITLE_TREE_HTML = "Title_Tree.html"
 LEDGER_NAME = "Final_EC_Ledger.json"
 RECON_NAME = "EC_Coverage_Reconciliation.json"
+REVENUE_LOG_RUN_NAME = "revenue_verification_log.json"
+REVENUE_FINAL_NAME = "Revenue_Verification.json"
 MANIFEST_NAME = "Bundle_Manifest.json"
 README_MARKER = "Title scrutiny bundle"
 
@@ -132,6 +134,12 @@ def publish_scrutiny_bundle(
         if not _copy(os.path.join(run_dir, src_name), os.path.join(out_dir, dst_name)):
             problems.append(f"{src_name} is missing or empty in the run folder")
 
+    # Optional Engine R revenue verification audit log (copied when present)
+    revenue_copied = _copy(
+        os.path.join(run_dir, REVENUE_LOG_RUN_NAME),
+        os.path.join(out_dir, REVENUE_FINAL_NAME),
+    )
+
     missing = [n for n in REQUIRED_FILES
                if not (os.path.isfile(os.path.join(out_dir, n)) and os.path.getsize(os.path.join(out_dir, n)) > 0)]
 
@@ -181,6 +189,29 @@ def publish_scrutiny_bundle(
             f"The scrutiny report says EC coverage is {report_cov} but EC_Coverage_Reconciliation.json says {recon_cov}; "
             "the two documents disagree and must be reconciled before the bundle is relied on")
 
+    optional_files = []
+    if revenue_copied:
+        rev_path = os.path.join(out_dir, REVENUE_FINAL_NAME)
+        optional_files.append({
+            "file": REVENUE_FINAL_NAME,
+            "present": True,
+            "bytes": os.path.getsize(rev_path),
+            "sha256": _sha256(rev_path),
+        })
+
+    rev_audit = audit.get("revenue_verification") if isinstance(audit.get("revenue_verification"), dict) else None
+    revenue_summary = (
+        {
+            "overall_identity_gate": rev_audit.get("overall_identity_gate"),
+            "customer_display_allowed": rev_audit.get("customer_display_allowed"),
+            "records_evaluated_count": rev_audit.get("records_evaluated_count"),
+            "records_confirmed_count": rev_audit.get("records_confirmed_count"),
+            "recommended_risk_floor": rev_audit.get("recommended_risk_floor"),
+            "verdict_escalation": rev_audit.get("verdict_escalation"),
+        }
+        if rev_audit else None
+    )
+
     gate = audit.get("title_tree_gate") or {}
     manifest = {
         "bundle_tier": "BASE_199",
@@ -197,7 +228,9 @@ def publish_scrutiny_bundle(
             (audit.get("elimination_audit") or {}).get("records_displayed_without_chain_basis"),
         "ledger_consistency": ledger_consistency,
         "ec_coverage_agreement": coverage_agreement,
+        "revenue_verification": revenue_summary,
         "files": files,
+        "optional_files": optional_files,
     }
     manifest_path = os.path.join(out_dir, MANIFEST_NAME)
     with open(manifest_path, "w", encoding="utf-8", newline="\n") as fp:
