@@ -1,0 +1,230 @@
+# Cursor note — wire official-app REST document-wise download
+
+**Status:** live-proven on 3 Dec 2026 (11:40 IST, Asia/Calcutta). **Draft for Cursor to apply. Production Engine A/B is not wired in this pass.**
+
+This note is for the person (or Cursor agent) applying the code change in `D:\ai_legal_clean` or `D:\Cursor_Workspace\ai_legal`, branch `fix/pr-lineage-citation-traversal-and-urban-tslr`.
+
+## 1. What was proven (one live call)
+
+`POST https://tnreginet.gov.in/portal/rest/ECRestController/getDocument` works without a captcha when the body is the official-app **document-wise form model**, not a search-result list row.
+
+Standing case: deed **1579/2021**, SRO **20445** (Trichy Joint 1), `docTypeId` `"1"` (Regular Document), `langId` 1, `isPrDocWise` false.
+
+| Item | Result |
+|---|---|
+| HTTP | **200** |
+| `Content-Type` | `application/json;char=utf-8; charset=utf-8` |
+| JSON keys | `base64String` only (173,648-byte response body) |
+| Decoded file | valid PDF 1.7, **130,217 bytes**, **2 pages**, A4 landscape 842 × 595 pt, iText 7 (Registration Department) |
+| What the PDF is | **Certificate of Encumbrance on Property** (document-wise EC) |
+| Header facts | Date 03-Dec-2026; S.R.O. Trichy Joint 1; Document No. & Year 1579/2021; Property Type Plot With Building; Village Ward -AG (K.Abishekapuram); Survey 173/2H |
+| Footer | `Number of Entries: 1` |
+| Error codes | no `1015`, no `1000002`, no captcha, not an HTML error page |
+
+The PDF was saved only under the gitignored folder `output/rest_doc_probe_20261203_114039/` and must not be committed. Evidence is in `docs/logs/2026-11-30_ec_portal_investigation.md` §45.
+
+## 2. Why the earlier getDocument call returned HTTP 500
+
+§39.4 (2 Dec 2026) posted the **getDocSearchPropBean list item** plus `langId: 1`, thinking that was `downloadEC(t)`. That shape exists only on the **survey-wise** page (`4015.*.js`): `downloadEC(t)` stringifies the list row `t` after setting `t.langId`. It was not retried today.
+
+The **document-wise** page (`3520.f9c41b2f3dcd65d1.js`) is different:
+
+```js
+// onSearchClick — list the property / document
+const r = {...viewECModel};
+r.isPrDocWise = ("1" != viewECBy);
+postAPIWithLoader(JSON.stringify(r), endPoints.getDocumentWiseEC);
+// getDocumentWiseEC = ECRestController/getDocSearchPropBean
+
+// downloadEC() — no list-item argument; Download EC button
+const r = {...viewECModel};
+r.isPrDocWise = ("1" != viewECBy);
+postAPIWithLoader(JSON.stringify(r), endPoints.getDocumentWiseDoc);
+// getDocumentWiseDoc = ECRestController/getDocument
+// success: response.base64String saved as temp.pdf
+```
+
+`viewECModel` fields actually set by the form: `langId`, `sroId`, `docNO`, `regYear`, `docTypeId`, plus `isPrDocWise`. The model constructor also has `ecSurveyList: []`. `name` / `mailId` exist on the form but are not required for this download. Dropdown `sroId` must be the value before `:`, as already implemented by `split_sro_id` (`20445:1` → `"20445"`).
+
+The successful live body (same field set as the already-proven §39.4 search) was:
+
+```json
+{
+  "sroId": "20445",
+  "docNO": "1579",
+  "regYear": "2021",
+  "docTypeId": "1",
+  "langId": 1,
+  "isPrDocWise": false
+}
+```
+
+Headers (already in `ec_rest_http.rest_headers`): `Content-Type: application/json`, ordinary browser `User-Agent` (stock Python-requests UA is closed with no status), and `deviceUUID` from `load_or_create_device_uuid` (never log, print, or commit it).
+
+## 3. What this is not
+
+- **Not a certified copy or scan of the sale deed.** There is no "Schedule of Property" and the title is the encumbrance certificate. Engine A's need for full deed recitals is **not** solved by this endpoint.
+- No other public "download the registered document" REST path was found in the official-app endpoint table in `main.*.js`. Copy-of-document / full recitals stay on the website path (`EngineACore.fetch_portal_document` → `/portal/webHP` + captcha) until a real deed-copy endpoint is proven.
+- **Not a substitute for survey-wise EC.** This document-wise EC has **1 entry** (the named deed). The chain's history still comes from `ECViewRest/surveyWise` (already the Engine B main route).
+- The survey-wise `downloadEC(listItem)` shape was **not** re-tested (one-call budget used on the form-model path). Leave it parked.
+
+## 4. Where it should plug in (when Cursor wires it)
+
+**Do not** point Engine A's `fetch_portal_document` at `getDocument` as if it returned the deed.
+
+Recommended placement, when approved:
+
+1. **Helper (do this first, offline tests only):**
+   - `engines/engine_b/ec_rest_query.py` — `document_wise_body(...)` (no I/O).
+   - `engines/engine_b/ec_rest_http.py` — constants `ENDPOINT_GET_DOCUMENT` / `ENDPOINT_DOC_SEARCH`, and `RestEcClient.get_document` / `get_doc_search` that reuse `post()` + `classify_response` (already decodes `base64String`).
+2. **Engine B optional cross-check (later, flagged):** after Engine A has a root deed number/year/SRO, one document-wise EC can confirm that the deed exists at that SRO and capture the official village / survey / nature / property type from the 1-entry certificate. It must not replace the combined survey-wise EC, and it must count as a live hit on the existing daily ledger.
+3. **Website fallback:** if REST `getDocument` is unreachable or returns `KIND_ERROR` / `KIND_UNREACHABLE`, do not invent a second live retry in the same step. A document-wise website fallback already exists in spirit via `EngineACore.download_official_ec_pdf`; only hook it if a product path actually needs a document-wise EC and REST failed. Daily-limit `1015` must **not** fall back (same rule as survey-wise).
+4. **Feature flag:** reuse `normalize_ec_route` / `--ec-route` / `AI_LEGAL_EC_ROUTE`. Add a narrower flag only if document-wise REST must be switchable independently, for example `AI_LEGAL_REST_DOCWISE=1` (default off until a pipeline run has used it once under the owner's go). Default off is the safer first wire.
+
+## 5. Function signatures (suggested)
+
+```python
+# ec_rest_query.py
+
+def document_wise_body(
+    *,
+    sro_id: str,
+    doc_no: str,
+    reg_year: str,
+    doc_type_id: str = "1",
+    lang_id: int = 1,
+    is_pr_doc_wise: bool = False,
+) -> Dict[str, Any]:
+    """JSON body for getDocSearchPropBean and getDocument (3520.js viewECModel)."""
+    if not str(doc_no).strip() or not str(reg_year).strip():
+        raise ValueError("doc_no and reg_year are required")
+    return {
+        "sroId": split_sro_id(sro_id),
+        "docNO": str(doc_no).strip(),          # official spelling is docNO, not docNo
+        "regYear": str(reg_year).strip(),
+        "docTypeId": str(doc_type_id).strip() or "1",
+        "langId": int(lang_id),
+        "isPrDocWise": bool(is_pr_doc_wise),
+    }
+```
+
+```python
+# ec_rest_http.py
+
+ENDPOINT_GET_DOCUMENT = "ECRestController/getDocument"
+ENDPOINT_DOC_SEARCH = "ECRestController/getDocSearchPropBean"
+
+class RestEcClient:
+    def get_doc_search(self, body: Dict[str, Any]) -> ClassifiedRestResponse:
+        return self.post(ENDPOINT_DOC_SEARCH, body)
+
+    def get_document(self, body: Dict[str, Any]) -> ClassifiedRestResponse:
+        return self.post(ENDPOINT_GET_DOCUMENT, body)
+```
+
+Response handling is already in `classify_response`: HTTP 200 + `base64String` → `KIND_PDF` with decoded `pdf_bytes`; `errorcode` 1015 → `KIND_DAILY_LIMIT`; `serviceStatus` 1000002 → `KIND_OVERFLOW` (date-split only; **MailEC is never called**); 1000001 / 1002 → `KIND_NIL`; HTTP 500 HTML → `KIND_UNREACHABLE`. After a PDF is saved, read the footer count from the PDF (it is not in the JSON), the same way survey-wise already does.
+
+`getDocSearchPropBean` returns a **JSON array** of property beans (`docIndexId`, `RegDocNo`, `conveyanceMetro`, `regSroId`, `regSroName`, `regVillageName`, `surveyNos`, …), not a `base64String`. `classify_response` will currently label a successful list as `KIND_ERROR` ("unclassified REST response") with `json_keys` empty (because the payload is a list, not a dict). If Cursor adds `get_doc_search`, extend classification (or a thin wrapper) to accept a list of dicts as `KIND_DOC_LIST` / similar, **with tests**, before any live use of the list endpoint. Today's live proof was `getDocument` only; do not add a new live `getDocSearchPropBean` call unless the owner approves one.
+
+## 6. Tests to add (fixtures only, no live portal)
+
+In `tests/test_ec_rest_query.py` (and a short classify test if a list-kind is added):
+
+- `split_sro_id` already covered; `document_wise_body(sro_id="20445:1", doc_no="1579", reg_year="2021")` equals the JSON above with `sroId == "20445"`.
+- `docNO` spelling (not `docNo`); `isPrDocWise` default false; `is_pr_doc_wise=True` when previous-document-wise is requested.
+- Empty `doc_no` or `reg_year` raises.
+- `classify_response` already covers `base64String` → PDF, 1015, 1000002, 1002, empty 200, raw `%PDF`, HTTP 500. Reuse `tests/fixtures/ec_rest/footer_count_42.pdf` — **do not** add the personal 1579/2021 PDF as a fixture.
+- Transport is injected; tests must never construct `RequestsTransport` or call the portal.
+- A redaction test already exists: `deviceUUID` must not appear in logs or exception text.
+
+## 7. Concrete patch (helper only — apply this first)
+
+Do not touch `ec_engine_orchestrator.py`, `engine_a_core.py`, or `run_scrutiny_pipeline.py` in the first patch.
+
+### `engines/engine_b/ec_rest_query.py`
+
+At the end of the file (before or after `VillageCrosscheckError` is fine), add `document_wise_body` as in §5.
+
+### `engines/engine_b/ec_rest_http.py`
+
+Next to the existing endpoint constants:
+
+```diff
+ EC_REST_BASE = "https://tnreginet.gov.in/portal/rest/"
+ ENDPOINT_SURVEY_WISE = "ECViewRest/surveyWise"
+ ENDPOINT_LOAD_VILLAGE = "ECViewRest/loadVillage"
+ ENDPOINT_LOAD_SRO = "ECViewRest/loadSro"
+ ENDPOINT_LOAD_DISTRICT = "ECViewRest/loadAllDistrict"
++ENDPOINT_GET_DOCUMENT = "ECRestController/getDocument"
++ENDPOINT_DOC_SEARCH = "ECRestController/getDocSearchPropBean"
+```
+
+At the end of `RestEcClient`:
+
+```diff
+     def survey_wise(self, body: Dict[str, Any]) -> ClassifiedRestResponse:
+         return self.post(ENDPOINT_SURVEY_WISE, body)
+
+     def load_village(self, body: Dict[str, Any]) -> ClassifiedRestResponse:
+         return self.post(ENDPOINT_LOAD_VILLAGE, body)
++
++    def get_doc_search(self, body: Dict[str, Any]) -> ClassifiedRestResponse:
++        return self.post(ENDPOINT_DOC_SEARCH, body)
++
++    def get_document(self, body: Dict[str, Any]) -> ClassifiedRestResponse:
++        return self.post(ENDPOINT_GET_DOCUMENT, body)
+```
+
+### `tests/test_ec_rest_query.py`
+
+```python
+from ec_rest_query import document_wise_body
+
+def test_document_wise_body_matches_official_app_form_model():
+    body = document_wise_body(sro_id="20445:1", doc_no="1579", reg_year="2021")
+    assert body == {
+        "sroId": "20445",
+        "docNO": "1579",
+        "regYear": "2021",
+        "docTypeId": "1",
+        "langId": 1,
+        "isPrDocWise": False,
+    }
+
+def test_document_wise_body_previous_document_flag():
+    body = document_wise_body(
+        sro_id="20445", doc_no="2776", reg_year="1983", is_pr_doc_wise=True
+    )
+    assert body["isPrDocWise"] is True
+    assert body["docNO"] == "2776"
+    assert body["regYear"] == "1983"
+
+def test_document_wise_body_requires_doc_and_year():
+    import pytest
+    with pytest.raises(ValueError):
+        document_wise_body(sro_id="20445", doc_no="", reg_year="2021")
+    with pytest.raises(ValueError):
+        document_wise_body(sro_id="20445", doc_no="1579", reg_year="")
+```
+
+## 8. Standing rules (do not relax)
+
+- Never print, log, commit, or paste `deviceUUID`, cookies, tokens, captcha values, credentials, or personal deed/EC PDF bytes.
+- Official personal PDFs stay gitignored (`output/`, `captures/`). Do not add the 1579/2021 probe PDF to `tests/fixtures/`.
+- MailEC is permanently out. Overflow is date-split only.
+- Do not rotate `deviceUUID` to evade daily limit `1015`.
+- No live portal call unless the owner has given an explicit go. Today's live proof is done; Cursor should not add another live `getDocument` / `getDocSearchPropBean` call while applying this helper.
+- No HTTP Toolkit, Frida, unpinning, or TLS intercept.
+- No force-push.
+- Installs only on D when a package is required.
+- Record any future approved live hit in `docs/logs/2026-11-30_ec_portal_investigation.md`.
+
+## 9. Ask before a full wire-up
+
+This pass stops at the investigation log and this note. After the helper + unit tests are in, ask before:
+
+- turning document-wise REST on in the Engine B orchestrator or Engine A document fetch;
+- treating `getDocument` as a deed-PDF source (it is not);
+- a live re-check of the survey-wise `downloadEC(listItem)` shape;
+- a new live `getDocSearchPropBean` call.
+

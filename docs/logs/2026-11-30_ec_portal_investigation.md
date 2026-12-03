@@ -3884,3 +3884,58 @@ The official-app bundle `4015.e96959ff83352487.js` (`getECAndSurveyWiseEC`) post
 ### Non-destructive fix
 
 `engines/engine_b/ec_rest_pdf_fit.py` writes a sibling `*_fullwidth.pdf` with MediaBox / CropBox (and Trim / Bleed / Art if present) expanded to the content width plus a margin. The official PDF is refused as a destination and is left byte-for-byte untouched. Engine B/C `PDFDeterministicExtractor.extract_tables` widens the pdfplumber page first so overflow columns are parsed even when only the official file is present. The REST runner writes the official PDF into the run folder, then a fullwidth copy when overflow is detected.
+
+## 45. Live REST getDocument re-check — document-wise 1579/2021 (3 Dec 2026, 11:40 IST)
+
+Owner approved one live document-wise download via the official-app captcha-free REST path (t152u), and a Cursor wiring note if it worked. This section is that re-check. No engine production path was switched in this pass.
+
+### 45.1 Fresh APK read (payload not guessed)
+
+The §39.4 `getDocument` attempt posted a `getDocSearchPropBean` **list item** plus `langId: 1`, described then as the app's `downloadEC(t)` shape, and received HTTP 500 (generic HTML Error Page, 8,763 bytes). That shape is the **survey-wise** page (`4015.e96959ff83352487.js`): `downloadEC(t)` sets `t.langId` and POSTs the list row. It was not retried today.
+
+A fresh read of the **document-wise** page (`3520.f9c41b2f3dcd65d1.js`) shows a different `downloadEC()` with no list-item argument. Both search and download post `{...viewECModel, isPrDocWise}`:
+
+- Search: `endPoints.getDocumentWiseEC` = `ECRestController/getDocSearchPropBean` (already HTTP 200 in §39.4 for 1579/2021).
+- Download EC button: `endPoints.getDocumentWiseDoc` = `ECRestController/getDocument`, and the app saves `base64String` as `temp.pdf`.
+
+Form fields on that model: `langId`, `sroId` (split on `":"`), `docNO`, `regYear`, `docTypeId`, plus `isPrDocWise` (`false` when the radio is Document-wise / `"1"`). That is the same body already proven for the search call. Endpoint names were confirmed in `main.6fccd684a239f47d.js`. No captcha field. No other public "certified copy of the deed" REST endpoint was found in that endpoint table.
+
+### 45.2 One live POST
+
+Ran from DESKTOP-CDU07D5 at **11:40:39 IST** on 3 Dec 2026 (Asia/Calcutta). Python `requests` 2.32.5, TLS verified (`verify=True`), browser Chrome-on-Windows `User-Agent`, `Content-Type: application/json`, and a per-install `deviceUUID` header loaded or created via `load_or_create_device_uuid` into gitignored `data/rest_device_uuid` (value not printed, not logged, not committed). No captcha, no login, no JWT, no hardcoded secret. HTTP Toolkit was not used. One POST only; no retry.
+
+`POST https://tnreginet.gov.in/portal/rest/ECRestController/getDocument`
+
+Body (field values only):
+
+- `sroId`: `"20445"`
+- `docNO`: `"1579"`
+- `regYear`: `"2021"`
+- `docTypeId`: `"1"` (Regular Document)
+- `langId`: 1
+- `isPrDocWise`: false
+
+### 45.3 Result — HTTP 200, document-wise EC PDF
+
+Finished at 11:40:48 IST. HTTP **200**. `Content-Type: application/json;char=utf-8; charset=utf-8`. JSON body 173,648 bytes with a **single key**, `base64String`. No `serviceStatus`, no `errorcode` `1015`, no `1000002`. The decoded file is a valid unencrypted PDF 1.7 (magic `%PDF-1.7`), **130,217 bytes**, **2 pages**, A4 landscape (842 × 595 pt), produced by the Registration Department's licensed iText 7. Saved only as `output/rest_doc_probe_20261203_114039/docwise_1579_2021.pdf` (gitignored; not committed).
+
+The PDF is a **Certificate of Encumbrance on Property**, not a certified copy or scan of the sale deed (no "Schedule of Property"):
+
+- Date: 03-Dec-2026
+- S.R.O.: Trichy Joint 1
+- Document No. & Year: 1579/2021
+- Property Type: Plot With Building
+- Village: Ward -AG (K.Abishekapuram)
+- Survey No.: 173/2H
+- Footer: `Number of Entries: 1`
+- The named deed appears as a Sale deed in that one entry
+
+So `getDocument` with the official document-wise form body **does download a PDF, captcha-free**. It is a **1-entry document-wise EC** for that deed. It does not replace Engine B's combined survey-wise EC, and it does not give Engine A the full deed recitals. The earlier HTTP 500 is explained as a malformed (list-item) payload, not as a dead endpoint.
+
+### 45.4 What was not done
+
+- No second live call (including no retry of the 4015.js list-item `downloadEC(t)` shape, and no new `getDocSearchPropBean` call).
+- No MailEC.
+- No change to Engine A `fetch_portal_document` or to the Engine B orchestrator in this pass.
+- The Cursor-ready helper patch (offline `document_wise_body` + `RestEcClient.get_document`, fixture tests, and the "do not treat this as a deed PDF" rule) is in `docs/CURSOR_REST_DOCUMENT_DOWNLOAD.md`. Full pipeline wire-up waits for an explicit go.
+
