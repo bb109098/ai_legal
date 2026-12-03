@@ -56,3 +56,6 @@ EC coverage. The coverage check is deliberately strict: a disagreement makes the
    block but not repaired. A `--refresh-ledger` option would re-extract; not built.
 4. **Blockers are carried forward, not re-evaluated.** A blocker saved on a ledger stays until a live Engine B
    run replaces the ledger; client-ingested windows do not clear it.
+5. **Old ledgers carry a wrong extent.** The saved 1579/2021 ledger has `sqft` 13.0 for 83/2024 where the tracer's
+   own extent parse gives 2340. `ingest_client_windows` also does not refresh the root `04_` ledger
+   (`--analyze-only` copies the trace ledger over it).
