@@ -496,9 +496,18 @@ def _landmark_key(v: str) -> str:
     return v
 
 
-def boundary_similarity(a: Dict[str, str], b: Dict[str, str]) -> Dict[str, Any]:
-    """Side-by-side comparison; a side missing on either deed is 'missing', never a mismatch."""
-    res = {"matched_sides": [], "differing_sides": [], "missing_sides": []}
+_CARDINAL_PERMUTATIONS: Tuple[Tuple[str, Dict[str, str]], ...] = (
+    ("ROTATED_90_CW", {"north": "east", "east": "south", "south": "west", "west": "north"}),
+    ("ROTATED_90_CCW", {"north": "west", "west": "south", "south": "east", "east": "north"}),
+    ("ROTATED_180", {"north": "south", "south": "north", "east": "west", "west": "east"}),
+    ("SWAPPED_EW", {"north": "north", "south": "south", "east": "west", "west": "east"}),
+    ("SWAPPED_NS", {"north": "south", "south": "north", "east": "east", "west": "west"}),
+)
+
+
+def _raw_boundary_similarity(a: Dict[str, str], b: Dict[str, str]) -> Dict[str, Any]:
+    """Direct side-by-side comparison without orientation-shift diagnostic."""
+    res: Dict[str, Any] = {"matched_sides": [], "differing_sides": [], "missing_sides": []}
     for side in ("north", "south", "east", "west"):
         va, vb = a.get(side, ""), b.get(side, "")
         if not va or not vb:
@@ -510,6 +519,51 @@ def boundary_similarity(a: Dict[str, str], b: Dict[str, str]) -> Dict[str, Any]:
             res["matched_sides"].append(side)
         else:
             res["differing_sides"].append(side)
+    return res
+
+
+def detect_boundary_orientation_shift(
+    target_bounds: Dict[str, str],
+    cand_bounds: Dict[str, str],
+) -> Dict[str, Any]:
+    """Advisory diagnostic checking whether >= 2 cardinal sides match under any
+    non-identity rotation or axis swap (90 CW, 90 CCW, 180 flip, E<->W, N<->S).
+
+    Diagnostic metadata ONLY: never relaxes exclusion or identity-matching criteria.
+    """
+    best_kind = ""
+    best_matched: List[str] = []
+    for kind, perm in _CARDINAL_PERMUTATIONS:
+        rotated_cand = {t_side: cand_bounds.get(c_side, "") for t_side, c_side in perm.items()}
+        sim = _raw_boundary_similarity(target_bounds, rotated_cand)
+        if len(sim["matched_sides"]) > len(best_matched):
+            best_matched = list(sim["matched_sides"])
+            best_kind = kind
+    suspected = len(best_matched) >= 2
+    return {
+        "orientation_shift_suspected": suspected,
+        "best_permutation": best_kind if suspected else "",
+        "permuted_matched_sides": best_matched if suspected else [],
+    }
+
+
+def boundary_similarity(a: Dict[str, str], b: Dict[str, str]) -> Dict[str, Any]:
+    """Side-by-side comparison; a side missing on either deed is 'missing', never a mismatch.
+
+    Also attaches advisory-only rotated-axis metadata (``orientation_shifted``,
+    ``orientation_shift_type``, ``orientation_permuted_matched_sides``); these
+    diagnostic fields NEVER relax identity matching or exclusion criteria.
+    """
+    res = _raw_boundary_similarity(a, b)
+    if len(res["matched_sides"]) < 2:
+        shift = detect_boundary_orientation_shift(a, b)
+        res["orientation_shifted"] = shift["orientation_shift_suspected"]
+        res["orientation_shift_type"] = shift["best_permutation"] or None
+        res["orientation_permuted_matched_sides"] = shift["permuted_matched_sides"]
+    else:
+        res["orientation_shifted"] = False
+        res["orientation_shift_type"] = None
+        res["orientation_permuted_matched_sides"] = []
     return res
 
 

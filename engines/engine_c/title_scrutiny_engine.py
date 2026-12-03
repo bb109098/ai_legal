@@ -55,6 +55,63 @@ class MortgageStatus:
     NO_DISCHARGE_ON_RECORD = "NO_DISCHARGE_ON_RECORD (ACTIVE_HIGH_ALERT)"
 
 
+class ExtentRelationCode:
+    """Explicit remaining-extent / parent-to-child relation codes (WP-4)."""
+    WHOLE_PARCEL_TRANSFER = "WHOLE_PARCEL_TRANSFER"
+    PARTIAL_SUBDIVISION_SALE = "PARTIAL_SUBDIVISION_SALE"
+    OVER_CONVEYANCE_DEFECT = "OVER_CONVEYANCE_DEFECT"
+    EXTENT_NOT_ON_RECORD = "EXTENT_NOT_ON_RECORD"
+    WHOLE_PARCEL_TOLERANCE = 0.02
+
+
+class PostTargetEventType:
+    """Deterministic classification of EC events registered after target_date (WP-4)."""
+    OWNER_TRANSFER = "POST_TARGET_OWNER_TRANSFER"
+    ADVERSE_CONVEYANCE = "POST_TARGET_ADVERSE_CONVEYANCE"
+    MORTGAGE_ACTIVE = "POST_TARGET_MORTGAGE_ACTIVE"
+    MORTGAGE_DISCHARGED = "POST_TARGET_MORTGAGE_DISCHARGED"
+    COURT_ORDER = "POST_TARGET_COURT_ORDER"
+    CANCELLATION = "POST_TARGET_CANCELLATION"
+    RECTIFICATION = "POST_TARGET_RECTIFICATION"
+    POWER_OF_ATTORNEY = "POST_TARGET_POA"
+    LEASE = "POST_TARGET_LEASE"
+    PARENT_PARCEL_EVENT = "POST_TARGET_PARENT_PARCEL_EVENT"
+    OTHER_EVENT = "POST_TARGET_OTHER_EVENT"
+
+
+LLM_HANDOFF_SCHEMA_VERSION = "1.0"
+
+
+class LLMHandoffReasonCode:
+    """Frozen pointer-only reason codes for Phase-2 Engine D (Rs. 3,000 Deep Tier) handoff."""
+    PARKED_FUNNEL_ROW = "HANDOFF_PARKED_FUNNEL_ROW"
+    TRIPWIRE_ADVERSE_ESCALATION = "HANDOFF_TRIPWIRE_ADVERSE_ESCALATION"
+    CHAIN_BREAK_OR_GAP = "HANDOFF_CHAIN_BREAK_OR_GAP"
+    MISSING_PR_DEED = "HANDOFF_MISSING_PR_DEED"
+    UNVERIFIED_DISCHARGE_RECEIPT = "HANDOFF_UNVERIFIED_DISCHARGE_RECEIPT"
+
+
+ALL_LLM_HANDOFF_REASON_CODES: Tuple[str, ...] = (
+    LLMHandoffReasonCode.PARKED_FUNNEL_ROW,
+    LLMHandoffReasonCode.TRIPWIRE_ADVERSE_ESCALATION,
+    LLMHandoffReasonCode.CHAIN_BREAK_OR_GAP,
+    LLMHandoffReasonCode.MISSING_PR_DEED,
+    LLMHandoffReasonCode.UNVERIFIED_DISCHARGE_RECEIPT,
+)
+
+LLM_HANDOFF_REQUIRED_KEYS: Tuple[str, ...] = (
+    "candidate_id",
+    "schema_version",
+    "reason_code",
+    "document_id",
+    "ec_serial",
+    "source_pdf",
+    "source_page",
+    "source_page_end",
+    "summary_facts",
+)
+
+
 class TitleScrutinyEngine:
     """
     Autonomous Legal Title Scrutiny Engine.
@@ -127,6 +184,214 @@ class TitleScrutinyEngine:
         n = re.sub(r'^\s*[0-9]+\s*\.\s*', '', n)
         n = re.sub(r'\s+[0-9]{1,2}\s*$', '', n)
         return re.sub(r'\s+', ' ', n).strip()
+
+    @classmethod
+    def _tx_provenance(cls, tx: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Extract canonical provenance pointers (ec_serial, source_pdf, source_page, source_page_end)."""
+        tx = tx or {}
+        rp = tx.get("registration_particulars") or {}
+        sm = tx.get("source_metadata") or {}
+        ec_serial = tx.get("ec_serial")
+        if ec_serial is None:
+            ec_serial = rp.get("serial_no")
+        source_pdf = str(tx.get("source_pdf") or sm.get("source_pdf") or "")
+        source_page = tx.get("source_page")
+        if source_page is None:
+            source_page = sm.get("source_page")
+        source_page_end = tx.get("source_page_end")
+        if source_page_end is None:
+            source_page_end = sm.get("source_page_end")
+        if source_page_end is None:
+            source_page_end = source_page
+        return {
+            "ec_serial": ec_serial,
+            "source_pdf": source_pdf,
+            "source_page": source_page,
+            "source_page_end": source_page_end,
+        }
+
+    @classmethod
+    def classify_extent_relation(
+        cls,
+        parent_sqft: float,
+        conveyed_sqft: float,
+        tolerance: float = ExtentRelationCode.WHOLE_PARCEL_TOLERANCE,
+    ) -> str:
+        """Deterministic parent-vs-conveyed extent relation code.
+
+        Missing (<= 0.0) extent on either side ALWAYS returns EXTENT_NOT_ON_RECORD
+        (never treated as congruent).
+        """
+        if not parent_sqft or parent_sqft <= 0.0 or not conveyed_sqft or conveyed_sqft <= 0.0:
+            return ExtentRelationCode.EXTENT_NOT_ON_RECORD
+        if conveyed_sqft > parent_sqft * (1.0 + tolerance):
+            return ExtentRelationCode.OVER_CONVEYANCE_DEFECT
+        if conveyed_sqft >= parent_sqft * (1.0 - tolerance):
+            return ExtentRelationCode.WHOLE_PARCEL_TRANSFER
+        return ExtentRelationCode.PARTIAL_SUBDIVISION_SALE
+
+    @classmethod
+    def _build_llm_handoff_candidates(
+        cls,
+        *,
+        funnel_result: Dict[str, Any],
+        chain_continuity_steps: List[Dict[str, Any]],
+        full_title_chain: List[str],
+        tx_lookup: Dict[str, Dict[str, Any]],
+        active_mortgages: List[Dict[str, Any]],
+        target_doc_id: str,
+    ) -> List[Dict[str, Any]]:
+        """Build the frozen, pointer-only, zero-PII ``llm_handoff_candidates`` list.
+
+        Only carries minimal document pointers and compact structured facts; never
+        embeds raw PDF binaries, raw personal addresses, or full narrative text.
+        """
+        candidates: List[Dict[str, Any]] = []
+        seq = 0
+
+        def _append(
+            reason_code: str,
+            document_id: str,
+            prov: Dict[str, Any],
+            summary_facts: Dict[str, Any],
+        ) -> None:
+            nonlocal seq
+            seq += 1
+            candidates.append({
+                "candidate_id": f"HND-{seq:03d}",
+                "schema_version": LLM_HANDOFF_SCHEMA_VERSION,
+                "reason_code": reason_code,
+                "document_id": document_id,
+                "ec_serial": prov.get("ec_serial"),
+                "source_pdf": prov.get("source_pdf") or "",
+                "source_page": prov.get("source_page"),
+                "source_page_end": prov.get("source_page_end"),
+                "summary_facts": summary_facts,
+            })
+
+        # 1. Every PARKED row from the WP-3 elimination funnel
+        for e in funnel_result.get("parked_entries") or []:
+            _append(
+                LLMHandoffReasonCode.PARKED_FUNNEL_ROW,
+                e["document_id"],
+                {
+                    "ec_serial": e.get("ec_serial"),
+                    "source_pdf": e.get("source_pdf") or "",
+                    "source_page": e.get("source_page"),
+                    "source_page_end": e.get("source_page_end"),
+                },
+                {
+                    "funnel_bucket": e.get("bucket"),
+                    "funnel_audit_code": e.get("audit_code"),
+                    "compare_identity_disposition": e.get("compare_identity_disposition"),
+                    "nature_category": e.get("nature_category"),
+                    "survey_relation": e.get("survey_relation"),
+                    "ext_ratio": e.get("ext_ratio"),
+                    "tripwire_triggered": bool(e.get("tripwire_triggered")),
+                    "tripwire_basis": list(e.get("tripwire_basis") or []),
+                    "orientation_shift_suspected": bool(
+                        (e.get("orientation_shift") or {}).get("orientation_shift_suspected")
+                    ),
+                    "orientation_shift_type": (e.get("orientation_shift") or {}).get("best_permutation") or None,
+                    "cross_script_boundaries": bool(e.get("cross_script_boundaries")),
+                },
+            )
+
+        # 2. ACTIVE rows escalated solely via Hard Safety Tripwire
+        for e in funnel_result.get("active_entries") or []:
+            if e.get("audit_code") == "FLAG_TRIPWIRE_ADVERSE_CHAIN_LINK":
+                _append(
+                    LLMHandoffReasonCode.TRIPWIRE_ADVERSE_ESCALATION,
+                    e["document_id"],
+                    {
+                        "ec_serial": e.get("ec_serial"),
+                        "source_pdf": e.get("source_pdf") or "",
+                        "source_page": e.get("source_page"),
+                        "source_page_end": e.get("source_page_end"),
+                    },
+                    {
+                        "funnel_bucket": e.get("bucket"),
+                        "funnel_audit_code": e.get("audit_code"),
+                        "nature_category": e.get("nature_category"),
+                        "cited_chain_docs": list(e.get("cited_chain_docs") or []),
+                        "tripwire_basis": list(e.get("tripwire_basis") or []),
+                    },
+                )
+
+        # 3. BROKEN / UNVERIFIED_LINK / JOINT_OWNER_GAP chain continuity steps
+        handoff_step_states = {
+            ChainContinuityStatus.BROKEN,
+            ChainContinuityStatus.UNVERIFIED_LINK,
+            ChainContinuityStatus.JOINT_OWNER_GAP,
+        }
+        for step in chain_continuity_steps:
+            cont = step.get("continuity")
+            if cont in handoff_step_states:
+                succ_id = step.get("successor") or ""
+                pred_id = step.get("predecessor") or ""
+                prov = cls._tx_provenance(tx_lookup.get(succ_id) or tx_lookup.get(pred_id))
+                _append(
+                    LLMHandoffReasonCode.CHAIN_BREAK_OR_GAP,
+                    succ_id or pred_id,
+                    prov,
+                    {
+                        "predecessor_doc_id": pred_id,
+                        "successor_doc_id": succ_id,
+                        "continuity_status": cont,
+                        "legal_bridge": step.get("legal_bridge"),
+                        "unaccounted_owner_count": len(step.get("unaccounted_predecessor_owners") or []),
+                        "unverified_pending_ec": bool(step.get("unverified_pending_ec")),
+                    },
+                )
+
+        # 4. Missing PR deeds (cited parent absent from tx_lookup, or no parent cited by target)
+        missing_parents = [d for d in full_title_chain if d not in tx_lookup]
+        for mp_id in missing_parents:
+            _append(
+                LLMHandoffReasonCode.MISSING_PR_DEED,
+                mp_id,
+                {"ec_serial": None, "source_pdf": "", "source_page": None, "source_page_end": None},
+                {
+                    "issue": "CITED_PARENT_NOT_IN_EVIDENCE_SET",
+                    "target_doc_id": target_doc_id,
+                },
+            )
+        if len(full_title_chain) == 1:
+            prov = cls._tx_provenance(tx_lookup.get(target_doc_id))
+            _append(
+                LLMHandoffReasonCode.MISSING_PR_DEED,
+                target_doc_id,
+                prov,
+                {
+                    "issue": "NO_PARENT_PR_CITED_BY_TARGET_DEED",
+                    "target_doc_id": target_doc_id,
+                },
+            )
+
+        # 5. Unverified discharge receipts (receipt cited mortgage but failed verification checks)
+        for m in active_mortgages:
+            if m.get("encumbrance_type") != "MORTGAGE":
+                continue
+            m_id = m.get("mortgage_document_id") or ""
+            for cand_rec in m.get("discharge_verification") or []:
+                checks = cand_rec.get("checks") or {}
+                if checks.get("cites_mortgage") and not cand_rec.get("accepted"):
+                    rec_id = cand_rec.get("document_id") or ""
+                    failed_checks = sorted(k for k, v in checks.items() if v is False)
+                    prov = cls._tx_provenance(tx_lookup.get(rec_id) or tx_lookup.get(m_id))
+                    _append(
+                        LLMHandoffReasonCode.UNVERIFIED_DISCHARGE_RECEIPT,
+                        rec_id or m_id,
+                        prov,
+                        {
+                            "mortgage_document_id": m_id,
+                            "candidate_receipt_id": rec_id,
+                            "candidate_nature_category": cand_rec.get("nature_category"),
+                            "failed_verification_checks": failed_checks,
+                        },
+                    )
+
+        return candidates
 
     @classmethod
     def _bridge_evidence(cls, succ_tx: Dict[str, Any], missing_party: List[str], succ_execs: List[str],
@@ -382,6 +647,20 @@ class TitleScrutinyEngine:
             disp_counts[tr["disposition"]] = disp_counts.get(tr["disposition"], 0) + 1
         log(f"  + Identity dispositions: {disp_counts}")
 
+        # WP-3/WP-4: Run Deterministic EC Elimination Funnel right after Phase 2 so
+        # cancellations, rectifications, post-target sweep, opinion, and LLM handoff
+        # candidates all share one consistent audit classification.
+        funnel_result = ECEliminationFunnel.run(
+            raw_transactions,
+            target_fp,
+            pr_chain_doc_ids=full_title_chain,
+            chain_parties=chain_party_names,
+            target_plot_override=harvested_plot or "",
+        )
+        funnel_by_doc: Dict[str, Dict[str, Any]] = {
+            e["document_id"]: e for e in funnel_result.get("entries", [])
+        }
+
         # ---------------------------------------------------------------------------------
         # PHASE 3: CHAIN CONTINUITY (EVERY OWNER ACCOUNTED FOR) + ALTERATIONS + EXTENT LEDGER
         # ---------------------------------------------------------------------------------
@@ -514,18 +793,104 @@ class TitleScrutinyEngine:
                 if re.search(r'amalgamat|ஒருங்கிணை|merger', text):
                     alterations.append({"type": "AMALGAMATION", "document": d})
             if cat_of.get(d) == "RECTIFICATION":
-                cited = sorted(cls._cited_ids(tx) & tier1_doc_ids)
-                alterations.append({"type": "RECTIFICATION", "document": d, "rectifies": cited})
-                conditions.append(f"Rectification {d} applies to {', '.join(cited) or 'a target-parcel deed'}; read the corrected schedule.")
-            if cat_of.get(d) == "CANCELLATION":
-                cited = sorted(cls._cited_ids(tx) & tier1_doc_ids)
-                alterations.append({"type": "CANCELLATION", "document": d, "cancels": cited})
+                cited = sorted(cls._cited_ids(tx) & (tier1_doc_ids | set(full_title_chain)))
                 hit_chain = [c for c in cited if c in full_title_chain]
+                prov = cls._tx_provenance(tx)
+                alterations.append({
+                    "type": "RECTIFICATION",
+                    "document": d,
+                    "rectifies": cited,
+                    "rectifies_chain_docs": hit_chain,
+                    "severity": "CONDITIONAL",
+                    **prov,
+                })
+                conditions.append(
+                    f"Rectification deed {d} applies to {', '.join(cited) or 'a target-parcel deed'}; "
+                    f"verify corrected schedule, boundaries and extent."
+                )
+                requisitions.append(
+                    f"Obtain certified copy of rectification deed {d} (rectifying {', '.join(cited) or 'target deed'}) "
+                    f"and confirm all original parties executed the correction without expanding property boundaries."
+                )
+            if cat_of.get(d) == "CANCELLATION":
+                cited = sorted(cls._cited_ids(tx) & (tier1_doc_ids | set(full_title_chain)))
+                hit_chain = [c for c in cited if c in full_title_chain]
+                prov = cls._tx_provenance(tx)
+                alterations.append({
+                    "type": "CANCELLATION",
+                    "document": d,
+                    "cancels": cited,
+                    "cancels_chain_docs": hit_chain,
+                    "severity": "HIGH_RISK_DEFECT",
+                    **prov,
+                })
                 if hit_chain:
-                    high_risk_reasons.append(f"Cancellation deed {d} cancels title-chain document(s) {', '.join(hit_chain)}.")
+                    high_risk_reasons.append(
+                        f"Cancellation deed {d} cancels title-chain document(s) {', '.join(hit_chain)}."
+                    )
                 else:
-                    conditions.append(f"Cancellation {d} on the target parcel; confirm what it cancels.")
+                    high_risk_reasons.append(
+                        f"Registered cancellation deed {d} recorded against target parcel (SAME_PARCEL); clouds title."
+                    )
+                requisitions.append(
+                    f"Obtain certified copy of cancellation deed {d} and verify bilateral consent or civil court decree; "
+                    f"unilateral cancellation of a registered conveyance clouds title."
+                )
             prev_cls, prev_doors, prev_doc = f["property_class"], f["doors"] or prev_doors, d
+
+        # Sweep any CANCELLATION or RECTIFICATION outside tier1_doc_ids that explicitly
+        # cites a deed in full_title_chain (e.g., plot-typo or master-POA cancellation caught
+        # by the WP-3 Safety Tripwire).
+        handled_alt_docs = {
+            a.get("document") for a in alterations if a.get("type") in ("CANCELLATION", "RECTIFICATION")
+        }
+        chain_id_set = set(full_title_chain)
+        for tx in raw_transactions:
+            d = cls._tx_id(tx)
+            if not d or d in handled_alt_docs:
+                continue
+            cat = cat_of.get(d)
+            if cat not in ("CANCELLATION", "RECTIFICATION"):
+                continue
+            cited_chain = sorted(cls._cited_ids(tx) & chain_id_set)
+            if not cited_chain:
+                continue
+            prov = cls._tx_provenance(tx)
+            if cat == "CANCELLATION":
+                alterations.append({
+                    "type": "CANCELLATION",
+                    "document": d,
+                    "cancels": cited_chain,
+                    "cancels_chain_docs": cited_chain,
+                    "severity": "HIGH_RISK_DEFECT",
+                    **prov,
+                })
+                high_risk_reasons.append(
+                    f"Cancellation deed {d} cancels title-chain document(s) {', '.join(cited_chain)}."
+                )
+                requisitions.append(
+                    f"Obtain certified copy of cancellation deed {d} (citing {', '.join(cited_chain)}) "
+                    f"and verify bilateral consent or civil court decree."
+                )
+                handled_alt_docs.add(d)
+            elif cat == "RECTIFICATION":
+                alterations.append({
+                    "type": "RECTIFICATION",
+                    "document": d,
+                    "rectifies": cited_chain,
+                    "rectifies_chain_docs": cited_chain,
+                    "severity": "CONDITIONAL",
+                    **prov,
+                })
+                conditions.append(
+                    f"Rectification deed {d} cites title-chain document(s) {', '.join(cited_chain)}; "
+                    f"verify corrected schedule, boundaries and extent."
+                )
+                requisitions.append(
+                    f"Obtain certified copy of rectification deed {d} (rectifying {', '.join(cited_chain)}) "
+                    f"and confirm all original parties executed the correction."
+                )
+                handled_alt_docs.add(d)
 
         # remaining-extent ledger on the oldest chain parent (no hard-coded fallbacks)
         split_containment_records = []
@@ -556,21 +921,43 @@ class TitleScrutinyEngine:
                     basis = "executed by parent owner on the parent survey"
                 if basis:
                     ext = fpc["extent_sqft"] or (target_extent_sqft if d == target_doc_id else 0.0)
-                    children.append({"document_id": d, "date": dd.strftime("%d-%b-%Y") if dd else "", "_d": dd or datetime(1900, 1, 1),
-                                     "extent_sqft": ext, "basis": basis, "nature": cls._tx_nature(tx)})
+                    children.append({
+                        "document_id": d,
+                        "date": dd.strftime("%d-%b-%Y") if dd else "",
+                        "_d": dd or datetime(1900, 1, 1),
+                        "extent_sqft": ext,
+                        "basis": basis,
+                        "nature": cls._tx_nature(tx),
+                        **cls._tx_provenance(tx),
+                    })
             if target_doc_id not in {c["document_id"] for c in children}:
-                children.append({"document_id": target_doc_id, "date": target_date.strftime("%d-%b-%Y") if target_date else "",
-                                 "_d": target_date or datetime(1900, 1, 1), "extent_sqft": target_extent_sqft,
-                                 "basis": "target deed", "nature": cls._tx_nature(root_entry)})
+                children.append({
+                    "document_id": target_doc_id,
+                    "date": target_date.strftime("%d-%b-%Y") if target_date else "",
+                    "_d": target_date or datetime(1900, 1, 1),
+                    "extent_sqft": target_extent_sqft,
+                    "basis": "target deed",
+                    "nature": cls._tx_nature(root_entry),
+                    **cls._tx_provenance(tx_lookup.get(target_doc_id) or root_entry),
+                })
             children.sort(key=lambda c: c["_d"])
+            tol = ExtentRelationCode.WHOLE_PARCEL_TOLERANCE
             cum, overflow_at = 0.0, None
             for c in children:
                 cum += c["extent_sqft"] or 0.0
                 c["cumulative_sqft"] = round(cum, 2)
                 c["remaining_sqft"] = round(p_extent_sqft - cum, 2) if p_extent_sqft else None
-                if p_extent_sqft and cum > p_extent_sqft * 1.01 and overflow_at is None:
+                if p_extent_sqft and cum > p_extent_sqft * (1.0 + tol) and overflow_at is None:
                     overflow_at = c
                 c.pop("_d", None)
+
+            if not p_extent_sqft or cum <= 0.0:
+                ledger_extent_code = ExtentRelationCode.EXTENT_NOT_ON_RECORD
+            elif overflow_at is not None:
+                ledger_extent_code = ExtentRelationCode.OVER_CONVEYANCE_DEFECT
+            else:
+                ledger_extent_code = cls.classify_extent_relation(p_extent_sqft, cum, tolerance=tol)
+
             remaining_extent_ledger = {
                 "parent_deed": parent_id,
                 "parent_extent_sqft": p_extent_sqft,
@@ -578,22 +965,39 @@ class TitleScrutinyEngine:
                 "conveyances_out_of_parent": children,
                 "total_conveyed_sqft": round(cum, 2),
                 "remaining_sqft": round(p_extent_sqft - cum, 2) if p_extent_sqft else None,
+                "extent_relation_code": ledger_extent_code,
+                "whole_parcel_tolerance_pct": round(tol * 100, 2),
                 "status": ("AREA_OVERFLOW" if overflow_at else "WITHIN_PARENT_EXTENT") if p_extent_sqft else "PARENT_EXTENT_NOT_ON_RECORD",
             }
             if overflow_at:
                 remaining_extent_ledger["overflow_at_document"] = overflow_at["document_id"]
                 remaining_extent_ledger["alert"] = "HIGH_ALERT"
                 ov_d = cls._parse_date(overflow_at["date"])
-                msg = (f"AREA_OVERFLOW: conveyances out of parent {parent_id} ({p_extent_sqft:,.0f} sqft) reach "
-                       f"{overflow_at['cumulative_sqft']:,.0f} sqft at {overflow_at['document_id']}.")
+                msg = (
+                    f"OVER_CONVEYANCE_DEFECT (AREA_OVERFLOW): conveyances out of parent {parent_id} "
+                    f"({p_extent_sqft:,.2f} sqft) reach {overflow_at['cumulative_sqft']:,.2f} sqft "
+                    f"at {overflow_at['document_id']}."
+                )
                 if overflow_at["document_id"] == target_doc_id or (ov_d and target_date and ov_d <= target_date):
                     high_risk_reasons.append(msg + " The target sale is at or after the overflow point.")
                 else:
                     conditions.append(msg + " Overflow occurs after the target sale; verify the later conveyances.")
             elif not p_extent_sqft:
-                requisitions.append(f"Parent deed {parent_id} extent is not on record; obtain it to verify the target extent is contained in the parent.")
-            area_valid = (target_extent_sqft <= p_extent_sqft) if p_extent_sqft > 0 else None
-            pct = round((target_extent_sqft / p_extent_sqft) * 100, 2) if p_extent_sqft > 0 else None
+                requisitions.append(
+                    f"Parent deed {parent_id} extent is not on record; obtain it to verify the target extent is contained in the parent."
+                )
+            elif not target_extent_sqft:
+                requisitions.append(
+                    f"Target deed {target_doc_id} extent is not on record (EXTENT_NOT_ON_RECORD); verify schedule area against parent {parent_id}."
+                )
+
+            target_extent_code = cls.classify_extent_relation(p_extent_sqft, target_extent_sqft, tolerance=tol)
+            area_valid = (
+                (target_extent_sqft <= p_extent_sqft * (1.0 + tol))
+                if (p_extent_sqft > 0 and target_extent_sqft > 0)
+                else None
+            )
+            pct = round((target_extent_sqft / p_extent_sqft) * 100, 2) if (p_extent_sqft > 0 and target_extent_sqft > 0) else None
             p_bnd = (parent_tx.get("schedules") or [{}])[0].get("boundaries", {}) if parent_tx.get("schedules") else {}
             split_containment_records.append({
                 "parent_deed": parent_id,
@@ -602,11 +1006,12 @@ class TitleScrutinyEngine:
                 "target_extent_sqft": target_extent_sqft,
                 "containment_percentage": f"{pct}% of parent land" if pct is not None else "PARENT_EXTENT_NOT_ON_RECORD",
                 "area_inequality_holds": area_valid,
+                "extent_relation_code": target_extent_code,
                 "boundary_consistency_score": cls._compute_boundary_overlap(p_bnd, target_boundaries),
                 "split_validity": ("MATHEMATICALLY_VERIFIED_CONTAINMENT" if area_valid else "AREA_OVERFLOW_WARNING") if area_valid is not None else "PARENT_EXTENT_NOT_ON_RECORD",
                 "remaining_extent_status": remaining_extent_ledger.get("status"),
             })
-            log(f"  + Remaining-extent ledger on {parent_id}: {remaining_extent_ledger['status']} "
+            log(f"  + Remaining-extent ledger on {parent_id}: {remaining_extent_ledger['status']} [{ledger_extent_code}] "
                 f"({len(children)} conveyance(s), {cum:,.0f} of {p_extent_sqft:,.0f} sqft)")
 
         # ---------------------------------------------------------------------------------
@@ -765,6 +1170,167 @@ class TitleScrutinyEngine:
             requisitions.append("Inspect the schedules of the unresolved identity records listed in the report and confirm they do not concern the target property.")
 
         # ---------------------------------------------------------------------------------
+        # POST-TARGET ADVERSE SWEEP (WP-4): all events registered after target_date on
+        # SAME_PARCEL, by chain owners on PARENT_PARCEL, or adverse chain-citation tripwire.
+        # ---------------------------------------------------------------------------------
+        post_target_events: List[Dict[str, Any]] = []
+        discharged_m_ids_set = {m["mortgage_document_id"] for m in discharged_mortgages}
+        seen_post_ids: Set[str] = set()
+        if target_date is not None:
+            for tx in raw_transactions:
+                d_id = cls._tx_id(tx)
+                if not d_id or d_id == target_doc_id or d_id in seen_post_ids:
+                    continue
+                d_date = cls._tx_date(tx)
+                if d_date is None or d_date <= target_date:
+                    continue
+                cat = cat_of.get(d_id) or T.classify_nature(cls._tx_nature(tx), cls._tx_text(tx))
+                tr = traces.get(d_id) or {}
+                f_entry = funnel_by_doc.get(d_id) or {}
+                execs_raw = T.party_names(tx, "executants")
+                by_target_owner = any(T.parties_match(o, e)[0] for o in target_owners for e in execs_raw)
+                by_chain_owner = any(T.parties_match(c, e)[0] for c in chain_party_names for e in execs_raw)
+                cites_ids_post = cls._cited_ids(tx)
+                cites_chain_post = bool(cites_ids_post & chain_id_set)
+                cites_target_post = target_doc_id in cites_ids_post
+
+                scope = None
+                if d_id in tier1_doc_ids:
+                    scope = "SAME_PARCEL"
+                elif tr.get("disposition") == "PARENT_PARCEL" and by_chain_owner:
+                    scope = "PARENT_PARCEL_CHAIN_OWNER"
+                elif (
+                    cites_chain_post and cat in ("CANCELLATION", "RECTIFICATION", "COURT_ORDER")
+                ) or (
+                    cites_target_post
+                    and f_entry.get("bucket") == "ACTIVE"
+                    and f_entry.get("audit_code") == "FLAG_TRIPWIRE_ADVERSE_CHAIN_LINK"
+                ):
+                    scope = "CHAIN_CITATION"
+
+                if not scope:
+                    continue
+                seen_post_ids.add(d_id)
+
+                reg_date_str = (
+                    (tx.get("registration_particulars", {}).get("dates", {}) or {}).get("registration_date")
+                    or d_date.strftime("%d-%b-%Y")
+                )
+                text_l = (T.normalize_text(cls._tx_nature(tx)) + " " + cls._tx_text(tx)).lower()
+                is_court_release = cat == "COURT_ORDER" and bool(
+                    re.search(r'release|rais|withdraw|lifted|விடுவி|நீக்க', text_l)
+                )
+
+                if scope == "PARENT_PARCEL_CHAIN_OWNER":
+                    event_type = PostTargetEventType.PARENT_PARCEL_EVENT
+                    if cat in ("CANCELLATION", "COURT_ORDER") and not is_court_release:
+                        severity = "HIGH_RISK_DEFECT"
+                        summary = (
+                            f"Post-target {cat.lower()} {d_id} on parent parcel executed by chain owner "
+                            f"after {target_doc_id}."
+                        )
+                        if not any(d_id in r for r in high_risk_reasons):
+                            high_risk_reasons.append(summary)
+                    elif cat == "MORTGAGE" and _verify_discharge(d_id, tx)[0]:
+                        event_type = PostTargetEventType.MORTGAGE_DISCHARGED
+                        severity = "INFO_DISCHARGED"
+                        summary = f"Post-target parent-parcel mortgage {d_id} by chain owner (verified discharged)."
+                    else:
+                        severity = "CONDITIONAL"
+                        summary = (
+                            f"Post-target {cat.lower()} {d_id} by chain owner on parent parcel after "
+                            f"{target_doc_id}; verify target plot is unaffected."
+                        )
+                        if cat in (T.CONVEYANCE_CATEGORIES | {"MORTGAGE", "LEASE", "POWER_OF_ATTORNEY", "RECTIFICATION"}):
+                            if not any(d_id in c for c in conditions):
+                                conditions.append(summary)
+                else:
+                    if cat == "CANCELLATION":
+                        event_type = PostTargetEventType.CANCELLATION
+                        severity = "HIGH_RISK_DEFECT"
+                        summary = f"Post-target cancellation deed {d_id} recorded after {target_doc_id}."
+                    elif cat == "COURT_ORDER":
+                        event_type = PostTargetEventType.COURT_ORDER
+                        severity = "INFO" if is_court_release else "HIGH_RISK_DEFECT"
+                        summary = (
+                            f"Post-target court order release {d_id}."
+                            if is_court_release
+                            else f"Post-target court attachment / injunction {d_id} recorded after {target_doc_id}."
+                        )
+                        if not is_court_release and not any(d_id in r for r in high_risk_reasons):
+                            high_risk_reasons.append(summary)
+                    elif cat == "RECTIFICATION":
+                        event_type = PostTargetEventType.RECTIFICATION
+                        severity = "CONDITIONAL"
+                        summary = f"Post-target rectification deed {d_id} recorded after {target_doc_id}."
+                    elif cat == "MORTGAGE":
+                        if d_id in discharged_m_ids_set:
+                            event_type = PostTargetEventType.MORTGAGE_DISCHARGED
+                            severity = "INFO_DISCHARGED"
+                            summary = f"Post-target mortgage {d_id} (verified discharged on EC)."
+                        else:
+                            event_type = PostTargetEventType.MORTGAGE_ACTIVE
+                            severity = "CONDITIONAL"
+                            summary = f"Post-target active mortgage {d_id} with no verified discharge."
+                            if not any(d_id in c for c in conditions) and not any(
+                                m.get("mortgage_document_id") == d_id for m in active_mortgages
+                            ):
+                                conditions.append(summary)
+                    elif cat in T.CONVEYANCE_CATEGORIES:
+                        if by_target_owner:
+                            event_type = PostTargetEventType.OWNER_TRANSFER
+                            severity = "CONDITIONAL"
+                            summary = (
+                                f"Subsequent {cat.lower()} {d_id} executed by target owner after "
+                                f"{target_doc_id}; title may have transferred."
+                            )
+                            if not any(d_id in c for c in conditions):
+                                conditions.append(summary)
+                        else:
+                            event_type = PostTargetEventType.ADVERSE_CONVEYANCE
+                            severity = "HIGH_RISK_DEFECT"
+                            summary = (
+                                f"Post-target third-party {cat.lower()} {d_id} after {target_doc_id} "
+                                f"(possible double sale / adverse claim)."
+                            )
+                            if not any(d_id in r for r in high_risk_reasons):
+                                high_risk_reasons.append(summary)
+                    elif cat == "POWER_OF_ATTORNEY":
+                        event_type = PostTargetEventType.POWER_OF_ATTORNEY
+                        severity = "CONDITIONAL"
+                        summary = f"Post-target Power of Attorney {d_id} recorded after {target_doc_id}."
+                        if not any(d_id in c for c in conditions):
+                            conditions.append(summary)
+                    elif cat == "LEASE":
+                        event_type = PostTargetEventType.LEASE
+                        severity = "CONDITIONAL"
+                        summary = f"Post-target lease {d_id} recorded after {target_doc_id}."
+                    else:
+                        event_type = PostTargetEventType.OTHER_EVENT
+                        severity = "INFO"
+                        summary = f"Post-target registered instrument {d_id} ({cat}) after {target_doc_id}."
+
+                post_target_events.append({
+                    "document_id": d_id,
+                    "registration_date": reg_date_str,
+                    "_sort_date": d_date,
+                    "nature": cls._tx_nature(tx),
+                    "nature_category": cat,
+                    "event_type": event_type,
+                    "severity": severity,
+                    "scope": scope,
+                    "executed_by_target_owner": by_target_owner,
+                    "executants": [cls._display_party(p) for p in execs_raw],
+                    "claimants": [cls._display_party(p) for p in T.party_names(tx, "claimants")],
+                    **cls._tx_provenance(tx),
+                    "summary": summary,
+                })
+            post_target_events.sort(key=lambda ev: ev["_sort_date"])
+            for ev in post_target_events:
+                ev.pop("_sort_date", None)
+        log(f"  + Post-target adverse sweep: {len(post_target_events)} event(s) after {target_doc_id}")
+
+        # ---------------------------------------------------------------------------------
         # OPINION
         # ---------------------------------------------------------------------------------
         mortgages_only = [m for m in active_mortgages if m.get("encumbrance_type") == "MORTGAGE"]
@@ -900,14 +1466,7 @@ class TitleScrutinyEngine:
         tier1_list.sort(key=lambda x: cls._tx_date(x) or datetime(1900, 1, 1))
         log(f"  + {len(tier1_list)} target-parcel + {len(tier2_list)} related/neighbour + {len(unresolved_list)} unresolved = {len(raw_transactions)} ledger records")
 
-        # WP-3: Deterministic EC Elimination Funnel & append-only ec_elimination_log.json
-        funnel_result = ECEliminationFunnel.run(
-            raw_transactions,
-            target_fp,
-            pr_chain_doc_ids=full_title_chain,
-            chain_parties=chain_party_names,
-            target_plot_override=harvested_plot or "",
-        )
+        # WP-3: Persist append-only ec_elimination_log.json from funnel_result computed after Phase 2
         elim_log_path = os.path.join(run_dir, "ec_elimination_log.json")
         elim_log_payload = write_elimination_log(
             elim_log_path,
@@ -978,6 +1537,16 @@ class TitleScrutinyEngine:
             ],
         }
 
+        # WP-4: Frozen pointer-only, zero-PII LLM handoff contract (Phase-2 Engine D)
+        llm_handoff_candidates = cls._build_llm_handoff_candidates(
+            funnel_result=funnel_result,
+            chain_continuity_steps=chain_continuity_steps,
+            full_title_chain=full_title_chain,
+            tx_lookup=tx_lookup,
+            active_mortgages=active_mortgages,
+            target_doc_id=target_doc_id,
+        )
+
         report_data = {
             "title_scrutiny_audit": {
                 "engine_version": "Engine C 3.0 (Deterministic EC Tracer)",
@@ -1005,12 +1574,15 @@ class TitleScrutinyEngine:
                 "split_containment_analysis": split_containment_records,
                 "remaining_extent_ledger": remaining_extent_ledger,
                 "alterations": alterations,
+                "post_target_events": post_target_events,
                 "active_encumbrances": active_mortgages,
                 "discharged_encumbrances": discharged_mortgages,
                 "parent_parcel_encumbrances": parent_encumbrances,
                 "parent_survey_encumbrances_other_holders": parent_survey_other_encumbrances,
                 "pre_chain_unresolved_records": len(unresolved_pre),
                 "elimination_audit": elimination_audit,
+                "llm_handoff_schema_version": LLM_HANDOFF_SCHEMA_VERSION,
+                "llm_handoff_candidates": llm_handoff_candidates,
                 "reconciliation_summary": {
                     "total_transactions_scanned": len(raw_transactions),
                     "tier1_target_transactions_count": len(tier1_list),

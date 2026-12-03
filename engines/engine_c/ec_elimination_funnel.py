@@ -49,6 +49,48 @@ BOUNDARY RULE OF TWO (``EXCLUDED_BOUNDARY_RULE_OF_TWO``) — ALL 6 CONDITIONS RE
      non-identity cardinal permutation (90 deg CW, 90 deg CCW, 180 deg flip,
      East<->West swap, North<->South swap). If >= 2 sides match under rotation/swap,
      the row stays ``PARKED`` with ``orientation_shift_suspected = True``.
+
+EXPLICIT 18-CODE MAPPING & ROW 18c (SINGLE SOURCE OF TRUTH):
+  ACTIVE (7):
+    - Row 1   : ``doc_id in pr_chain_doc_ids`` -> ``RETAINED_TARGET_CHAIN``
+    - Row 3   : ``SAME_PARCEL`` + ``COURT_ORDER`` -> ``FLAG_COURT_ATTACHMENT``
+    - Row 4   : ``SAME_PARCEL`` + ``CANCELLATION`` -> ``FLAG_DEED_CANCELLATION``
+    - Row 6   : ``SAME_PARCEL`` + unsatisfied ``MORTGAGE`` -> ``FLAG_ACTIVE_MORTGAGE``
+    - Row 8   : ``SAME_PARCEL`` + ``CONVEYANCE_CATEGORIES`` (outside PR chain) -> ``FLAG_SAME_PLOT_DOUBLE_SALE``
+    - Row 9   : ``SAME_PARCEL`` + other registered claim -> ``RETAINED_TARGET_ENCUMBRANCE_OR_CLAIM``
+    - Row 18a : Hard Safety Tripwire (``cites_chain`` + adverse nature) -> ``FLAG_TRIPWIRE_ADVERSE_CHAIN_LINK``
+  PARKED (4):
+    - Row 10  : ``CONFLICTING_IDENTITY`` (default) -> ``PARKED_CONFLICTING_IDENTITY``
+    - Row 11  : ``PARENT_PARCEL`` -> ``PARKED_PARENT_PRE_SUBDIVISION``
+    - Row 13  : ``INSUFFICIENT_EVIDENCE`` (any Rule-of-Two guard blocks exclusion) -> ``PARKED_INSUFFICIENT_EVIDENCE``
+    - Row 18b : Hard Safety Tripwire (``party_link`` or non-adverse ``cites_chain``) -> ``PARKED_SAFETY_TRIPWIRE_CHAIN_LINK``
+  ELIMINATED (7):
+    - Row 2   : Local-body Road/OSR/Park gift (``plot_eq=False``, ``flat_eq=False``) -> ``EXCLUDED_ROAD_OSR_GIFT``
+    - Row 5/7 : 1-to-1 verified discharged mortgage & its discharge receipt -> ``EXCLUDED_DISCHARGED_MORTGAGE``
+    - Row 12  : ``INSUFFICIENT_EVIDENCE`` passing all 6 Rule-of-Two conditions -> ``EXCLUDED_BOUNDARY_RULE_OF_TWO``
+    - Row 14  : ``SIBLING_OR_REMAINDER`` (tripwire clear) -> ``EXCLUDED_DISJOINT_SUBDIVISION``
+    - Row 15  : ``SAME_LAND_DIFFERENT_UNIT`` (tripwire clear) -> ``EXCLUDED_COMPANION_FLAT``
+    - Row 16  : ``NEIGHBOR`` (tripwire clear) -> ``EXCLUDED_COMPANION_PLOT``
+    - Row 17  : ``UNRELATED_PARCEL`` (tripwire clear) -> ``EXCLUDED_UNRELATED_SURVEY``
+
+  ROW 18c — MASTER POA / PROMOTER COMPANION-UNIT TRIPWIRE NARROWING (OPT-IN):
+    Narrow carve-out on the Safety Tripwire (rows 15/16/18) for layouts sold by a
+    promoter under a shared master/umbrella POA. Reuses ``EXCLUDED_COMPANION_PLOT``
+    (``plot_diff``) or ``EXCLUDED_COMPANION_FLAT`` (``flat_diff``) ONLY when ALL 7
+    conditions hold simultaneously (otherwise falls through to Row 18a / 18b / 10):
+      1. ``cites_chain or party_link`` triggered (strictly a tripwire narrowing).
+      2. Explicit ``plot_diff`` or ``flat_diff`` with ``plot_eq=False``,
+         ``flat_eq=False``, ``door_eq=False``.
+      3. ``len(bsim["matched_sides"]) < 3`` (guards against plot-number typos that
+         match the target parcel's own boundaries).
+      4. ``nature_category not in ("CANCELLATION", "COURT_ORDER")`` (master POA
+         cancellation or court attachment ALWAYS trips the tripwire into ACTIVE).
+      5. Caller explicitly supplied ``parent_or_poa_doc_ids`` or
+         ``promoter_or_poa_parties`` (zero silent inference).
+      6. If ``cites_chain``, every cited chain doc is in ``parent_or_poa_doc_ids``
+         (never the target deed itself).
+      7. If ``party_link``, every matched chain party is in ``promoter_or_poa_parties``
+         (never the target buyer/owner).
 """
 
 from __future__ import annotations
@@ -153,13 +195,7 @@ _ROAD_OSR_TEXT_RE = re.compile(
     re.I,
 )
 
-_CARDINAL_PERMUTATIONS: Tuple[Tuple[str, Dict[str, str]], ...] = (
-    ("ROTATED_90_CW", {"north": "east", "east": "south", "south": "west", "west": "north"}),
-    ("ROTATED_90_CCW", {"north": "west", "west": "south", "south": "east", "east": "north"}),
-    ("ROTATED_180", {"north": "south", "south": "north", "east": "west", "west": "east"}),
-    ("SWAPPED_EW", {"north": "north", "south": "south", "east": "west", "west": "east"}),
-    ("SWAPPED_NS", {"north": "south", "south": "north", "east": "east", "west": "west"}),
-)
+_CARDINAL_PERMUTATIONS = T._CARDINAL_PERMUTATIONS
 
 
 # ---------------------------------------------------------------------------
@@ -258,21 +294,8 @@ def detect_boundary_orientation_shift(
     target_bounds: Dict[str, str],
     cand_bounds: Dict[str, str],
 ) -> Dict[str, Any]:
-    """Check whether >= 2 cardinal sides match under any non-identity rotation or
-    axis swap (90 CW, 90 CCW, 180 flip, E<->W swap, N<->S swap)."""
-    best_kind = ""
-    best_matched: List[str] = []
-    for kind, mapping in _CARDINAL_PERMUTATIONS:
-        remapped = {dst_side: cand_bounds.get(src_side, "") for src_side, dst_side in mapping.items()}
-        sim = T.boundary_similarity(target_bounds, remapped)
-        if len(sim["matched_sides"]) > len(best_matched):
-            best_matched = list(sim["matched_sides"])
-            best_kind = kind
-    return {
-        "orientation_shift_suspected": len(best_matched) >= 2,
-        "best_permutation": best_kind if len(best_matched) >= 2 else "",
-        "permuted_matched_sides": best_matched,
-    }
+    """Single source of truth delegated to ``ec_property_tracer.detect_boundary_orientation_shift``."""
+    return T.detect_boundary_orientation_shift(target_bounds, cand_bounds)
 
 
 def _is_road_or_osr_local_body_gift(
