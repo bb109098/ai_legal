@@ -32,6 +32,7 @@ from ec_elimination_funnel import (  # noqa: E402
     ECEliminationFunnel,
     write_elimination_log,
 )
+from title_tree_builder import build_title_tree, write_title_tree  # noqa: E402
 
 class TitleRiskStatus:
     CLEAR = "CLEAR"
@@ -1672,6 +1673,39 @@ class TitleScrutinyEngine:
             "unresolved_identity_records": unresolved_list,
             "identity_trace": identity_trace,
         }
+
+        # WP-5: verified Title Tree (07_title_tree.json + FINAL_OUTPUT/Title_Tree.{json,html}).
+        # A tree failure never aborts scrutiny, but it is recorded in the report, never hidden.
+        try:
+            title_tree = build_title_tree(
+                report_data,
+                tx_lookup=tx_lookup,
+                full_title_chain=full_title_chain,
+                pr_citations_map=pr_citations_map,
+                cited_ids_map={d: sorted(cls._cited_ids(tx)) for d, tx in tx_lookup.items()},
+                cat_of=cat_of,
+                tier1_doc_ids=[cls._tx_id(t) for t in tier1_list],
+                run_label=os.path.basename(os.path.abspath(run_dir)),
+            )
+            tree_paths = write_title_tree(run_dir, title_tree)
+            report_data["title_scrutiny_audit"]["title_tree"] = {
+                "status": "WRITTEN",
+                "schema_version": title_tree["schema_version"],
+                "json_file": os.path.basename(tree_paths["run_json"]),
+                "html_file": os.path.join("FINAL_OUTPUT", os.path.basename(tree_paths["final_html"])),
+                "verification_passed": title_tree["verification"]["passed"],
+                "chain_top_status": title_tree["chain_top"]["top_status"],
+                "node_count": title_tree["summary"]["node_count"],
+            }
+            log(f"[✓] Published Title Tree -> {tree_paths['run_json']} "
+                f"(verification {'PASSED' if title_tree['verification']['passed'] else 'FAILED'})")
+            if not title_tree["verification"]["passed"]:
+                for v in title_tree["verification"]["violations"]:
+                    log(f"  [!] Title Tree check failed: {v['check_id']}: {v['detail']}")
+        except Exception as e_tree:  # noqa: BLE001
+            report_data["title_scrutiny_audit"]["title_tree"] = {
+                "status": "FAILED", "error": f"{type(e_tree).__name__}: {e_tree}"}
+            log(f"  [!] Title Tree could not be built: {type(e_tree).__name__}: {e_tree}")
 
         report_json_path = os.path.join(run_dir, "06_title_scrutiny_report.json")
         with open(report_json_path, "w", encoding="utf-8") as fp:
