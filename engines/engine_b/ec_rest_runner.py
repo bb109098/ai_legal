@@ -51,7 +51,9 @@ from engines.engine_b.ec_rest_query import (
     split_sro_id,
     survey_wise_body,
 )
+from engines.engine_b.ec_website_counter import CountSourceUnavailable, WebsiteDailyLimit
 from engines.engine_b.ec_rest_split import (
+    KIND_COUNT as KIND_COUNT_RESULT,
     KIND_OVERFLOW_NO_COUNT,
     CountResult,
     RestSplitError,
@@ -272,6 +274,7 @@ def run_rest_union_queries(
     log: Optional[LogFn] = None,
     today: Optional[date] = None,
     ledger: Optional[Any] = None,
+    count_source: Optional[Callable[[Mapping[str, Any]], Callable[[str, str], CountResult]]] = None,
 ) -> Dict[str, Any]:
     """Fetch official ECs for every union query. Never MailEC. Never log deviceUUID."""
     summary: Dict[str, Any] = {
@@ -298,6 +301,7 @@ def run_rest_union_queries(
                 log=log,
                 today=today,
                 ledger=ledger,
+                count_source=count_source,
                 error_streak_holder={"n": error_streak},
             )
             error_streak = rec.pop("_error_streak", error_streak)
@@ -335,7 +339,7 @@ def run_rest_union_queries(
             # caller can decide, but keep the paths.
             summary["status"] = STATUS_PARTIAL
         return summary
-    except RestDailyLimit as exc:
+    except (RestDailyLimit, WebsiteDailyLimit) as exc:
         _safe_log(log, "[!] REST daily search limit (1015). Not falling back to the website path.")
         summary["status"] = STATUS_FAILED
         summary["reason"] = REASON_DAILY_LIMIT
@@ -377,6 +381,7 @@ def _run_one_union(
     today: Optional[date],
     error_streak_holder: Dict[str, int],
     ledger: Optional[Any] = None,
+    count_source: Optional[Callable[[Mapping[str, Any]], Callable[[str, str], CountResult]]] = None,
 ) -> Dict[str, Any]:
     qid = str(union.get("query_id") or union.get("sro_name") or "union")
     sro_name = str(union.get("sro_name") or "")
@@ -559,8 +564,67 @@ def _run_one_union(
             % (parent_start, parent_end, left[0], left[1], right[0], right[1]),
         )
 
-    _safe_log(log, "      [TIER 1 | full period] Checking %s to %s first." % (date_start, date_end))
-    windows = plan_verified_windows(count_fn, date_start, date_end, on_split=on_split)
+    site_probe = None
+    if count_source is not None:
+        try:
+            site_probe = count_source(union)
+        except CountSourceUnavailable as exc:
+            _safe_log(log, "      [!] The website record count is not available (%s). Counting over REST instead." % exc.reason)
+        except WebsiteDailyLimit as exc:
+            raise RestDailyLimit(str(exc))
+
+    site_counts: Dict[Tuple[str, str], int] = {}
+    site_windows = None
+    if site_probe is not None:
+        rec["count_source"] = "website"
+
+        def site_count_fn(start: str, end: str) -> CountResult:
+            _search_cooldown(log)
+            try:
+                result = site_probe(start, end)
+            except WebsiteDailyLimit as exc:
+                raise RestDailyLimit(str(exc))
+            finally:
+                _LAST_SEARCH_CALL["t"] = time.time()
+            if result.kind == KIND_COUNT_RESULT:
+                site_counts[(start, end)] = int(result.count or 0)
+                if int(result.count or 0) > rest_max_download_records():
+                    _safe_log(log, "      [i] %s to %s: the website shows %s records, over the %s limit. Dates will be shortened."
+                              % (start, end, result.count, limit_n))
+                else:
+                    _safe_log(log, "      [TIER 3 | website count ok] %s to %s shows %s records, under the %s limit. Nothing was printed."
+                              % (start, end, result.count, limit_n))
+            else:
+                _safe_log(log, "      [TIER 3 | website count ok] %s to %s shows no records (verified nil). No REST call is needed."
+                          % (start, end))
+            return result
+
+        _safe_log(log, "      [TIER 1 | full period] Reading the website record count for %s to %s first (no printing, no REST)."
+                  % (date_start, date_end))
+        try:
+            site_windows = plan_verified_windows(site_count_fn, date_start, date_end, on_split=on_split)
+        except CountSourceUnavailable as exc:
+            site_windows = None
+            rec["count_source"] = "rest"
+            _safe_log(log, "      [!] The website count stopped working (%s). Counting over REST instead." % exc.reason)
+    else:
+        rec["count_source"] = "rest"
+
+    if site_windows is None:
+        _safe_log(log, "      [TIER 1 | full period] Checking %s to %s first over REST." % (date_start, date_end))
+        windows = plan_verified_windows(count_fn, date_start, date_end, on_split=on_split)
+    else:
+        _safe_log(
+            log,
+            "      [TIER 3 | plan] The website counts give %s window(s), each under the limit. Each one now gets one REST download, "
+            "checked against the PDF footer count and header dates." % len(site_windows),
+        )
+        windows = []
+        for planned in site_windows:
+            if planned.status == "nil" or int(planned.count or 0) == 0:
+                windows.append(planned)
+                continue
+            windows.extend(plan_verified_windows(count_fn, planned.date_start, planned.date_end, on_split=on_split))
     rec["pdf_seen"] = pdf_seen["n"] > 0
     if not coverage_has_no_gaps(windows, date_start, date_end):
         raise RestSplitError("COVERAGE_GAP", "accepted windows do not cover %s to %s" % (date_start, date_end))
@@ -583,6 +647,7 @@ def _run_one_union(
             "pdf_saved": None,
             "fullwidth_pdf": None,
             "verification": header_check.get((window.date_start, window.date_end), ""),
+            "website_count": site_counts.get((window.date_start, window.date_end)),
         }
         if window.status == "nil" or int(window.count or 0) == 0:
             rec["windows"].append(item)

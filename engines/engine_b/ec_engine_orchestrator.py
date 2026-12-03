@@ -562,6 +562,15 @@ class ECEngineOrchestrator:
             if active_client is None:
                 # Live client: UUID stays in a gitignored local file and is not logged.
                 active_client = RestEcClient(device_uuid=load_or_create_device_uuid())
+            count_source = None
+            if rest_client is None and os.environ.get("AI_LEGAL_EC_COUNT_SOURCE", "website").strip().lower() != "rest":
+                from engines.engine_b.ec_website_counter import WebsiteCountSource
+                _site_counter = WebsiteCountSource(
+                    ledger=ledger,
+                    resolve_sro=lambda name: ECEngineOrchestrator.resolve_search_sro(name, log=log),
+                    log=log,
+                )
+                count_source = _site_counter.for_union
             rest_summary = run_rest_union_queries(
                 plan.get("union_queries") or [],
                 downloads_dir=layout["downloads"],
@@ -570,6 +579,7 @@ class ECEngineOrchestrator:
                 harvested_envelope=plan.get("harvested_envelope") or {},
                 log=log,
                 ledger=ledger,
+                count_source=count_source,
             )
             rest_summary["enabled"] = True
             plan["rest_ec"] = {k: v for k, v in rest_summary.items() if k != "enabled"}
