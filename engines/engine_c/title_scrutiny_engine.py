@@ -28,6 +28,10 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 import ec_property_tracer as T  # noqa: E402  deterministic identity / nature / coverage layer
+from ec_elimination_funnel import (  # noqa: E402
+    ECEliminationFunnel,
+    write_elimination_log,
+)
 
 class TitleRiskStatus:
     CLEAR = "CLEAR"
@@ -896,6 +900,84 @@ class TitleScrutinyEngine:
         tier1_list.sort(key=lambda x: cls._tx_date(x) or datetime(1900, 1, 1))
         log(f"  + {len(tier1_list)} target-parcel + {len(tier2_list)} related/neighbour + {len(unresolved_list)} unresolved = {len(raw_transactions)} ledger records")
 
+        # WP-3: Deterministic EC Elimination Funnel & append-only ec_elimination_log.json
+        funnel_result = ECEliminationFunnel.run(
+            raw_transactions,
+            target_fp,
+            pr_chain_doc_ids=full_title_chain,
+            chain_parties=chain_party_names,
+            target_plot_override=harvested_plot or "",
+        )
+        elim_log_path = os.path.join(run_dir, "ec_elimination_log.json")
+        elim_log_payload = write_elimination_log(
+            elim_log_path,
+            funnel_result,
+            run_label=os.path.basename(os.path.abspath(run_dir)),
+        )
+        log(
+            f"  [✓] EC Elimination Funnel -> {elim_log_path} "
+            f"(ACTIVE={funnel_result['counts_by_bucket']['ACTIVE']}, "
+            f"PARKED={funnel_result['counts_by_bucket']['PARKED']}, "
+            f"ELIMINATED={funnel_result['counts_by_bucket']['ELIMINATED']})"
+        )
+
+        # Ensure discharged mortgages identified by the funnel surface cleanly in
+        # discharged_encumbrances (ELIMINATED means excluded from active hazards,
+        # never silently hidden from the scrutiny report).
+        existing_discharged_mids = {
+            str(m.get("mortgage_document_id") or "") for m in discharged_mortgages
+        }
+        for e in funnel_result["eliminated_entries"]:
+            if e["audit_code"] == "EXCLUDED_DISCHARGED_MORTGAGE" and e.get("discharge_doc_id"):
+                mid = e["document_id"]
+                if mid not in existing_discharged_mids:
+                    discharged_mortgages.append({
+                        "mortgage_document_id": mid,
+                        "matching_discharge_deed": e["discharge_doc_id"],
+                        "status": "DISCHARGED",
+                        "label": e["downstream_label"] or f"Discharged: Doc {mid} via Receipt {e['discharge_doc_id']}",
+                        "source": "ec_elimination_funnel",
+                        "ec_serial": e.get("ec_serial"),
+                        "source_pdf": e.get("source_pdf"),
+                        "source_page": e.get("source_page"),
+                    })
+                    existing_discharged_mids.add(mid)
+
+        elimination_audit = {
+            "log_file": os.path.basename(elim_log_path),
+            "schema_version": funnel_result["schema_version"],
+            "total_evaluated": funnel_result["total_evaluated"],
+            "counts_by_bucket": funnel_result["counts_by_bucket"],
+            "counts_by_code": funnel_result["counts_by_code"],
+            "tripwire_escalations_count": funnel_result["tripwire_escalations_count"],
+            "log_run_count": elim_log_payload["run_count"],
+            "discharged_encumbrances_labeled": funnel_result["discharged_encumbrances_labeled"],
+            "eliminated_entries_summary": [
+                {
+                    "document_id": e["document_id"],
+                    "audit_code": e["audit_code"],
+                    "label": e["downstream_label"] or f"Excluded ({e['audit_code']}): Doc {e['document_id']}",
+                    "reason": e["reason"],
+                    "ec_serial": e["ec_serial"],
+                    "source_pdf": e["source_pdf"],
+                    "source_page": e["source_page"],
+                }
+                for e in funnel_result["eliminated_entries"]
+            ],
+            "parked_entries_summary": [
+                {
+                    "document_id": e["document_id"],
+                    "audit_code": e["audit_code"],
+                    "reason": e["reason"],
+                    "tripwire_triggered": e["tripwire_triggered"],
+                    "ec_serial": e["ec_serial"],
+                    "source_pdf": e["source_pdf"],
+                    "source_page": e["source_page"],
+                }
+                for e in funnel_result["parked_entries"]
+            ],
+        }
+
         report_data = {
             "title_scrutiny_audit": {
                 "engine_version": "Engine C 3.0 (Deterministic EC Tracer)",
@@ -928,6 +1010,7 @@ class TitleScrutinyEngine:
                 "parent_parcel_encumbrances": parent_encumbrances,
                 "parent_survey_encumbrances_other_holders": parent_survey_other_encumbrances,
                 "pre_chain_unresolved_records": len(unresolved_pre),
+                "elimination_audit": elimination_audit,
                 "reconciliation_summary": {
                     "total_transactions_scanned": len(raw_transactions),
                     "tier1_target_transactions_count": len(tier1_list),

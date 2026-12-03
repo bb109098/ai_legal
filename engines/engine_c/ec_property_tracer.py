@@ -483,7 +483,16 @@ def _landmark_key(v: str) -> str:
     v = re.sub(r'(?:அவர்களின்|அவர்களுக்கு|சொந்தமான|உள்ள|belonging\s*to|property\s*of|of|by|the|திரு\.?|திருமதி)', ' ', v)
     v = re.sub(_DATIVE, '', v.strip())
     v = re.sub(r'[\s\.\,\-\(\)\'"]+', '', v)
-    v = v.replace("ft", "அடி").replace("feet", "அடி").replace("road", "ரோடு").replace("ரோட்டு", "ரோடு").replace("ரோட்", "ரோடு")
+    for src, dst in (
+        ("feet", "அடி"), ("ft", "அடி"),
+        ("road", "ரோடு"), ("ரோட்டு", "ரோடு"), ("ரோட்", "ரோடு"),
+        ("street", "தெரு"),
+        ("plotno", "மனை"), ("plot", "மனை"), ("பிளாட்", "மனை"), ("மனையிடம்", "மனை"),
+        ("surveyno", "சர்வே"), ("survey", "சர்வே"), ("புலஎண்", "சர்வே"), ("புலம்", "சர்வே"),
+        ("canal", "வாய்க்கால்"), ("channel", "வாய்க்கால்"),
+        ("house", "வீடு"), ("land", "நிலம்"), ("layout", "லேஅவுட்"),
+    ):
+        v = v.replace(src, dst)
     return v
 
 
