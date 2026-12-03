@@ -77,3 +77,21 @@ def parse_entry_count_from_pdf(source: Union[str, bytes]) -> int:
 def footer_counts_in_texts(texts: Iterable[str]) -> List[int]:
     """Helper for tests: parse each text independently."""
     return [parse_entry_count_from_text(t) for t in texts]
+
+_PERIOD_RE = re.compile(
+    r"Search\s*Period\s*[:/]*\s*(\d{1,2}-[A-Za-z]{3}-\d{4})\s*[-\u2013to]+\s*(\d{1,2}-[A-Za-z]{3}-\d{4})",
+    re.IGNORECASE,
+)
+
+
+def parse_search_period_from_text(text: str):
+    """Return ``(start, end)`` from the certificate header ``Search Period`` line, or ``None``."""
+    match = _PERIOD_RE.search(text or "")
+    if not match:
+        return None
+    return match.group(1), match.group(2)
+
+
+def parse_search_period_from_pdf(source: Union[str, bytes]):
+    return parse_search_period_from_text(extract_pdf_text(source))
+

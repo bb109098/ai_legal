@@ -47,9 +47,21 @@ UNION = {
 }
 
 
-def _pdf_json() -> bytes:
-    raw = FIXTURE_PDF.read_bytes()
-    return json.dumps({"base64String": base64.b64encode(raw).decode("ascii")}).encode()
+def _pdf_json(start: str = "01-Jan-1975", end: str = "01-Dec-2026", count: int = 42, header: bool = True) -> bytes:
+    """A small official-style certificate: header with the search period, footer with the entry count."""
+    import io
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+
+    buf = io.BytesIO()
+    pdf = canvas.Canvas(buf, pagesize=A4)
+    pdf.drawString(40, 800, "Certificate of Encumbrance on Property")
+    pdf.drawString(40, 785, "S.R.O /: Trichy Joint 1    Date /: 02-Dec-2026")
+    if header:
+        pdf.drawString(40, 770, "Search Period: %s - %s" % (start, end))
+    pdf.drawString(40, 755, "Number of Entries: %s" % count)
+    pdf.save()
+    return json.dumps({"base64String": base64.b64encode(buf.getvalue()).decode("ascii")}).encode()
 
 
 class RecordingTransport:
@@ -70,7 +82,14 @@ class RecordingTransport:
         if self.behavior == "split":
             if start == "01-Jan-1975" and end == "01-Dec-2026":
                 return 200, {"Content-Type": "application/json;char=utf-8; charset=UTF-8"}, b""
-            return 200, {"Content-Type": "application/json;char=utf-8; charset=UTF-8"}, _pdf_json()
+            return 200, {"Content-Type": "application/json;char=utf-8; charset=UTF-8"}, _pdf_json(start, end)
+        if self.behavior == "small":
+            return 200, {"Content-Type": "application/json"}, _pdf_json(start, end, 42)
+        if self.behavior == "over_limit_pdf":
+            count = 200 if (start, end) == ("01-Jan-1975", "01-Dec-2026") else 60
+            return 200, {"Content-Type": "application/json"}, _pdf_json(start, end, count)
+        if self.behavior == "wrong_header":
+            return 200, {"Content-Type": "application/json"}, _pdf_json("01-Jan-1999", "01-Dec-2001", 5)
         raise AssertionError("unknown behavior")
 
 
@@ -108,15 +127,17 @@ def test_empty_200_date_splits_and_saves_official_pdfs(tmp_path):
         assert Path(path).read_bytes().startswith(b"%PDF")
         assert path.endswith(".pdf")
         assert "_fullwidth" not in Path(path).name  # official files stay official
-    # The full 1975–yesterday range is not sent. The first call is a short slice
-    # that is already under the record limit. Never MailEC.
+    # Tier 1 is the full period. It overflowed, so two halves were checked. Never MailEC.
     first = transport.calls[0]["body"]
+    assert (first["ecPeriodStartDate"], first["ecPeriodEndDate"]) == ("01-Jan-1975", "01-Dec-2026")
+    assert len(transport.calls) == 3
+    left, right = transport.calls[1]["body"], transport.calls[2]["body"]
+    assert left["ecPeriodStartDate"] == "01-Jan-1975" and right["ecPeriodEndDate"] == "01-Dec-2026"
     assert first["sroId"] == "20445"
-    assert first["ecPeriodStartDate"] == "01-Jan-1975"
-    assert first["ecPeriodEndDate"] != "01-Dec-2026"
     assert len(first["frmECSurveyBeans"]) == 4
-    assert all(c["body"]["ecPeriodEndDate"] != "01-Dec-2026" or c["body"]["ecPeriodStartDate"] != "01-Jan-1975"
-               for c in transport.calls)
+    joined_log = "\n".join(logs)
+    assert "TIER 0" in joined_log and "TIER 1" in joined_log and "TIER 2" in joined_log
+    assert "TIER 3" in joined_log and "TIER 4" in joined_log
     villages = {b["villageName"] for b in first["frmECSurveyBeans"]}
     assert villages == {"K-Abishekapuram", "Ward -AG (K.Abishekapuram)"}
     assert "K.Abishekapuram" not in villages
@@ -162,7 +183,7 @@ def test_office_name_resolves_from_the_official_list_and_villages_load_before_se
         if url.endswith("loadVillage"):
             payload = [{"optionText": "K-Abishekapuram", "optionValue": "17908"}]
             return 200, {"Content-Type": "application/json"}, json.dumps(payload).encode()
-        return 200, {"Content-Type": "application/json"}, _pdf_json()
+        return 200, {"Content-Type": "application/json"}, _pdf_json(body["ecPeriodStartDate"], body["ecPeriodEndDate"], 7)
 
     union = {
         "query_id": "UQ_01_Trichy_Joint_1",
@@ -183,9 +204,8 @@ def test_office_name_resolves_from_the_official_list_and_villages_load_before_se
     assert calls[0][0].endswith("loadVillage") and calls[0][1]["sroId"] == "20445"
     search = calls[1][1]
     assert search["sroId"] == "20445"
-    assert search["ecPeriodEndDate"] != "04-Dec-2026"
-    assert search["ecPeriodStartDate"] == "01-Jan-1975"
-    assert all(c[1].get("ecPeriodEndDate") != "04-Dec-2026" for c in calls[1:])
+    assert (search["ecPeriodStartDate"], search["ecPeriodEndDate"]) == ("01-Jan-1975", "03-Dec-2026")
+    assert len(calls) == 2
 
 
 def test_unknown_office_name_does_not_call_the_portal(tmp_path):
@@ -221,3 +241,59 @@ def test_rest_stage_not_started_under_pytest_without_client():
     assert rest_stage_allowed(simulate_live_portal=True, rest_client=None, in_pytest=False) is False
     assert rest_stage_allowed(simulate_live_portal=False, rest_client=object(), in_pytest=True) is True
     assert rest_stage_allowed(simulate_live_portal=False, rest_client=None, in_pytest=False) is True
+
+
+
+def _run(tmp_path, behavior, **kw):
+    client, transport = _client(behavior)
+    logs: List[str] = []
+    summary = run_rest_union_queries(
+        [UNION], downloads_dir=str(tmp_path), client=client, village_ids=VILLAGE_IDS,
+        log=logs.append, today=date(2026, 12, 2), **kw,
+    )
+    return summary, transport, logs
+
+
+def test_under_the_limit_full_period_is_one_call_and_one_pdf(tmp_path):
+    summary, transport, _ = _run(tmp_path, "small")
+    assert summary["status"] == STATUS_OK
+    assert len(transport.calls) == 1
+    body = transport.calls[0]["body"]
+    assert (body["ecPeriodStartDate"], body["ecPeriodEndDate"]) == ("01-Jan-1975", "01-Dec-2026")
+    assert len(summary["pdf_paths"]) == 1
+    query = summary["queries"][0]
+    assert query["total_entries"] == 42 and query["portal_hits"] == 1
+    assert query["windows"][0]["verification"] == "header period matches"
+
+
+def test_a_pdf_over_the_limit_is_not_kept_and_the_period_is_halved(tmp_path):
+    summary, transport, logs = _run(tmp_path, "over_limit_pdf")
+    assert summary["status"] == STATUS_OK
+    assert len(transport.calls) == 3
+    assert len(summary["pdf_paths"]) == 2
+    assert all("1975_to_01Dec2026" not in p and "01Jan1975_to_01Dec2026" not in p for p in summary["pdf_paths"])
+    assert summary["queries"][0]["total_entries"] == 120
+
+
+def test_a_pdf_for_the_wrong_dates_is_not_accepted(tmp_path):
+    summary, transport, _ = _run(tmp_path, "wrong_header")
+    assert summary["status"] == STATUS_FAILED
+    assert summary["reason"] == "WINDOW_MISMATCH"
+    assert summary["pdf_paths"] == []
+
+
+def test_no_hits_left_stops_before_the_portal_is_called(tmp_path):
+    from ec_request_ledger import RequestLedger
+    ledger = RequestLedger(str(tmp_path / "ledger.json"), budget=0)
+    summary, transport, _ = _run(tmp_path, "small", ledger=ledger)
+    assert summary["status"] == STATUS_FAILED
+    assert summary["reason"] == "BUDGET_EXHAUSTED"
+    assert transport.calls == []
+
+
+def test_each_search_is_counted_in_the_daily_ledger(tmp_path):
+    from ec_request_ledger import RequestLedger
+    ledger = RequestLedger(str(tmp_path / "ledger.json"), budget=100)
+    summary, transport, _ = _run(tmp_path, "split", ledger=ledger)
+    assert summary["status"] == STATUS_OK
+    assert ledger.snapshot()["search"] == len(transport.calls) == 3

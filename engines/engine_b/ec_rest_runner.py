@@ -18,11 +18,18 @@ No live HTTP happens unless the supplied client uses a live transport.
 from __future__ import annotations
 
 import os
+import random
 import re
+import time
 from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
-from engines.engine_b.ec_constants import rest_max_download_records
-from engines.engine_b.ec_rest_footer import FooterCountError, parse_entry_count_from_pdf
+from engines.engine_b.ec_constants import rest_cooldown_jitter_s, rest_cooldown_s, rest_max_download_records
+from engines.engine_b.ec_rest_footer import (
+    FooterCountError,
+    extract_pdf_text,
+    parse_entry_count_from_text,
+    parse_search_period_from_text,
+)
 from engines.engine_b.ec_rest_http import (
     KIND_DAILY_LIMIT,
     KIND_DOC_LIST,
@@ -48,7 +55,8 @@ from engines.engine_b.ec_rest_split import (
     KIND_OVERFLOW_NO_COUNT,
     CountResult,
     RestSplitError,
-    plan_sure_windows,
+    coverage_has_no_gaps,
+    plan_verified_windows,
 )
 
 STATUS_OK = "ok"
@@ -220,6 +228,27 @@ def _maybe_fullwidth(official_path: str, log: Optional[LogFn] = None) -> Optiona
     return None
 
 
+_LAST_SEARCH_CALL = {"t": 0.0}
+
+
+def _search_cooldown(log: Optional[LogFn]) -> None:
+    """Pause so two EC searches are never fired back to back."""
+    base = rest_cooldown_s()
+    jitter = rest_cooldown_jitter_s()
+    if base <= 0 and jitter <= 0:
+        return
+    wait = base + (random.uniform(0.0, jitter) if jitter > 0 else 0.0)
+    elapsed = time.time() - _LAST_SEARCH_CALL["t"]
+    remaining = wait - elapsed
+    if remaining > 0:
+        _safe_log(log, "      [wait] %.1f s pause before the next portal search" % remaining)
+        time.sleep(remaining)
+
+
+def _window_days(start: str, end: str) -> int:
+    return (parse_rest_date(end) - parse_rest_date(start)).days + 1
+
+
 class RestDailyLimit(Exception):
     """Official 1015 — stop this install for the IST day. Do not fallback."""
 
@@ -242,6 +271,7 @@ def run_rest_union_queries(
     harvested_envelope: Optional[Mapping[str, Any]] = None,
     log: Optional[LogFn] = None,
     today: Optional[date] = None,
+    ledger: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Fetch official ECs for every union query. Never MailEC. Never log deviceUUID."""
     summary: Dict[str, Any] = {
@@ -267,6 +297,7 @@ def run_rest_union_queries(
                 envelope=harvested_envelope,
                 log=log,
                 today=today,
+                ledger=ledger,
                 error_streak_holder={"n": error_streak},
             )
             error_streak = rec.pop("_error_streak", error_streak)
@@ -345,6 +376,7 @@ def _run_one_union(
     log: Optional[LogFn],
     today: Optional[date],
     error_streak_holder: Dict[str, int],
+    ledger: Optional[Any] = None,
 ) -> Dict[str, Any]:
     qid = str(union.get("query_id") or union.get("sro_name") or "union")
     sro_name = str(union.get("sro_name") or "")
@@ -398,20 +430,38 @@ def _run_one_union(
         _safe_log(log, "      [i] %s: date check before the portal call — %s. Searching %s to %s."
                   % (qid, date_note, date_start, date_end))
     beans = iter_beans(units)
+    limit_n = rest_max_download_records() + 1
+    hits_left = ""
+    if ledger is not None:
+        try:
+            hits_left = ", %s portal hit(s) left today" % ledger.remaining()
+        except Exception:
+            hits_left = ""
     _safe_log(
         log,
-        "      [REST] %s: combined surveyWise, %s bean(s), %s to %s (MailEC never used)"
-        % (qid, len(beans), date_start, date_end),
+        "      [TIER 0 | checks passed] %s: office %s, %s village(s), %s survey bean(s); dates %s to %s "
+        "(end is yesterday or earlier); record limit is under %s%s. MailEC is never used."
+        % (qid, sro_id, len(units), len(beans), date_start, date_end, limit_n, hits_left),
     )
 
     cache: Dict[Tuple[str, str], ClassifiedRestResponse] = {}
+    header_check: Dict[Tuple[str, str], str] = {}
     pdf_seen = {"n": 0}
     empty_child = {"n": 0}
+    hits = {"n": 0}
 
     def _fetch(start: str, end: str) -> ClassifiedRestResponse:
         key = (start, end)
         if key in cache:
             return cache[key]
+        if ledger is not None:
+            if not ledger.can_afford(1):
+                raise RestSplitError(
+                    "BUDGET_EXHAUSTED",
+                    "no portal hits left in today's budget; stopping before the search for %s to %s" % (start, end),
+                    date_start=start,
+                    date_end=end,
+                )
         body = survey_wise_body(
             sro_id=sro_id,
             reg_sro_name=sro_name,
@@ -419,7 +469,14 @@ def _run_one_union(
             date_start=start,
             date_end=end,
         )
-        resp = client.survey_wise(body)
+        _search_cooldown(log)
+        try:
+            resp = client.survey_wise(body)
+        finally:
+            _LAST_SEARCH_CALL["t"] = time.time()
+        hits["n"] += 1
+        if ledger is not None:
+            ledger.record("search", 1)
         cache[key] = resp
         return resp
 
@@ -429,9 +486,31 @@ def _run_one_union(
             error_streak_holder["n"] = 0
             pdf_seen["n"] += 1
             try:
-                count = parse_entry_count_from_pdf(resp.pdf_bytes or b"")
+                text = extract_pdf_text(resp.pdf_bytes or b"")
+                count = parse_entry_count_from_text(text)
             except FooterCountError as exc:
                 raise RestSplitError("FOOTER_COUNT", str(exc), date_start=start, date_end=end)
+            period = parse_search_period_from_text(text)
+            if period is None:
+                header_check[(start, end)] = "header period not readable"
+                _safe_log(log, "      [!] %s to %s: the PDF header period could not be read; kept on the footer count only" % (start, end))
+            else:
+                try:
+                    same = (
+                        parse_rest_date(period[0]) == parse_rest_date(start)
+                        and parse_rest_date(period[1]) == parse_rest_date(end)
+                    )
+                except ValueError:
+                    same = False
+                if not same:
+                    raise RestSplitError(
+                        "WINDOW_MISMATCH",
+                        "asked for %s to %s but the certificate header says %s to %s; reply not used"
+                        % (start, end, period[0], period[1]),
+                        date_start=start,
+                        date_end=end,
+                    )
+                header_check[(start, end)] = "header period matches"
             if int(count) > rest_max_download_records():
                 _safe_log(
                     log,
@@ -441,8 +520,8 @@ def _run_one_union(
             else:
                 _safe_log(
                     log,
-                    "      [REST] %s to %s is under the record limit (%s). Keeping this call."
-                    % (start, end, count),
+                    "      [TIER 3 | accepted] %s to %s is under the record limit (%s entries, %s). This same reply is the download."
+                    % (start, end, count, header_check.get((start, end), "")),
                 )
             return CountResult.of(count)
         if resp.kind == KIND_NIL:
@@ -450,12 +529,12 @@ def _run_one_union(
             return CountResult.nil()
         if resp.kind in (KIND_EMPTY_200, KIND_OVERFLOW):
             error_streak_holder["n"] = 0
-            if resp.kind == KIND_EMPTY_200 and pdf_seen["n"] == 0 and (start, end) != (date_start, date_end):
+            if resp.kind == KIND_EMPTY_200 and pdf_seen["n"] == 0 and _window_days(start, end) <= 366:
                 empty_child["n"] += 1
                 if empty_child["n"] >= 2:
                     raise RestFallback(
                         REASON_EMPTY_200_UNPROVEN,
-                        "narrower date windows also returned empty HTTP 200 before any PDF; not burning the daily budget",
+                        "windows of a year or less also returned empty HTTP 200 before any PDF; not burning the daily budget",
                     )
             _safe_log(
                 log,
@@ -473,8 +552,27 @@ def _run_one_union(
             raise RestFallback(REASON_REPEATED_ERROR, resp.message or "repeated REST errors")
         raise RestFallback(REASON_REPEATED_ERROR, resp.message or "unexpected REST response")
 
-    windows = plan_sure_windows(count_fn, date_start, date_end)
+    def on_split(parent_start: str, parent_end: str, left: Tuple[str, str], right: Tuple[str, str], depth: int) -> None:
+        _safe_log(
+            log,
+            "      [TIER 2 | split] %s to %s was not usable. Checking two halves: %s to %s, then %s to %s."
+            % (parent_start, parent_end, left[0], left[1], right[0], right[1]),
+        )
+
+    _safe_log(log, "      [TIER 1 | full period] Checking %s to %s first." % (date_start, date_end))
+    windows = plan_verified_windows(count_fn, date_start, date_end, on_split=on_split)
     rec["pdf_seen"] = pdf_seen["n"] > 0
+    if not coverage_has_no_gaps(windows, date_start, date_end):
+        raise RestSplitError("COVERAGE_GAP", "accepted windows do not cover %s to %s" % (date_start, date_end))
+    total_entries = sum(int(w.count or 0) for w in windows)
+    _safe_log(
+        log,
+        "      [TIER 4 | verified] %s window(s) cover %s to %s with no gap or overlap; every kept window is under %s records; "
+        "%s entries in total; %s portal search(es) used."
+        % (len(windows), date_start, date_end, limit_n, total_entries, hits["n"]),
+    )
+    rec["total_entries"] = total_entries
+    rec["portal_hits"] = hits["n"]
 
     for window in windows:
         item = {
@@ -484,6 +582,7 @@ def _run_one_union(
             "status": window.status,
             "pdf_saved": None,
             "fullwidth_pdf": None,
+            "verification": header_check.get((window.date_start, window.date_end), ""),
         }
         if window.status == "nil" or int(window.count or 0) == 0:
             rec["windows"].append(item)
@@ -520,3 +619,4 @@ def rest_stage_allowed(*, simulate_live_portal: bool, rest_client: Optional[Any]
     if in_pytest:
         return False
     return True
+

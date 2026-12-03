@@ -569,6 +569,7 @@ class ECEngineOrchestrator:
                 village_ids=rest_village_ids or {},
                 harvested_envelope=plan.get("harvested_envelope") or {},
                 log=log,
+                ledger=ledger,
             )
             rest_summary["enabled"] = True
             plan["rest_ec"] = {k: v for k, v in rest_summary.items() if k != "enabled"}

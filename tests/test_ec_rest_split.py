@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import timedelta
 
 import pytest
 
@@ -18,7 +19,7 @@ from ec_rest_split import (
     certify_merged_count,
     coverage_has_no_gaps,
     merge_entries,
-    plan_sure_windows,
+    plan_verified_windows,
     plan_windows,
 )
 
@@ -167,51 +168,82 @@ def test_nil_window_is_kept_and_not_split():
     assert windows[0].count == 0
 
 
-def _span(window) -> int:
-    a = ECDateSplitter.parse_date(window.date_start)
-    b = ECDateSplitter.parse_date(window.date_end)
-    return (b - a).days + 1
-
-
-def test_sure_walk_does_not_keep_an_over_limit_reply():
-    calls = []
-
-    def count_fn(start, end):
-        calls.append((start, end))
-        if _span_of(start, end) > 400:
-            return CountResult.overflow()
-        return CountResult.of(10)
-
-    windows = plan_sure_windows(count_fn, "01-Jan-2010", "31-Dec-2014", first_span_days=1000)
-    assert windows
-    assert all(w.count == 10 and w.count <= 179 for w in windows)
-    assert all(_span(w) <= 400 for w in windows)
-    assert coverage_has_no_gaps(windows, "01-Jan-2010", "31-Dec-2014")
-    assert any(_span_of(*c) > 400 for c in calls)  # the too-wide reply happened
-    assert all(_span(w) <= 400 for w in windows)   # and was not kept
-
-
 def _span_of(start, end) -> int:
     a = ECDateSplitter.parse_date(start)
     b = ECDateSplitter.parse_date(end)
     return (b - a).days + 1
 
 
-def test_sure_walk_shortens_when_the_pdf_count_is_over_the_limit():
-    def count_fn(start, end):
-        if _span_of(start, end) > 100:
-            return CountResult.of(200)
-        return CountResult.of(20)
+def test_verified_plan_probes_the_full_period_first_and_keeps_it_when_under_the_limit():
+    calls = []
 
-    windows = plan_sure_windows(count_fn, "01-Jan-2020", "31-Dec-2021", first_span_days=400)
-    assert windows and all(w.count == 20 for w in windows)
-    assert coverage_has_no_gaps(windows, "01-Jan-2020", "31-Dec-2021")
+    def probe(start, end):
+        calls.append((start, end))
+        return CountResult.of(75)
+
+    windows = plan_verified_windows(probe, "01-Jan-1975", "03-Dec-2026")
+    assert calls == [("01-Jan-1975", "03-Dec-2026")]
+    assert [(w.date_start, w.date_end, w.count) for w in windows] == [("01-Jan-1975", "03-Dec-2026", 75)]
 
 
-def test_one_day_over_the_limit_is_not_returned_as_a_result():
-    def count_fn(start, end):
-        return CountResult.overflow()
+def test_verified_plan_never_keeps_a_count_at_or_over_the_limit():
+    def probe(start, end):
+        return CountResult.of(180) if _span_of(start, end) > 3000 else CountResult.of(90)
 
+    windows = plan_verified_windows(probe, "01-Jan-1975", "03-Dec-2026")
+    assert all(w.count == 90 for w in windows)
+    assert all(_span_of(w.date_start, w.date_end) <= 3000 for w in windows)
+    assert coverage_has_no_gaps(windows, "01-Jan-1975", "03-Dec-2026")
+
+
+def test_verified_plan_cuts_into_two_halves_and_checks_left_then_right():
+    calls = []
+
+    def probe(start, end):
+        calls.append((start, end))
+        if (start, end) == ("01-Jan-2020", "31-Dec-2021"):
+            return CountResult.overflow()
+        return CountResult.of(40)
+
+    splits = []
+    windows = plan_verified_windows(
+        probe, "01-Jan-2020", "31-Dec-2021",
+        on_split=lambda s, e, left, right, depth: splits.append((s, e, left, right)),
+    )
+    assert calls[0] == ("01-Jan-2020", "31-Dec-2021")
+    assert len(calls) == 3 and len(windows) == 2
+    (left_start, left_end), (right_start, right_end) = (calls[1], calls[2])
+    assert left_start == "01-Jan-2020"
+    assert right_end == "31-Dec-2021"
+    assert ECDateSplitter.parse_date(right_start) == ECDateSplitter.parse_date(left_end) + timedelta(days=1)
+    assert splits and splits[0][:2] == ("01-Jan-2020", "31-Dec-2021")
+
+
+def test_verified_plan_reaches_a_one_day_window_when_needed():
+    busy_day = ECDateSplitter.parse_date("15-Mar-2001")
+
+    def probe(start, end):
+        a = ECDateSplitter.parse_date(start)
+        b = ECDateSplitter.parse_date(end)
+        if a <= busy_day <= b and a != b:
+            return CountResult.overflow()
+        return CountResult.of(150 if a == b == busy_day else 2)
+
+    windows = plan_verified_windows(probe, "01-Jan-1975", "03-Dec-2026")
+    assert any(w.date_start == w.date_end == "15-Mar-2001" and w.count == 150 for w in windows)
+    assert coverage_has_no_gaps(windows, "01-Jan-1975", "03-Dec-2026")
+
+
+def test_verified_plan_one_day_over_the_limit_is_not_returned_as_a_result():
     with pytest.raises(RestSplitError, match="not used") as caught:
-        plan_sure_windows(count_fn, "01-Jan-2020", "01-Jan-2020", first_span_days=1)
+        plan_verified_windows(lambda s, e: CountResult.overflow(), "01-Jan-2020", "01-Jan-2020")
     assert caught.value.code == "HARD_OVERFLOW"
+
+
+def test_verified_plan_fails_loud_when_a_probe_leaves_a_gap():
+    def probe(start, end):
+        return CountResult.of(5)
+
+    windows = plan_verified_windows(probe, "01-Jan-2020", "31-Dec-2020")
+    assert coverage_has_no_gaps(windows, "01-Jan-2020", "31-Dec-2020")
+    assert not coverage_has_no_gaps(windows, "01-Jan-2019", "31-Dec-2020")
