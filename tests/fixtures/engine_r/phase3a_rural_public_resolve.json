@@ -1,0 +1,21 @@
+{
+ "_note": "Public anonymous TNGIS lists, fetched once 2026-12-03 via build_live_fetcher (3 GET calls). No personal data.",
+ "input": {
+  "district": "Tiruchirappalli",
+  "taluk": "Lalgudi",
+  "village": "Neikuppai (S)",
+  "survey": "100"
+ },
+ "district_code": "15",
+ "taluk_code": "02",
+ "village_code": "742",
+ "official_subdivisions": [
+  "1",
+  "2",
+  "3",
+  "4",
+  "5",
+  "6"
+ ],
+ "public_check_areg": "STILL_WORKS_ANONYMOUSLY_FOR_RURAL"
+}

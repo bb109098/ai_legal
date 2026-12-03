@@ -881,3 +881,97 @@ def test_acre_cent_extents_big_joint_layout_patta_and_govt_spellings():
         r = normalize_revenue_record({"record_type": RecordType.PATTA_CHITTA, "land_classification": term})
         out = evaluate_classification_and_hazards(gate_status=IdentityGateStatus.CONFIRMED_EXACT, record=r)
         assert out["is_govt_or_restricted"] is True, term
+
+
+# ---------------------------------------------------------------------------
+# 12. Public code resolution + ViewChitta fill plan (offline, fake fetcher)
+# ---------------------------------------------------------------------------
+def _fake_public_fetch(extra_subdivs=None, urban_surveys=None):
+    def _f(path, params):
+        if path == "/v2/admin_master_taluk":
+            return {"success": 1, "data": [
+                {"taluk_code": "02", "taluk_english_name": "Lalgudi"},
+                {"taluk_code": "03", "taluk_english_name": "Manapparai"}]}
+        if path == "/v2/admin_master_village":
+            return {"success": 1, "data": [
+                {"village_code": "742", "village_english_name": "Neikuppai (S)"},
+                {"village_code": "743", "village_english_name": "Neikuppai (N)"}]}
+        if path == "/v1/check_Areg":
+            subs = extra_subdivs if extra_subdivs is not None else ["1A", "1B", "2"]
+            return {"success": 2, "data": [{"subdiv_no": x} for x in subs]}
+        if path == "/v2/admin_master_revenue_town":
+            return {"success": 1, "data": [{"town_code": "002", "town_english_name": "Tiruchirappalli City Corp. -Ponmalai Zone"}]}
+        if path == "/v2/admin_master_revenue_ward":
+            return {"success": 1, "data": [
+                {"ward_code": "017", "ward_english_name": "AG K. ABISHEKAPURAM (P)"},
+                {"ward_code": "018", "ward_english_name": "AH K. ABISHEKAPURAM (P)"}]}
+        if path == "/v2/admin_master_revenue_block":
+            return {"success": 1, "data": [{"block_code": "0014"}, {"block_code": "0015"}]}
+        if path == "/v2/admin_master_survey_number":
+            rows = [{"survey_number": x} for x in (urban_surveys or [])]
+            return {"success": 1 if rows else 2, "data": rows}
+        return {"success": 0, "data": []}
+    return _f
+
+
+def test_rural_codes_resolve_and_subdivision_is_never_guessed():
+    from engines.engine_r.tngis_public_codes import resolve_rural_case, build_viewchitta_fill_plan
+
+    ok = resolve_rural_case(_fake_public_fetch(), district="Tiruchirappalli", taluk="Lalgudi",
+                            village="Neikuppai (S)", survey="100", subdivision="1A")
+    assert ok["overall"] == "READY_FOR_VIEWCHITTA"
+    assert ok["village"]["code"] == "742"
+    plan = build_viewchitta_fill_plan(ok, form_type="Chitta")
+    assert {"field": "subdvnno", "text": "1A"} in plan["steps"]
+    assert "captEntr" in plan["human_must_enter"] and "otp" in plan["human_must_enter"]
+    assert all(s["field"] not in plan["human_must_enter"] for s in plan["steps"])
+
+    none = resolve_rural_case(_fake_public_fetch(), district="Tiruchirappalli", taluk="Lalgudi",
+                              village="Neikuppai (S)", survey="100", subdivision=None)
+    assert none["overall"] == "NEEDS_HUMAN_CHOICE"
+    assert none["deed_subdivision_check"]["choose_from"] == ["1A", "1B", "2"]
+    plan2 = build_viewchitta_fill_plan(none, form_type="Chitta")
+    assert all(s["field"] != "subdvnno" for s in plan2["steps"])
+
+    wrong = resolve_rural_case(_fake_public_fetch(), district="Tiruchirappalli", taluk="Lalgudi",
+                               village="Neikuppai (S)", survey="100", subdivision="9Z")
+    assert wrong["deed_subdivision_check"]["status"] == "SUBDIVISION_NOT_IN_OFFICIAL_LIST"
+
+
+def test_ambiguous_village_is_reported_not_guessed():
+    from engines.engine_r.tngis_public_codes import resolve_rural_case
+    r = resolve_rural_case(_fake_public_fetch(), district="Tiruchirappalli", taluk="Lalgudi",
+                           village="Neikuppai", survey="100")
+    assert r["overall"] == "STOPPED_AT_VILLAGE" and r["village"]["status"] == "AMBIGUOUS"
+    assert len(r["village"]["candidates"]) == 2
+
+
+def test_urban_empty_survey_list_is_not_treated_as_absent():
+    from engines.engine_r.tngis_public_codes import resolve_urban_case
+    r = resolve_urban_case(_fake_public_fetch(), district="Tiruchirappalli", taluk="01",
+                           town="Tiruchirappalli City Corp. -Ponmalai Zone",
+                           ward_label="AG K. ABISHEKAPURAM (P)", block="14", survey="13")
+    assert r["ward"]["code"] == "017" and r["block"]["code"] == "0014"
+    assert r["survey_list"]["status"] == "URBAN_SURVEY_LIST_EMPTY"
+    assert r["overall"] == "NEEDS_GI_VIEWER_SESSION"
+    listed = resolve_urban_case(_fake_public_fetch(urban_surveys=["13", "14"]), district="Tiruchirappalli", taluk="01",
+                                town="Tiruchirappalli City Corp. -Ponmalai Zone",
+                                ward_label="AG K. ABISHEKAPURAM (P)", block="14", survey="13")
+    assert listed["overall"] == "READY_FOR_VIEWCHITTA"
+
+
+def test_viewchitta_filler_js_never_touches_human_fields_and_make_plan_needs_live_flag():
+    import os
+    import shutil
+    import subprocess
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    r = subprocess.run([sys.executable, os.path.join(root, "tools", "viewchitta_filler", "make_plan.py"),
+                        "--district", "X", "--taluk", "Y", "--survey", "1"], capture_output=True, text=True)
+    assert r.returncode == 2 and "--live" in r.stderr
+    fx = json.load(open(os.path.join(root, "tests", "fixtures", "engine_r", "phase3a_rural_public_resolve.json"), encoding="utf-8"))
+    assert fx["official_subdivisions"] == ["1", "2", "3", "4", "5", "6"]
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not installed")
+    n = subprocess.run([node, os.path.join(root, "tools", "viewchitta_filler", "filler_test.js")], capture_output=True, text=True)
+    assert n.returncode == 0, n.stderr

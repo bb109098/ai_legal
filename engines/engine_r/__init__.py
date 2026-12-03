@@ -17,6 +17,7 @@ from .revenue_identity_resolver import (
     extract_tngis_ward_letters,
     extract_tngis_ward_village,
 )
+from .tngis_public_codes import build_viewchitta_fill_plan, resolve_rural_case, resolve_urban_case
 from .revenue_cache_and_budget import (
     TNGIS_CAPTCHA_POLICY,
     TNGIS_PORTAL_LIMIT_STATUS,
@@ -63,6 +64,9 @@ __all__ = [
     "TNGIS_SAFE_HOURLY_PLACEHOLDER_CAP",
     "TNGIS_SAFE_DAILY_PLACEHOLDER_CAP",
     "RevenueCacheAndBudget",
+    "resolve_rural_case",
+    "resolve_urban_case",
+    "build_viewchitta_fill_plan",
     "RecordType",
     "PattaDocumentParser",
     "parse_revenue_file",
