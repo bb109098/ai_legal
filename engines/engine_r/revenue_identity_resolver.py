@@ -17,6 +17,7 @@ Design invariants:
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -24,6 +25,7 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ENGINES = os.path.dirname(_HERE)
+_REPO_ROOT = os.path.dirname(_ENGINES)
 for _p in (_ENGINES, os.path.join(_ENGINES, "engine_b"), os.path.join(_ENGINES, "engine_c")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
@@ -290,6 +292,126 @@ def registration_to_revenue_district(raw_district: str, sro_name: str = "") -> O
     return None
 
 
+_TNGIS_DISTRICT_MASTER_CACHE: Optional[List[Dict[str, str]]] = None
+
+# Known live TNGIS spelling quirks observed in Phase 2 calibration probes
+_TNGIS_SPELLING_CANONICAL: Dict[str, str] = {
+    "koabhisekapuram": "K.Abishekapuram",
+    "koabishekapuram": "K.Abishekapuram",
+    "kabishekapuram": "K.Abishekapuram",
+    "kabhisekapuram": "K.Abishekapuram",
+    "srirengam": "Srirangam",
+    "ariymangalam": "Ariyamangalam",
+}
+
+# TNGIS urban ward label patterns captured live from /v2/admin_master_revenue_ward:
+#   "AG K. ABISHEKAPURAM (P)"
+#   "A.A WARD KO. ABISHEKAPURAM (P)"
+#   "A.L.Ward PIRATIYUR EAST (P)"
+#   "L.WARD PUTHUR (P)"
+#   "a.w. KOTTAPATTU (P)"
+#   "u VARAGANERI (P)"
+_TNGIS_WARD_WITH_WORD_RE = re.compile(
+    r"^\s*([A-Za-z](?:[\.\s]*[A-Za-z])?)\s*[\.\-]?\s*ward\b\s*(.*)$",
+    re.I,
+)
+_TNGIS_WARD_LEADING_CODE_RE = re.compile(
+    r"^\s*([A-Za-z](?:\.[A-Za-z]\.?|\.[A-Za-z]|[A-Za-z])?)\s+([A-Za-z].*)$",
+)
+
+
+def load_tngis_district_master(master_path: Optional[str] = None) -> List[Dict[str, str]]:
+    """Load the official 38-district TNGIS revenue master captured from ``/v2/admin_master_district``."""
+    global _TNGIS_DISTRICT_MASTER_CACHE
+    if master_path is None and _TNGIS_DISTRICT_MASTER_CACHE is not None:
+        return list(_TNGIS_DISTRICT_MASTER_CACHE)
+    path = master_path or os.path.join(_REPO_ROOT, "data", "tn_revenue_districts_master.json")
+    if not os.path.isfile(path):
+        return []
+    try:
+        with open(path, "r", encoding="utf-8") as fp:
+            payload = json.load(fp)
+        rows = payload.get("districts") if isinstance(payload, dict) else payload
+        if isinstance(rows, list):
+            if master_path is None:
+                _TNGIS_DISTRICT_MASTER_CACHE = rows
+            return list(rows)
+    except Exception:
+        return []
+    return []
+
+
+def revenue_district_to_tngis_code(raw_district: str, sro_name: str = "") -> Optional[str]:
+    """Resolve a Tamil Nadu district / SRO name to its official 2-digit TNGIS ``district_code``."""
+    canonical = registration_to_revenue_district(raw_district, sro_name=sro_name)
+    if not canonical:
+        return None
+    ck = _ascii_key(canonical)
+    for row in load_tngis_district_master():
+        eng = _ascii_key(row.get("district_english_name") or "")
+        # Handle official Gazette vs TNGIS minor spellings (e.g. Kanchipuram vs Kancheepuram, Villupuram vs Viluppuram)
+        eng_canon = _ascii_key(registration_to_revenue_district(row.get("district_english_name") or "") or "")
+        if ck in (eng, eng_canon):
+            code = str(row.get("district_code") or "").strip()
+            if code:
+                return code.zfill(2)
+    return None
+
+
+def extract_tngis_ward_letters(ward_label: str) -> Optional[str]:
+    """Extract canonical uppercase ward letters from a live TNGIS ``ward_english_name``.
+
+    Examples (all verified against live Trichy ``/v2/admin_master_revenue_ward``):
+      - ``"AG K. ABISHEKAPURAM (P)"``        -> ``"AG"``
+      - ``"A.A WARD KO. ABISHEKAPURAM (P)"`` -> ``"AA"``
+      - ``"A.L.Ward PIRATIYUR EAST (P)"``    -> ``"AL"``
+      - ``"a.w. KOTTAPATTU (P)"``            -> ``"AW"``
+      - ``"u VARAGANERI (P)"``               -> ``"U"``
+      - ``"L.WARD PUTHUR (P)"``              -> ``"L"``
+    """
+    s = _clean_text(ward_label)
+    if not s:
+        return None
+    m = _TNGIS_WARD_WITH_WORD_RE.match(s)
+    if m:
+        letters = re.sub(r"[^A-Za-z]", "", m.group(1)).upper()
+        return letters or None
+    m2 = _TNGIS_WARD_LEADING_CODE_RE.match(s)
+    if m2:
+        cand = re.sub(r"[^A-Za-z]", "", m2.group(1)).upper()
+        if 1 <= len(cand) <= 2:
+            return cand
+    if re.fullmatch(r"[A-Za-z](?:\.?[A-Za-z])?\.?", s):
+        return re.sub(r"[^A-Za-z]", "", s).upper()
+    return None
+
+
+def extract_tngis_ward_village(ward_label: str) -> str:
+    """Extract the clean village/locality name embedded inside a live TNGIS ward label.
+
+    Example: ``"AG K. ABISHEKAPURAM (P)"`` -> ``"K.Abishekapuram"`` (via canonicalizer).
+    """
+    s = _clean_text(ward_label)
+    if not s:
+        return ""
+    rest = ""
+    m = _TNGIS_WARD_WITH_WORD_RE.match(s)
+    if m:
+        rest = m.group(2).strip()
+    else:
+        m2 = _TNGIS_WARD_LEADING_CODE_RE.match(s)
+        if m2 and 1 <= len(re.sub(r"[^A-Za-z]", "", m2.group(1))) <= 2:
+            rest = m2.group(2).strip()
+        else:
+            rest = s
+    # Strip trailing part-village marker "(P)"
+    rest = re.sub(r"\(\s*P\s*\)\s*$", "", rest, flags=re.I).strip(" ,.-")
+    key = _ascii_key(rest)
+    if key in _TNGIS_SPELLING_CANONICAL:
+        return _TNGIS_SPELLING_CANONICAL[key]
+    return rest
+
+
 def normalize_village_or_town_name(raw_village: str) -> Tuple[str, Optional[str]]:
     """Normalize an SRO village string into ``(clean_village_or_town, extracted_ward)``.
 
@@ -297,6 +419,7 @@ def normalize_village_or_town_name(raw_village: str) -> Tuple[str, Optional[str]
       - ``"Ward -AG (K.Abishekapuram)"`` -> ``("K.Abishekapuram", "AG")``
       - ``"K.Abishekapuram Village"``     -> ``("K.Abishekapuram", None)``
       - ``"Thillai Nagar"``               -> ``("Thillai Nagar", None)``
+      - ``"AG K. ABISHEKAPURAM (P)"``     -> ``("K.Abishekapuram", "AG")``
     """
     s = _clean_text(raw_village)
     if not s:
@@ -306,7 +429,14 @@ def normalize_village_or_town_name(raw_village: str) -> Tuple[str, Optional[str]
         ward = m.group(1).strip().upper()
         place = m.group(2).strip()
         place = _TRAILING_ADMIN_SUFFIX_RE.sub("", place).strip(" ,.-")
+        place = _TNGIS_SPELLING_CANONICAL.get(_ascii_key(place), place)
         return place, ward
+    # Handle live TNGIS ward-prefixed names like "A.A WARD KO. ABISHEKAPURAM (P)" or "AG K. ABISHEKAPURAM (P)"
+    if _TNGIS_WARD_WITH_WORD_RE.match(s) or re.search(r"\(\s*P\s*\)\s*$", s, re.I):
+        w_l = extract_tngis_ward_letters(s)
+        v_l = extract_tngis_ward_village(s)
+        if w_l and v_l:
+            return v_l, w_l
     # Also handle "K.Abishekapuram (Ward AG)"
     m2 = re.search(r"\(\s*Ward\s*[-]?\s*([A-Za-z0-9]{1,4})\s*\)", s, flags=re.I)
     ward_found = None
@@ -314,6 +444,7 @@ def normalize_village_or_town_name(raw_village: str) -> Tuple[str, Optional[str]
         ward_found = m2.group(1).strip().upper()
         s = (s[:m2.start()] + s[m2.end():]).strip(" ,.-")
     s = _TRAILING_ADMIN_SUFFIX_RE.sub("", s).strip(" ,.-")
+    s = _TNGIS_SPELLING_CANONICAL.get(_ascii_key(s), s)
     return s, ward_found
 
 

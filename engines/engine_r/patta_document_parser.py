@@ -403,9 +403,260 @@ def parse_revenue_text(
     return normalize_revenue_record(raw_dict)
 
 
+def _parse_tngis_extent_fields(detail: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract Hectare / Are / Sq.m fields from live TNGIS land_detail or UaregData dicts."""
+    ha = None
+    ar = None
+    sqm = None
+    ext_raw = ""
+    for k in ("hectare", "hectares", "hec", "totExtentHec", "extentHec", "areaHec", "Hectare", "Hectares"):
+        if detail.get(k) not in (None, "", "-"):
+            try:
+                ha = float(detail[k])
+                break
+            except (TypeError, ValueError):
+                pass
+    for k in ("are", "ares", "totExtentAre", "extentAre", "areaAre", "Ares", "Are"):
+        if detail.get(k) not in (None, "", "-"):
+            try:
+                ar = float(detail[k])
+                break
+            except (TypeError, ValueError):
+                pass
+    for k in ("sqmeter", "sqmeters", "sq_meters", "sqm", "Sqm", "SqMeter", "sqMetre"):
+        if detail.get(k) not in (None, "", "-"):
+            try:
+                sqm = float(detail[k])
+                break
+            except (TypeError, ValueError):
+                pass
+    for k in ("extent", "totExtent", "totalExtent", "Extent", "Area", "area", "hectareAres"):
+        if detail.get(k) not in (None, "", "-"):
+            ext_raw = _clean(detail[k])
+            break
+    return {"hectares": ha, "ares": ar, "sq_meters": sqm, "extent_raw": ext_raw}
+
+
+def parse_tngis_rural_ownership_json(
+    payload: Dict[str, Any],
+    *,
+    location_hint: Optional[Dict[str, Any]] = None,
+    source_file: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Parse live TNGIS ``/land/ownership-details`` JSON into a canonical Engine R record.
+
+    Calibrated against live ``scripts.js?v=1.3`` (``populateInfoPanel`` rural branch):
+      - ``success == 1`` with ``data.land_detail`` and ``data.ownership_detail``
+        (list of ``{Owner, Relative, Relation}``).
+      - ``land_detail`` carries ``govtPriEng`` / ``govtPriTamil``, ``pattaNo``,
+        ``surveyNo``, ``subdivNo``, ``osurveyNo``.
+      - ``rate_limited === true`` or ``success != 1`` maps to ``record_found = False``
+        with ``portal_error`` populated.
+    """
+    hint = location_hint or {}
+    if payload.get("rate_limited") is True:
+        return normalize_revenue_record(
+            {
+                "record_type": RecordType.PATTA_CHITTA,
+                "source_channel": "TNGIS_GI_VIEWER",
+                "source_file": source_file,
+                "record_found": False,
+                "portal_error": f"RATE_LIMITED: {_clean(payload.get('message') or 'TNGIS rate limit reached')}",
+                **hint,
+            }
+        )
+
+    data = payload.get("data")
+    if str(payload.get("success")) != "1" or not isinstance(data, dict) or not data.get("land_detail"):
+        msg = _clean(payload.get("message") or (data if isinstance(data, str) else "Record not found"))
+        return normalize_revenue_record(
+            {
+                "record_type": RecordType.PATTA_CHITTA,
+                "source_channel": "TNGIS_GI_VIEWER",
+                "source_file": source_file,
+                "record_found": False,
+                "portal_error": msg or None,
+                **hint,
+            }
+        )
+
+    ld = data.get("land_detail") or {}
+    owners_raw = data.get("ownership_detail") or []
+    pattadars: List[str] = []
+    if isinstance(owners_raw, list):
+        for o in owners_raw:
+            if isinstance(o, dict):
+                nm = _clean(o.get("Owner") or o.get("owner") or o.get("ownerName") or "")
+                if nm and nm != "-" and nm not in pattadars:
+                    pattadars.append(nm)
+            elif isinstance(o, str) and _clean(o):
+                nm = _clean(o)
+                if nm not in pattadars:
+                    pattadars.append(nm)
+
+    govt_en = _clean(ld.get("govtPriEng") or "")
+    govt_ta = _clean(ld.get("govtPriTamil") or "")
+    poramboke_status = " / ".join([x for x in (govt_en, govt_ta) if x]) or None
+    land_cls = _clean(
+        ld.get("landTypeEng")
+        or ld.get("landType")
+        or ld.get("classification")
+        or ld.get("landClass")
+        or govt_en
+        or govt_ta
+    )
+
+    is_natham = bool(re.search(r"natham|நத்தம்", f"{land_cls} {poramboke_status or ''}", re.I))
+    rtype = RecordType.NATHAM_PATTA if is_natham else RecordType.PATTA_CHITTA
+    ext_fields = _parse_tngis_extent_fields(ld)
+
+    old_surv = _clean(ld.get("osurveyNo") or "")
+    old_surveys = [old_surv] if old_surv and old_surv not in ("-", "0", "NIL") else []
+
+    raw_dict: Dict[str, Any] = {
+        "record_type": rtype,
+        "source_channel": "TNGIS_GI_VIEWER",
+        "source_file": source_file,
+        "fixture_provenance": payload.get("fixture_provenance"),
+        "district": _clean(ld.get("districtName") or ld.get("District") or hint.get("district") or ""),
+        "taluk": _clean(ld.get("talukName") or ld.get("Taluk") or hint.get("taluk") or ""),
+        "village_or_town": _clean(ld.get("villageName") or ld.get("villName") or ld.get("Village") or hint.get("village_or_town") or ""),
+        "survey_no": _clean(ld.get("surveyNo") or hint.get("survey_no") or ""),
+        "subdivision_no": _clean(ld.get("subdivNo") or hint.get("subdivision_no") or ""),
+        "patta_no": _clean(ld.get("pattaNo") or ""),
+        "old_survey_numbers": old_surveys,
+        "pattadars": pattadars,
+        "land_classification": land_cls or None,
+        "poramboke_status": poramboke_status,
+        "remarks": _clean(ld.get("remarks") or ld.get("Remarks") or ""),
+        "geometry": payload.get("geometry"),
+        "spatial_overlays": payload.get("spatial_overlays"),
+        "record_found": True,
+        **ext_fields,
+    }
+    return normalize_revenue_record(raw_dict)
+
+
+def parse_tngis_urban_tslr_json(
+    payload: Dict[str, Any],
+    *,
+    location_hint: Optional[Dict[str, Any]] = None,
+    source_file: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Parse live TNGIS ``/land/urban-ownership-details`` JSON into a canonical Engine R record.
+
+    Calibrated against live ``scripts.js?v=1.3`` (``populateInfoPanel`` urban branch):
+      - ``success == 1`` with ``data.UaregData`` and ``data.UchittaNatham.owner``
+        (bracketed comma-separated string such as ``"[Owner1, Owner2]"``).
+      - ``data == "Land Detail is Not Found"`` or ``success != 1`` maps to
+        ``record_found = False``.
+    """
+    hint = location_hint or {}
+    if payload.get("rate_limited") is True:
+        return normalize_revenue_record(
+            {
+                "record_type": RecordType.TSLR_EXTRACT,
+                "source_channel": "TNGIS_GI_VIEWER",
+                "source_file": source_file,
+                "record_found": False,
+                "portal_error": f"RATE_LIMITED: {_clean(payload.get('message') or 'TNGIS rate limit reached')}",
+                **hint,
+            }
+        )
+
+    data = payload.get("data")
+    if (
+        str(payload.get("success")) != "1"
+        or not isinstance(data, dict)
+        or not isinstance(data.get("UaregData"), dict)
+    ):
+        msg = _clean(data if isinstance(data, str) else (payload.get("message") or "Land Detail is Not Found"))
+        return normalize_revenue_record(
+            {
+                "record_type": RecordType.TSLR_EXTRACT,
+                "source_channel": "TNGIS_GI_VIEWER",
+                "source_file": source_file,
+                "record_found": False,
+                "portal_error": msg or None,
+                **hint,
+            }
+        )
+
+    uareg = data.get("UaregData") or {}
+    uchitta = data.get("UchittaNatham") if isinstance(data.get("UchittaNatham"), dict) else {}
+    raw_owner_str = _clean(uchitta.get("owner") or "")
+    pattadars: List[str] = []
+    if raw_owner_str and raw_owner_str != "-":
+        cleaned_owners = re.sub(r"[\[\]]", "", raw_owner_str)
+        for part in cleaned_owners.split(","):
+            nm = _clean(part)
+            if nm and nm != "-" and nm not in pattadars:
+                pattadars.append(nm)
+
+    govt_en = _clean(uareg.get("govtPriEng") or "")
+    govt_ta = _clean(uareg.get("govtPriTamil") or "")
+    poramboke_status = " / ".join([x for x in (govt_en, govt_ta) if x]) or None
+    land_cls = _clean(
+        uareg.get("LandType")
+        or uareg.get("LandClassification")
+        or uareg.get("HowTheHoldingIsUtilised")
+        or govt_en
+        or govt_ta
+    )
+
+    ext_fields = _parse_tngis_extent_fields(uareg)
+    old_surv = _clean(uareg.get("OldSurveyNo") or uareg.get("oldSurveyNo") or uareg.get("OSurveyNo") or "")
+    old_surveys = [x.strip() for x in re.split(r"[,;]+", old_surv) if x.strip() and x.strip() not in ("-", "0", "NIL")]
+
+    ward_raw = _clean(uareg.get("Ward") or hint.get("ward") or "")
+    from revenue_identity_resolver import extract_tngis_ward_letters, extract_tngis_ward_village
+    ward_letters = extract_tngis_ward_letters(ward_raw) or ward_raw
+    village_from_ward = extract_tngis_ward_village(ward_raw)
+    town_val = _clean(uareg.get("Town") or hint.get("village_or_town") or village_from_ward or "")
+
+    raw_block = _clean(uareg.get("Block") or hint.get("block") or "")
+    block_val = raw_block.lstrip("0") or raw_block
+
+    raw_dict: Dict[str, Any] = {
+        "record_type": RecordType.TSLR_EXTRACT,
+        "tenure_regime": TenureRegime.URBAN_TSLR,
+        "source_channel": "TNGIS_GI_VIEWER",
+        "source_file": source_file,
+        "fixture_provenance": payload.get("fixture_provenance"),
+        "district": _clean(uareg.get("District") or hint.get("district") or ""),
+        "taluk": _clean(uareg.get("Taluk") or hint.get("taluk") or ""),
+        "village_or_town": village_from_ward or town_val,
+        "ward": ward_letters,
+        "block": block_val,
+        "ts_no": _clean(uareg.get("SurveyNo") or hint.get("ts_no") or ""),
+        "ts_subdivision": _clean(uareg.get("SubDivNo") or hint.get("ts_subdivision") or ""),
+        "patta_no": _clean(uareg.get("PattaNo") or uchitta.get("pattaNo") or ""),
+        "old_survey_numbers": old_surveys,
+        "pattadars": pattadars,
+        "land_classification": land_cls or None,
+        "poramboke_status": poramboke_status,
+        "remarks": _clean(uareg.get("Remarks") or uareg.get("Street") or ""),
+        "geometry": payload.get("geometry"),
+        "spatial_overlays": payload.get("spatial_overlays"),
+        "record_found": True,
+        **ext_fields,
+    }
+    return normalize_revenue_record(raw_dict)
+
+
 def normalize_revenue_record(raw: Dict[str, Any]) -> Dict[str, Any]:
-    """Normalize any parsed PDF dict, offline JSON fixture, or portal JSON into canonical schema."""
+    """Normalize any parsed PDF dict, offline JSON fixture, or live TNGIS portal JSON into canonical schema."""
     d = dict(raw or {})
+    # Auto-detect live TNGIS GI Viewer response envelopes
+    if isinstance(d.get("data"), dict) and "UaregData" in d["data"]:
+        return parse_tngis_urban_tslr_json(d, source_file=d.get("source_file"))
+    if isinstance(d.get("data"), dict) and "land_detail" in d["data"]:
+        return parse_tngis_rural_ownership_json(d, source_file=d.get("source_file"))
+    if d.get("rate_limited") is True and "record_type" not in d:
+        return parse_tngis_rural_ownership_json(d, source_file=d.get("source_file"))
+    if isinstance(d.get("data"), str) and "not found" in d["data"].lower() and "success" in d and "record_type" not in d:
+        return parse_tngis_urban_tslr_json(d, source_file=d.get("source_file"))
+
     rtype = str(d.get("record_type") or RecordType.UNKNOWN).strip().upper()
     if rtype not in (
         RecordType.PATTA_CHITTA,

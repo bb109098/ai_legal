@@ -1,0 +1,235 @@
+{
+  "source": "https://tngis.tn.gov.in/apps/generic_api/v2/admin_master_district",
+  "captured_at": "2026-12-03",
+  "count": 38,
+  "districts": [
+    {
+      "district_code": "01",
+      "district_lgd_code": "589",
+      "district_english_name": "Tiruvallur",
+      "district_tamil_name": "திருவள்ளூர்"
+    },
+    {
+      "district_code": "02",
+      "district_lgd_code": "568",
+      "district_english_name": "Chennai",
+      "district_tamil_name": "சென்னை"
+    },
+    {
+      "district_code": "03",
+      "district_lgd_code": "574",
+      "district_english_name": "Kancheepuram",
+      "district_tamil_name": "காஞ்சிபுரம்"
+    },
+    {
+      "district_code": "04",
+      "district_lgd_code": "595",
+      "district_english_name": "Vellore",
+      "district_tamil_name": "வேலூர்"
+    },
+    {
+      "district_code": "05",
+      "district_lgd_code": "571",
+      "district_english_name": "Dharmapuri",
+      "district_tamil_name": "தர்மபுரி"
+    },
+    {
+      "district_code": "06",
+      "district_lgd_code": "593",
+      "district_english_name": "Tiruvannamalai",
+      "district_tamil_name": "திருவண்ணாமலை"
+    },
+    {
+      "district_code": "07",
+      "district_lgd_code": "596",
+      "district_english_name": "Viluppuram",
+      "district_tamil_name": "விழுப்புரம்"
+    },
+    {
+      "district_code": "08",
+      "district_lgd_code": "584",
+      "district_english_name": "Salem",
+      "district_tamil_name": "சேலம்"
+    },
+    {
+      "district_code": "09",
+      "district_lgd_code": "580",
+      "district_english_name": "Namakkal",
+      "district_tamil_name": "நாமக்கல்"
+    },
+    {
+      "district_code": "10",
+      "district_lgd_code": "573",
+      "district_english_name": "Erode",
+      "district_tamil_name": "ஈரோடு"
+    },
+    {
+      "district_code": "11",
+      "district_lgd_code": "587",
+      "district_english_name": "The Nilgiris",
+      "district_tamil_name": "நீலகிரி"
+    },
+    {
+      "district_code": "12",
+      "district_lgd_code": "569",
+      "district_english_name": "Coimbatore",
+      "district_tamil_name": "கோயம்புத்தூர்"
+    },
+    {
+      "district_code": "13",
+      "district_lgd_code": "572",
+      "district_english_name": "Dindigul",
+      "district_tamil_name": "திண்டுக்கல்"
+    },
+    {
+      "district_code": "14",
+      "district_lgd_code": "576",
+      "district_english_name": "Karur",
+      "district_tamil_name": "கரூர்"
+    },
+    {
+      "district_code": "15",
+      "district_lgd_code": "591",
+      "district_english_name": "Tiruchirappalli",
+      "district_tamil_name": "திருச்சிராப்பள்ளி"
+    },
+    {
+      "district_code": "16",
+      "district_lgd_code": "581",
+      "district_english_name": "Perambalur",
+      "district_tamil_name": "பெரம்பலூர்"
+    },
+    {
+      "district_code": "17",
+      "district_lgd_code": "610",
+      "district_english_name": "Ariyalur",
+      "district_tamil_name": "அரியலூர்"
+    },
+    {
+      "district_code": "18",
+      "district_lgd_code": "570",
+      "district_english_name": "Cuddalore",
+      "district_tamil_name": "கடலூர்"
+    },
+    {
+      "district_code": "19",
+      "district_lgd_code": "579",
+      "district_english_name": "Nagapattinam",
+      "district_tamil_name": "நாகப்பட்டினம்"
+    },
+    {
+      "district_code": "20",
+      "district_lgd_code": "590",
+      "district_english_name": "Thiruvarur",
+      "district_tamil_name": "தி௫வாரூர்"
+    },
+    {
+      "district_code": "21",
+      "district_lgd_code": "586",
+      "district_english_name": "Thanjavur",
+      "district_tamil_name": "தஞ்சாவூர்"
+    },
+    {
+      "district_code": "22",
+      "district_lgd_code": "582",
+      "district_english_name": "Pudukkottai",
+      "district_tamil_name": "புதுக்கோட்டை"
+    },
+    {
+      "district_code": "23",
+      "district_lgd_code": "585",
+      "district_english_name": "Sivagangai",
+      "district_tamil_name": "சிவகங்கை"
+    },
+    {
+      "district_code": "24",
+      "district_lgd_code": "578",
+      "district_english_name": "Madurai",
+      "district_tamil_name": "மதுரை"
+    },
+    {
+      "district_code": "25",
+      "district_lgd_code": "588",
+      "district_english_name": "Theni",
+      "district_tamil_name": "தேனி"
+    },
+    {
+      "district_code": "26",
+      "district_lgd_code": "597",
+      "district_english_name": "Virudhunagar",
+      "district_tamil_name": "விருதுநகர்"
+    },
+    {
+      "district_code": "27",
+      "district_lgd_code": "583",
+      "district_english_name": "Ramanathapuram",
+      "district_tamil_name": "ராமநாதபுரம்"
+    },
+    {
+      "district_code": "28",
+      "district_lgd_code": "594",
+      "district_english_name": "Thoothukkudi",
+      "district_tamil_name": "தூத்துக்குடி"
+    },
+    {
+      "district_code": "29",
+      "district_lgd_code": "592",
+      "district_english_name": "Tirunelveli",
+      "district_tamil_name": "திருநெல்வேலி"
+    },
+    {
+      "district_code": "30",
+      "district_lgd_code": "575",
+      "district_english_name": "Kanniyakumari",
+      "district_tamil_name": "கன்னியாகுமரி"
+    },
+    {
+      "district_code": "31",
+      "district_lgd_code": "577",
+      "district_english_name": "Krishnagiri",
+      "district_tamil_name": "கிருஷ்ணகிரி"
+    },
+    {
+      "district_code": "32",
+      "district_lgd_code": "634",
+      "district_english_name": "Tiruppur",
+      "district_tamil_name": "திருப்பூர்"
+    },
+    {
+      "district_code": "33",
+      "district_lgd_code": "729",
+      "district_english_name": "Kallakurichi",
+      "district_tamil_name": "கள்ளக்குறிச்சி"
+    },
+    {
+      "district_code": "34",
+      "district_lgd_code": "733",
+      "district_english_name": "Tenkasi",
+      "district_tamil_name": "தென்காசி"
+    },
+    {
+      "district_code": "35",
+      "district_lgd_code": "730",
+      "district_english_name": "Chengalpattu",
+      "district_tamil_name": "செங்கல்பட்டு"
+    },
+    {
+      "district_code": "36",
+      "district_lgd_code": "732",
+      "district_english_name": "Tirupathur",
+      "district_tamil_name": "திருப்பத்தூர்"
+    },
+    {
+      "district_code": "37",
+      "district_lgd_code": "731",
+      "district_english_name": "Ranipet",
+      "district_tamil_name": "இராணிப்பேட்டை"
+    },
+    {
+      "district_code": "38",
+      "district_lgd_code": "735",
+      "district_english_name": "Mayiladuthurai",
+      "district_tamil_name": "மயிலாடுதுறை"
+    }
+  ]
+}

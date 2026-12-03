@@ -1,0 +1,117 @@
+{
+  "fixture_provenance": "CAPTURED_LIVE_PHASE2_PUBLIC_MASTER_READONLY",
+  "captured_at": "2026-12-03",
+  "district_count": 38,
+  "trichy_taluks_sample": [
+    {
+      "taluk_code": "02",
+      "taluk_lgd_code": "5777",
+      "taluk_english_name": "Lalgudi",
+      "taluk_tamil_name": "இலால்குடி"
+    },
+    {
+      "taluk_code": "03",
+      "taluk_lgd_code": "5781",
+      "taluk_english_name": "Manapparai",
+      "taluk_tamil_name": "மணப்பாறை"
+    },
+    {
+      "taluk_code": "04",
+      "taluk_lgd_code": "5774",
+      "taluk_english_name": "Musiri",
+      "taluk_tamil_name": "முசிறி"
+    },
+    {
+      "taluk_code": "05",
+      "taluk_lgd_code": "5775",
+      "taluk_english_name": "Thuraiyur",
+      "taluk_tamil_name": "துறையூர்"
+    },
+    {
+      "taluk_code": "06",
+      "taluk_lgd_code": "5776",
+      "taluk_english_name": "Manachanallur",
+      "taluk_tamil_name": "மண்ணச்சநல்லூர்"
+    },
+    {
+      "taluk_code": "07",
+      "taluk_lgd_code": "5778",
+      "taluk_english_name": "Srirengam",
+      "taluk_tamil_name": "ஸ்ரீரங்கம்"
+    },
+    {
+      "taluk_code": "08",
+      "taluk_lgd_code": "5773",
+      "taluk_english_name": "Thottiam",
+      "taluk_tamil_name": "தொட்டியம்"
+    },
+    {
+      "taluk_code": "09",
+      "taluk_lgd_code": "5780",
+      "taluk_english_name": "Thiruverumbur",
+      "taluk_tamil_name": "திருவெறும்பூர்"
+    },
+    {
+      "taluk_code": "10",
+      "taluk_lgd_code": "5954",
+      "taluk_english_name": "Marungapuri",
+      "taluk_tamil_name": "மருங்காபுரி"
+    },
+    {
+      "taluk_code": "11",
+      "taluk_lgd_code": "6620",
+      "taluk_english_name": "Tiruchirappalli East",
+      "taluk_tamil_name": "திருச்சிராப்பள்ளி கிழக்கு"
+    }
+  ],
+  "urban_golden_case_1579": {
+    "district_code": "15",
+    "district_name": "Tiruchirappalli",
+    "taluk_code": "01",
+    "taluk_note": "Taluk 01 (Tiruchirappalli West) is urban-only and omitted from /v2/admin_master_taluk?request_type=taluk; must probe urban taluk codes or maintain urban taluk master.",
+    "town_code": "002",
+    "town_name": "Tiruchirappalli City Corp. -Ponmalai Zone",
+    "ward": {
+      "ward_code": "017",
+      "ward_english_name": "AG K. ABISHEKAPURAM (P)"
+    },
+    "block": {
+      "block_code": "0014",
+      "block_english_name": "0014",
+      "block_tamil_name": "0014"
+    },
+    "survey_count": 0,
+    "ts_13": [],
+    "survey_sample": []
+  },
+  "rural_lalgudi_probe": {
+    "district_code": "15",
+    "taluk_code": "02",
+    "taluk_name": "Lalgudi",
+    "village_sample": {
+      "village_code": "742",
+      "village_lgd_code": "635920",
+      "village_english_name": "Neikuppai (S)",
+      "village_tamil_name": "நெய்குப்பை (தெற்கு)"
+    },
+    "survey_count": 272,
+    "survey_sample": [
+      {
+        "survey_number": "1"
+      },
+      {
+        "survey_number": "10"
+      },
+      {
+        "survey_number": "100"
+      },
+      {
+        "survey_number": "101"
+      },
+      {
+        "survey_number": "102"
+      }
+    ]
+  },
+  "unauth_secure_api_status": 403
+}

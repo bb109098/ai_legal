@@ -678,3 +678,133 @@ def test_confirmed_poramboke_escalates_clear_to_high_risk_and_unresolved_never_l
     assert "UNCONFIRMED_SECRET_NAME_DO_NOT_LEAK" not in html_b
     assert "could not be conclusively confirmed" in html_b
 
+
+# ---------------------------------------------------------------------------
+# 10. Phase 2 Live-Schema Calibration Tests (Official 38-district master,
+#     real TNGIS ward labels, & exact production Rural/Urban JSON envelopes)
+# ---------------------------------------------------------------------------
+def test_phase2_official_38_district_master_and_tngis_codes():
+    from engines.engine_r import (
+        load_tngis_district_master,
+        revenue_district_to_tngis_code,
+    )
+    rows = load_tngis_district_master()
+    assert len(rows) == 38
+    assert revenue_district_to_tngis_code("Tiruchirappalli") == "15"
+    assert revenue_district_to_tngis_code("Trichy", sro_name="Trichy Joint 1") == "15"
+    assert revenue_district_to_tngis_code("Chennai South", sro_name="Saidapet Joint I") == "02"
+    assert revenue_district_to_tngis_code("Tambaram") == "35"
+    assert revenue_district_to_tngis_code("திருச்சிராப்பள்ளி") == "15"
+
+
+@pytest.mark.parametrize(
+    "raw_ward,exp_letters,exp_village",
+    [
+        ("AG K. ABISHEKAPURAM (P)", "AG", "K.Abishekapuram"),
+        ("A.A WARD KO. ABISHEKAPURAM (P)", "AA", "K.Abishekapuram"),
+        ("A.L.Ward PIRATIYUR EAST (P)", "AL", "PIRATIYUR EAST"),
+        ("L.WARD PUTHUR (P)", "L", "PUTHUR"),
+        ("a.w. KOTTAPATTU (P)", "AW", "KOTTAPATTU"),
+        ("u VARAGANERI (P)", "U", "VARAGANERI"),
+    ],
+)
+def test_phase2_live_tngis_ward_label_parser(raw_ward, exp_letters, exp_village):
+    from engines.engine_r import extract_tngis_ward_letters, extract_tngis_ward_village
+    assert extract_tngis_ward_letters(raw_ward) == exp_letters
+    assert extract_tngis_ward_village(raw_ward) == exp_village
+
+
+def test_phase2_tngis_live_rural_and_urban_json_envelopes_parse_and_verify(tmp_path):
+    from engines.engine_r import parse_revenue_file
+
+    # 1. Exact TNGIS Rural /land/ownership-details envelope (scripts.js populateInfoPanel)
+    rural_raw = {
+        "success": 1,
+        "data": {
+            "land_detail": {
+                "districtCode": "15",
+                "districtName": "Tiruchirappalli",
+                "talukCode": "02",
+                "talukName": "Lalgudi",
+                "villCode": "742",
+                "villageName": "Neikuppai (S)",
+                "surveyNo": "100",
+                "subdivNo": "2A",
+                "osurveyNo": "100/2",
+                "pattaNo": "1142",
+                "govtPriEng": "Ryotwari - Private",
+                "govtPriTamil": "ரயத்துவாரி - தனியார்",
+                "hectare": "0",
+                "are": "2.00",
+            },
+            "ownership_detail": [
+                {"Owner": "S. Karthikeyan", "Relative": "Subramanian", "Relation": "S/o"},
+            ],
+        },
+    }
+    rf = tmp_path / "tngis_rural_envelope.json"
+    rf.write_text(json.dumps(rural_raw, ensure_ascii=False), encoding="utf-8")
+    parsed_rural = parse_revenue_file(str(rf))
+    assert len(parsed_rural) == 1
+    rec_r = parsed_rural[0]
+    assert rec_r["source_channel"] == "TNGIS_GI_VIEWER"
+    assert rec_r["location"]["revenue_district"] == "Tiruchirappalli"
+    assert rec_r["rural_or_natham"] == {"survey_no": "100", "subdivision_no": "2A"}
+    assert rec_r["patta_no"] == "1142"
+    assert rec_r["pattadars"] == ["S. Karthikeyan"]
+    assert rec_r["extent"]["precision_unit_sqft"] == pytest.approx(538.19552, rel=1e-3)
+
+    # 2. Exact TNGIS Urban /land/urban-ownership-details envelope (UaregData + UchittaNatham.owner)
+    urban_raw = {
+        "success": 1,
+        "data": {
+            "UaregData": {
+                "District": "Tiruchirappalli",
+                "Taluk": "Tiruchirappalli West",
+                "Town": "Tiruchirappalli City Corp. -Ponmalai Zone",
+                "Ward": "AG K. ABISHEKAPURAM (P)",
+                "Block": "0014",
+                "SurveyNo": "13",
+                "SubDivNo": "",
+                "OldSurveyNo": "173/2H",
+                "govtPriEng": "Private",
+                "govtPriTamil": "தனியார்",
+                "Hectare": "0",
+                "Ares": "17",
+                "SqMeter": "0",
+            },
+            "UchittaNatham": {
+                "owner": "[R. Ganesan, K. Meenakshi]",
+            },
+        },
+    }
+    uf = tmp_path / "tngis_urban_envelope.json"
+    uf.write_text(json.dumps(urban_raw, ensure_ascii=False), encoding="utf-8")
+    parsed_urban = parse_revenue_file(str(uf))
+    assert len(parsed_urban) == 1
+    rec_u = parsed_urban[0]
+    assert rec_u["record_type"] == RecordType.TSLR_EXTRACT
+    assert rec_u["urban_tslr"] == {"ward": "AG", "block": "14", "ts_no": "13", "ts_subdivision": None}
+    assert rec_u["location"]["village_or_town"] == "K.Abishekapuram"
+    assert rec_u["pattadars"] == ["R. Ganesan", "K. Meenakshi"]
+    assert rec_u["old_survey_numbers"] == ["173/2H"]
+    assert rec_u["extent"]["precision_unit_sqft"] == pytest.approx(10.76391, rel=1e-3)
+
+    # 3. Rate-limited & Land Detail Not Found responses map cleanly to PORTAL_UNAVAILABLE / RECORD_NOT_FOUND
+    rl_rec = normalize_revenue_record({"success": 0, "rate_limited": True, "message": "Hourly cap hit"})
+    assert rl_rec["record_found"] is False
+    assert "RATE_LIMITED" in (rl_rec["portal_error"] or "")
+
+    nf_rec = normalize_revenue_record({"success": 1, "data": "Land Detail is Not Found"})
+    assert nf_rec["record_found"] is False
+
+    # 4. Captured live Phase 2 public master fixture integrity check
+    probe_path = ROOT / "tests" / "fixtures" / "engine_r" / "phase2_tngis_master_probe.json"
+    assert probe_path.is_file()
+    probe = json.loads(probe_path.read_text(encoding="utf-8"))
+    assert probe["district_count"] == 38
+    assert probe["urban_golden_case_1579"]["ward"]["ward_code"] == "017"
+    assert probe["urban_golden_case_1579"]["block"]["block_code"] == "0014"
+    assert probe["unauth_secure_api_status"] in (401, 403)
+
+
