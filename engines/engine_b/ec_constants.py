@@ -193,11 +193,11 @@ def normalize_ec_route(value: str | None) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Engine A document-wise route: default website until a live REST run is approved
+# Engine A document-wise route: official-app REST is the default; website+captcha is fallback
 # ---------------------------------------------------------------------------
 DOC_ROUTE_REST = "rest"
 DOC_ROUTE_WEBSITE = "website"
-DOC_ROUTE_DEFAULT = DOC_ROUTE_WEBSITE
+DOC_ROUTE_DEFAULT = DOC_ROUTE_REST
 ENV_DOC_ROUTE = "AI_LEGAL_DOC_ROUTE"
 ENV_REST_DOCWISE = "AI_LEGAL_REST_DOCWISE"
 

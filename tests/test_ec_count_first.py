@@ -320,10 +320,10 @@ def test_daily_limit_in_engine_a_is_not_no_records(monkeypatch, tmp_path):
             return _Resp(LIMIT_HTML)
     monkeypatch.setattr(EngineACore, "create_session", classmethod(lambda cls: (S(), "csrf")))
     monkeypatch.setattr(EngineACore, "solve_captcha", classmethod(lambda cls, *a, **k: "12345"))
-    r = EngineACore.fetch_portal_document("20445:1", "Trichy Joint 1", "8396", "2022", run_folder=str(tmp_path), log_callback=lambda m: None)
+    r = EngineACore.fetch_portal_document("20445:1", "Trichy Joint 1", "8396", "2022", run_folder=str(tmp_path), log_callback=lambda m: None, doc_route="website")
     assert r["error"] == "PORTAL_DAILY_LIMIT" and r["daily_limit"] and not r["success"]
     assert EngineACore.DAILY_LIMIT_HIT is True and S.posts == 1          # no Book-4 fallback after the cap page
-    r2 = EngineACore.fetch_portal_document("20445:1", "Trichy Joint 1", "1", "2020", log_callback=lambda m: None)
+    r2 = EngineACore.fetch_portal_document("20445:1", "Trichy Joint 1", "1", "2020", log_callback=lambda m: None, doc_route="website")
     assert r2["error"] == "PORTAL_DAILY_LIMIT" and S.posts == 1          # later calls make no portal request
 
 

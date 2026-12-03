@@ -16,7 +16,7 @@ Then open http://127.0.0.1:8765 (change the port with `AI_LEGAL_WEBAPP_PORT`).
 
 1. Enters document number, year and Sub-Registrar office (SRO). Optionally attaches files.
 2. Ticks the confirmation that the government portal will be contacted and presses **Start scrutiny**.
-3. When asked, types the security code shown in the browser (a person always types it; it is never automated).
+3. Engine A (fetch the deed) and Engine B (EC) both use the official-app REST route by default, so normally no security code is needed. Only if REST is unreachable and the website fallback is used does the browser show a security code for the person to type (never automated).
 4. Downloads the customer-facing report (HTML or PDF). Only the report is shown; technical files stay in the case folder.
 
 ## Test mode (`AI_LEGAL_WEBAPP_DEV=1`, set by the .bat file)
@@ -25,12 +25,13 @@ Then open http://127.0.0.1:8765 (change the port with `AI_LEGAL_WEBAPP_PORT`).
 - A technical log is available for each case.
 - Saved-case folders searched: `output/`, `D:\ai_legal_clean\output`, or `AI_LEGAL_SAVED_RUN_DIRS` (`;`-separated).
 
-## How the captcha reaches the browser
+## How the captcha reaches the browser (fallback only)
 
 The pipeline runs with `AI_LEGAL_CAPTCHA_MODE=manual` and `AI_LEGAL_CAPTCHA_RELAY_DIR=<case>/relay`. The portal captcha image is written there, the browser shows it, and the typed code is written back and then deleted. The code is never logged. Wait time is 300 seconds.
 
 ## Limits of this version
 
+- Engine A route: `--doc-route rest` is the default (Book 1 only; website fallback only when REST is unreachable or erroring, never on daily limit 1015). Force the old route with `AI_LEGAL_DOC_ROUTE=website`.
 - Uploaded files are stored with the case (type and size checked) but are **not read or used** in the report yet.
 - The Patta / revenue-records engine is on hold and is not part of this report.
 - Daily portal budget is shown; the app stops a run when the portal's own daily limit is hit and says so in plain words.

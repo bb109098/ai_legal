@@ -74,19 +74,18 @@ def _fake_extracted_1579():
     }
 
 
-def test_normalize_doc_route_defaults_to_website_and_honors_flags(monkeypatch):
+def test_normalize_doc_route_defaults_to_rest_and_honors_flags(monkeypatch):
     monkeypatch.delenv("AI_LEGAL_DOC_ROUTE", raising=False)
     monkeypatch.delenv("AI_LEGAL_REST_DOCWISE", raising=False)
-    assert normalize_doc_route(None) == DOC_ROUTE_WEBSITE
+    assert normalize_doc_route(None) == DOC_ROUTE_REST
+    assert normalize_doc_route("auto") == DOC_ROUTE_REST
     assert normalize_doc_route("rest") == DOC_ROUTE_REST
     assert normalize_doc_route("website") == DOC_ROUTE_WEBSITE
-
-    monkeypatch.setenv("AI_LEGAL_REST_DOCWISE", "1")
-    assert normalize_doc_route(None) == DOC_ROUTE_REST
-    assert normalize_doc_route("website") == DOC_ROUTE_WEBSITE
+    assert normalize_doc_route("garbage") == DOC_ROUTE_REST
 
     monkeypatch.setenv("AI_LEGAL_DOC_ROUTE", "website")
     assert normalize_doc_route(None) == DOC_ROUTE_WEBSITE
+    assert normalize_doc_route("rest") == DOC_ROUTE_REST
     monkeypatch.setenv("AI_LEGAL_DOC_ROUTE", "rest")
     assert normalize_doc_route(None) == DOC_ROUTE_REST
 

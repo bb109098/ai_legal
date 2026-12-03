@@ -165,10 +165,9 @@ Example:
                              "it is unreachable or keeps erroring. Env: AI_LEGAL_EC_ROUTE.")
     parser.add_argument("--doc-route", dest="doc_route", default=None,
                         choices=["rest", "website"],
-                        help="Engine A document-wise route: website+captcha (default until "
-                             "live REST run approved) or captcha-free official-app REST "
-                             "(Book 1 only; falls back to website only on unreachable/error, "
-                             "never on daily limit 1015). Env: AI_LEGAL_DOC_ROUTE or AI_LEGAL_REST_DOCWISE=1.")
+                        help="Engine A document-wise route: captcha-free official-app REST (default; "
+                             "Book 1 only; falls back to website+captcha only when unreachable/erroring, "
+                             "never on daily limit 1015) or website+captcha. Env: AI_LEGAL_DOC_ROUTE.")
 
     parser.add_argument("--ec-max-searches", "--ec_max_searches", dest="ec_max_searches", type=int, default=None,
                         help="Hard budget of EC searches for the count-first queries (default 60; env AI_LEGAL_EC_MAX_SEARCHES)")

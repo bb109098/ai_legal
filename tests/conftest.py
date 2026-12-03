@@ -50,6 +50,18 @@ def benchmark_extractions():
 
 
 @pytest.fixture(autouse=True)
+def _no_live_portal_calls(monkeypatch):
+    """The REST transport is the only code that talks to the live TNREGINET REST API; tests inject their own
+    transport and must never reach it. Fails loudly instead of spending a real daily-limit request."""
+    import ec_rest_http
+
+    def _blocked(self, url, body, headers):
+        raise AssertionError("test attempted a LIVE TNREGINET REST call; inject a fake transport")
+
+    monkeypatch.setattr(ec_rest_http.RequestsTransport, "__call__", _blocked)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_sro_history(tmp_path, monkeypatch):
     """Keep device-local sro_history.json out of the repo and isolated per test."""
     monkeypatch.setenv("AI_LEGAL_SRO_HISTORY", str(tmp_path / "sro_history.json"))
