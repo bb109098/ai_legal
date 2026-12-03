@@ -256,6 +256,57 @@ def party_names(tx: Dict[str, Any], role: str) -> List[str]:
     return [p.get("raw") or p.get("name") or "" for p in (tx.get("parties", {}) or {}).get(role, []) or [] if (p.get("raw") or p.get("name"))]
 
 
+REGISTRATION_DATE_FORMATS: Tuple[str, ...] = ("%d-%b-%Y", "%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d")
+
+
+def parse_registration_date(raw: Any) -> Optional[datetime]:
+    """Single parser for registration / execution date strings. Never guesses: an
+    unreadable or empty string returns None."""
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    for fmt in REGISTRATION_DATE_FORMATS:
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def display_party(name: Any) -> str:
+    """Report-facing party name: normalised, list numbering and trailing party index removed."""
+    n = normalize_text(str(name or ""))
+    n = re.sub(r'^\s*[0-9]+\s*\.\s*', '', n)
+    n = re.sub(r'\s+[0-9]{1,2}\s*$', '', n)
+    return re.sub(r'\s+', ' ', n).strip()
+
+
+def tx_provenance(tx: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Canonical source pointers (ec_serial, source_pdf, source_page, source_page_end) of a
+    ledger / deed record. ``source_pdf`` is "" when the record carries none."""
+    tx = tx or {}
+    rp = tx.get("registration_particulars") or {}
+    sm = tx.get("source_metadata") or {}
+    ec_serial = tx.get("ec_serial")
+    if ec_serial is None:
+        ec_serial = rp.get("serial_no")
+    source_pdf = str(tx.get("source_pdf") or sm.get("source_pdf") or "")
+    source_page = tx.get("source_page")
+    if source_page is None:
+        source_page = sm.get("source_page")
+    source_page_end = tx.get("source_page_end")
+    if source_page_end is None:
+        source_page_end = sm.get("source_page_end")
+    if source_page_end is None:
+        source_page_end = source_page
+    return {
+        "ec_serial": ec_serial,
+        "source_pdf": source_pdf,
+        "source_page": source_page,
+        "source_page_end": source_page_end,
+    }
+
+
 def account_for_parties(predecessors: List[str], successors: List[str]) -> Dict[str, Any]:
     """Every predecessor claimant must appear among the successor executants."""
     matched, unmatched = [], []

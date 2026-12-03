@@ -35,9 +35,7 @@ No portal calls, no LLM.
 import html
 import json
 import os
-import re
 import sys
-from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -142,70 +140,38 @@ DATE_UNPARSEABLE = "UNPARSEABLE"
 EVIDENCE_ON_RECORD = "ON_RECORD"
 EVIDENCE_CITED_NOT_ON_RECORD = "CITED_NOT_ON_RECORD"
 
+FLAG_NO_DETERMINED_CHAIN_BASIS = "NO_DETERMINED_CHAIN_BASIS"
+
 TIMING_TARGET = "TARGET"
 TIMING_BEFORE = "BEFORE_TARGET"
 TIMING_AFTER = "AFTER_TARGET"
 TIMING_SAME_DATE = "SAME_DATE_AS_TARGET"
 TIMING_NOT_DETERMINABLE = "NOT_DETERMINABLE"
 
-_DATE_FORMATS = ("%d-%b-%Y", "%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d")
 _FAR_FUTURE = "9999-12-31"
 
 
 # ----------------------------------------------------------------------------------------
-# small record helpers (kept local so this module never imports the scrutiny engine;
-# tests pin them to the engine's own helpers)
+# Record helpers. Date parsing, party-name cleaning and provenance extraction have ONE
+# implementation, in ec_property_tracer (shared with the scrutiny engine, which delegates to
+# it). This module deliberately holds no copy of them.
 # ----------------------------------------------------------------------------------------
-def _parse_date(raw: Any) -> Optional[datetime]:
-    s = str(raw or "").strip()
-    if not s:
-        return None
-    for fmt in _DATE_FORMATS:
-        try:
-            return datetime.strptime(s, fmt)
-        except ValueError:
-            continue
-    return None
-
-
-def _clean_party(name: Any) -> str:
-    n = T.normalize_text(str(name or ""))
-    n = re.sub(r'^\s*[0-9]+\s*\.\s*', '', n)
-    n = re.sub(r'\s+[0-9]{1,2}\s*$', '', n)
-    return re.sub(r'\s+', ' ', n).strip()
+_parse_date = T.parse_registration_date
 
 
 def _party_list(tx: Optional[Dict[str, Any]], role: str) -> List[str]:
     out: List[str] = []
     for p in T.party_names(tx or {}, role):
-        c = _clean_party(p)
+        c = T.display_party(p)
         if c and c not in out:
             out.append(c)
     return out
 
 
 def _provenance(tx: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    tx = tx or {}
-    rp = tx.get("registration_particulars") or {}
-    sm = tx.get("source_metadata") or {}
-    ec_serial = tx.get("ec_serial")
-    if ec_serial is None:
-        ec_serial = rp.get("serial_no")
-    source_pdf = str(tx.get("source_pdf") or sm.get("source_pdf") or "")
-    source_page = tx.get("source_page")
-    if source_page is None:
-        source_page = sm.get("source_page")
-    source_page_end = tx.get("source_page_end")
-    if source_page_end is None:
-        source_page_end = sm.get("source_page_end")
-    if source_page_end is None:
-        source_page_end = source_page
-    return {
-        "ec_serial": ec_serial,
-        "source_pdf": source_pdf or None,
-        "source_page": source_page,
-        "source_page_end": source_page_end,
-    }
+    prov = dict(T.tx_provenance(tx))
+    prov["source_pdf"] = prov["source_pdf"] or None
+    return prov
 
 
 def _date_fields(tx: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -536,12 +502,17 @@ def build_title_tree(
             anchor, basis = target_doc_id, EdgeBasis.SAME_PARCEL_IDENTITY_TRACE
         else:
             anchor, basis = target_doc_id, EdgeBasis.DISPLAY_ANCHOR_TARGET
+            nodes[d]["flags"].append(FLAG_NO_DETERMINED_CHAIN_BASIS)
         edges.append({"edge_type": EdgeType.ATTACHED_TO, "from": d, "to": anchor, "basis": basis})
 
     for d, n in nodes.items():
         n["handoff_candidate_ids"] = sorted(c for c in handoff_by_doc.get(d, []) if c)
         n["flags"] = sorted(set(n["flags"]))
         n["findings"].sort(key=lambda f: json.dumps(f, sort_keys=True, default=str))
+
+    display_anchor_docs = sorted(
+        e["from"] for e in edges
+        if e["edge_type"] == EdgeType.ATTACHED_TO and e["basis"] == EdgeBasis.DISPLAY_ANCHOR_TARGET)
 
     ordered_nodes = [nodes[d] for d in chain] + sorted(
         (n for k, n in nodes.items() if k not in chain_set), key=_node_sort_key)
@@ -585,6 +556,8 @@ def build_title_tree(
             "edge_count": len(edges),
             "node_counts_by_role": {k: role_counts[k] for k in sorted(role_counts)},
             "cited_not_on_record_count": sum(1 for n in ordered_nodes if n["evidence_status"] == EVIDENCE_CITED_NOT_ON_RECORD),
+            "display_anchor_count": len(display_anchor_docs),
+            "display_anchor_documents": display_anchor_docs,
             "handoff_candidate_count": len(audit.get("llm_handoff_candidates") or []),
         },
     }
@@ -685,6 +658,16 @@ def verify_title_tree(tree: Dict[str, Any]) -> Dict[str, Any]:
 
     bad_basis = [f"{e.get('from')}->{e.get('to')}" for e in edges if e.get("basis") not in ALL_EDGE_BASES]
     _check("EDGES_STATE_VALID_BASIS", not bad_basis, f"edges without a valid basis: {bad_basis}")
+
+    anchor_edges = sorted(e["from"] for e in edges
+                          if e.get("edge_type") == EdgeType.ATTACHED_TO and e.get("basis") == EdgeBasis.DISPLAY_ANCHOR_TARGET)
+    anchor_flagged = sorted(n["document_id"] for n in nodes if FLAG_NO_DETERMINED_CHAIN_BASIS in (n.get("flags") or []))
+    summary = tree.get("summary") or {}
+    _check("DISPLAY_ANCHOR_ACCOUNTING",
+           anchor_edges == anchor_flagged
+           and summary.get("display_anchor_documents") == anchor_edges
+           and summary.get("display_anchor_count") == len(anchor_edges),
+           "records displayed without a determined chain basis must be flagged, listed and counted consistently")
 
     attached = {e["from"] for e in edges if e.get("edge_type") in (EdgeType.ATTACHED_TO, EdgeType.DISCHARGES)}
     orphans = [n["document_id"] for n in nodes if n.get("chain_position") is None and n["document_id"] not in attached]
@@ -867,7 +850,19 @@ def render_title_tree_html(tree: Dict[str, Any]) -> str:
         ext_html = f"<div class='panel'><h2>Land area check against the oldest parent deed</h2><table>{rows}</table></div>"
 
     risk = summary.get("overall_title_risk")
-    risk_cls = "risk" if risk in ("HIGH_RISK_DEFECT",) else ("ok" if risk in ("CLEAR_TITLE", "NO_ADVERSE_RECORD_FOUND") else "warn")
+    if risk == "CLEAR":
+        risk_cls = "ok"
+    elif risk in ("CONDITIONAL_CLEAR", "INCOMPLETE_EC_COVERAGE", "INCONCLUSIVE_EC_MISSING"):
+        risk_cls = "warn"
+    else:
+        risk_cls = "risk"
+    anchor_docs = summary.get("display_anchor_documents") or []
+    anchor_warn = ""
+    if anchor_docs:
+        anchor_warn = (
+            f"<div class='notice warn'><b>{len(anchor_docs)} record(s) are shown without a determined chain basis</b> "
+            f"({_E(', '.join(map(str, anchor_docs)))}). They are listed against the target deed for display only; "
+            "the engine could not establish how they relate to the ownership chain.</div>")
     badges = "".join([
         f"<span class='badge {risk_cls}'>Preliminary risk: {_E(str(risk))}</span>",
         f"<span class='badge neutral'>Ownership chain: {_E(str(summary.get('chain_continuity_status')))}</span>",
@@ -882,7 +877,7 @@ def render_title_tree_html(tree: Dict[str, Any]) -> str:
         f"<h1>Title Tree: Doc {_E(tree['target_document_id'])}</h1>"
         f"<div class='sub'>Ownership history reconstructed from the registered documents on record ({_E(tree.get('run_label') or 'run')}). "
         "Oldest document first.</div>"
-        f"<div class='badges'>{badges}</div>{ver_warn}{top_note}"
+        f"<div class='badges'>{badges}</div>{ver_warn}{anchor_warn}{top_note}"
         f"{''.join(parts)}{ext_html}"
         f"<div class='disc'>{_E(str(tree.get('scrutiny_disclaimer') or ''))}</div>"
         "</div></body></html>"

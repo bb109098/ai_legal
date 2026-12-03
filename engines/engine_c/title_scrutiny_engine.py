@@ -39,6 +39,7 @@ class TitleRiskStatus:
     CONDITIONAL_CLEAR = "CONDITIONAL_CLEAR"
     INCOMPLETE_EC_COVERAGE = "INCOMPLETE_EC_COVERAGE"   # never CLEAR while Engine B coverage is open
     INCONCLUSIVE_EC_MISSING = "INCONCLUSIVE_EC_MISSING"  # no EC ledger; do not treat deed-chain mismatches as final
+    INCONCLUSIVE_TREE_VERIFICATION_FAILED = "INCONCLUSIVE_TREE_VERIFICATION_FAILED"  # the report's own self-check failed
     HIGH_RISK_DEFECT = "HIGH_RISK_DEFECT"
 
 class ChainContinuityStatus:
@@ -224,35 +225,12 @@ class TitleScrutinyEngine:
 
     @classmethod
     def _display_party(cls, name: str) -> str:
-        n = T.normalize_text(name or "")
-        n = re.sub(r'^\s*[0-9]+\s*\.\s*', '', n)
-        n = re.sub(r'\s+[0-9]{1,2}\s*$', '', n)
-        return re.sub(r'\s+', ' ', n).strip()
+        return T.display_party(name)
 
     @classmethod
     def _tx_provenance(cls, tx: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-        """Extract canonical provenance pointers (ec_serial, source_pdf, source_page, source_page_end)."""
-        tx = tx or {}
-        rp = tx.get("registration_particulars") or {}
-        sm = tx.get("source_metadata") or {}
-        ec_serial = tx.get("ec_serial")
-        if ec_serial is None:
-            ec_serial = rp.get("serial_no")
-        source_pdf = str(tx.get("source_pdf") or sm.get("source_pdf") or "")
-        source_page = tx.get("source_page")
-        if source_page is None:
-            source_page = sm.get("source_page")
-        source_page_end = tx.get("source_page_end")
-        if source_page_end is None:
-            source_page_end = sm.get("source_page_end")
-        if source_page_end is None:
-            source_page_end = source_page
-        return {
-            "ec_serial": ec_serial,
-            "source_pdf": source_pdf,
-            "source_page": source_page,
-            "source_page_end": source_page_end,
-        }
+        """Canonical provenance pointers; single implementation lives in ec_property_tracer."""
+        return T.tx_provenance(tx)
 
     @classmethod
     def classify_extent_relation(
@@ -1676,6 +1654,11 @@ class TitleScrutinyEngine:
 
         # WP-5: verified Title Tree (07_title_tree.json + FINAL_OUTPUT/Title_Tree.{json,html}).
         # A tree failure never aborts scrutiny, but it is recorded in the report, never hidden.
+        # The verdict is then passed through the tree integrity gate, so a failed self-check or
+        # an unexplained record can never sit under a clean headline.
+        audit_ref = report_data["title_scrutiny_audit"]
+        title_tree: Optional[Dict[str, Any]] = None
+        tree_failure: Optional[str] = None
         try:
             title_tree = build_title_tree(
                 report_data,
@@ -1687,25 +1670,43 @@ class TitleScrutinyEngine:
                 tier1_doc_ids=[cls._tx_id(t) for t in tier1_list],
                 run_label=os.path.basename(os.path.abspath(run_dir)),
             )
-            tree_paths = write_title_tree(run_dir, title_tree)
-            report_data["title_scrutiny_audit"]["title_tree"] = {
-                "status": "WRITTEN",
-                "schema_version": title_tree["schema_version"],
-                "json_file": os.path.basename(tree_paths["run_json"]),
-                "html_file": os.path.join("FINAL_OUTPUT", os.path.basename(tree_paths["final_html"])),
-                "verification_passed": title_tree["verification"]["passed"],
-                "chain_top_status": title_tree["chain_top"]["top_status"],
-                "node_count": title_tree["summary"]["node_count"],
-            }
-            log(f"[✓] Published Title Tree -> {tree_paths['run_json']} "
-                f"(verification {'PASSED' if title_tree['verification']['passed'] else 'FAILED'})")
-            if not title_tree["verification"]["passed"]:
-                for v in title_tree["verification"]["violations"]:
-                    log(f"  [!] Title Tree check failed: {v['check_id']}: {v['detail']}")
         except Exception as e_tree:  # noqa: BLE001
-            report_data["title_scrutiny_audit"]["title_tree"] = {
-                "status": "FAILED", "error": f"{type(e_tree).__name__}: {e_tree}"}
-            log(f"  [!] Title Tree could not be built: {type(e_tree).__name__}: {e_tree}")
+            tree_failure = f"Title Tree could not be built ({type(e_tree).__name__}: {e_tree})"
+
+        if title_tree is not None:
+            if not title_tree["verification"]["passed"]:
+                bad = "; ".join(f"{v['check_id']}: {v['detail']}" for v in title_tree["verification"]["violations"])
+                tree_failure = f"Title Tree failed its own verification ({bad})"
+            cls._surface_display_anchors(audit_ref, title_tree["summary"].get("display_anchor_documents") or [])
+        else:
+            cls._surface_display_anchors(audit_ref, [])
+        if tree_failure:
+            cls._downgrade_for_tree_failure(audit_ref, tree_failure)
+            log(f"  [!] {tree_failure}")
+
+        if title_tree is not None:
+            title_tree["summary"]["overall_title_risk"] = audit_ref["overall_title_risk"]
+            try:
+                tree_paths = write_title_tree(run_dir, title_tree)
+                audit_ref["title_tree"] = {
+                    "status": "WRITTEN",
+                    "schema_version": title_tree["schema_version"],
+                    "json_file": os.path.basename(tree_paths["run_json"]),
+                    "html_file": os.path.join("FINAL_OUTPUT", os.path.basename(tree_paths["final_html"])),
+                    "verification_passed": title_tree["verification"]["passed"],
+                    "chain_top_status": title_tree["chain_top"]["top_status"],
+                    "node_count": title_tree["summary"]["node_count"],
+                    "display_anchor_count": title_tree["summary"]["display_anchor_count"],
+                }
+                log(f"[✓] Published Title Tree -> {tree_paths['run_json']} "
+                    f"(verification {'PASSED' if title_tree['verification']['passed'] else 'FAILED'})")
+            except Exception as e_write:  # noqa: BLE001
+                msg = f"Title Tree could not be written ({type(e_write).__name__}: {e_write})"
+                cls._downgrade_for_tree_failure(audit_ref, msg)
+                audit_ref["title_tree"] = {"status": "FAILED", "error": msg}
+                log(f"  [!] {msg}")
+        else:
+            audit_ref["title_tree"] = {"status": "FAILED", "error": tree_failure}
 
         report_json_path = os.path.join(run_dir, "06_title_scrutiny_report.json")
         with open(report_json_path, "w", encoding="utf-8") as fp:
@@ -1719,6 +1720,47 @@ class TitleScrutinyEngine:
     # ---------------------------------------------------------------------------------
     # HELPER ALGORITHMS
     # ---------------------------------------------------------------------------------
+
+    @classmethod
+    def _surface_display_anchors(cls, audit: Dict[str, Any], anchor_docs: List[str]) -> None:
+        """Count, and when non-zero report, tree records shown without a determined chain basis.
+        The count is always recorded (a visible 0 is evidence); a non-zero count is a condition
+        on the opinion, so the report can no longer read CLEAR."""
+        docs = list(anchor_docs)
+        ea = audit.get("elimination_audit")
+        if isinstance(ea, dict):
+            ea["records_displayed_without_chain_basis"] = {"count": len(docs), "documents": docs}
+        if not docs:
+            return
+        msg = (f"{len(docs)} record(s) are displayed on the Title Tree without a determined chain basis "
+               f"({', '.join(docs)}); the engine could not establish how they relate to the ownership chain.")
+        audit.setdefault("opinion_basis", {}).setdefault("conditions", []).append(msg)
+        audit.setdefault("opinion_qualifications", []).append(msg)
+        summary = str(audit.get("legal_opinion_summary") or "")
+        if audit.get("overall_title_risk") == TitleRiskStatus.CLEAR:
+            audit["overall_title_risk"] = TitleRiskStatus.CONDITIONAL_CLEAR
+            summary = summary.replace(
+                "NO ADVERSE RECORD FOUND.",
+                "CONDITIONAL CLEAR TITLE (downgraded: unexplained record on the Title Tree).", 1)
+            summary += " Subject to: " + msg
+        else:
+            summary += " Also: " + msg
+        audit["legal_opinion_summary"] = summary
+
+    @classmethod
+    def _downgrade_for_tree_failure(cls, audit: Dict[str, Any], reason: str) -> None:
+        """The Title Tree failed to build, to verify or to write. A report whose own self-check
+        failed must not read CLEAR / CONDITIONAL_CLEAR; worse verdicts are left as they are."""
+        gate = audit.setdefault("title_tree_gate", {"risk_before_gate": audit.get("overall_title_risk"), "reasons": []})
+        gate["reasons"].append(reason)
+        if audit.get("overall_title_risk") in (TitleRiskStatus.CLEAR, TitleRiskStatus.CONDITIONAL_CLEAR):
+            audit["overall_title_risk"] = TitleRiskStatus.INCONCLUSIVE_TREE_VERIFICATION_FAILED
+        gate["risk_after_gate"] = audit.get("overall_title_risk")
+        note = f"INTEGRITY CHECK FAILED - {reason}. Do not rely on this report until it is regenerated and the check passes."
+        audit["legal_opinion_summary"] = note + " " + str(audit.get("legal_opinion_summary") or "")
+        audit.setdefault("opinion_qualifications", []).insert(0, note)
+        reqs = audit.setdefault("requisitions", [])
+        reqs.insert(0, "Re-run the scrutiny and obtain a Title Tree that passes verification before relying on this report.")
 
     @classmethod
     def normalize_doc_id(cls, doc_no: Any, year: Any = None) -> str:
@@ -1779,15 +1821,8 @@ class TitleScrutinyEngine:
 
     @classmethod
     def _parse_date(cls, date_str: str) -> Optional[datetime]:
-        """Parses common Indian registration date strings."""
-        if not date_str:
-            return None
-        for fmt in ["%d-%b-%Y", "%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d"]:
-            try:
-                return datetime.strptime(date_str.strip(), fmt)
-            except Exception:
-                pass
-        return None
+        """Parses common Indian registration date strings (single parser in ec_property_tracer)."""
+        return T.parse_registration_date(date_str)
 
     @classmethod
     def _detect_legal_bridge(cls, tx: Dict[str, Any]) -> str:

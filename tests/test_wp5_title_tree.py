@@ -15,19 +15,23 @@ Covers (0 network/portal calls):
 """
 
 import copy
+import inspect
 import json
 import re
 import sys
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from engines.engine_c import title_scrutiny_engine as ENGINE
 from engines.engine_c import title_tree_builder as TB
-from engines.engine_c.title_scrutiny_engine import TitleScrutinyEngine
+from engines.engine_c.title_scrutiny_engine import TitleRiskStatus, TitleScrutinyEngine
 
-from test_scrutiny_rules_v1 import _base_chain, _make_entry, _write_run
+from test_scrutiny_rules_v1 import BOUNDS_26, _base_chain, _make_entry, _write_run
 
 
 def _scrutinize(run: str):
@@ -312,12 +316,223 @@ def test_html_is_offline_self_contained_and_escapes_hostile_text(tmp_path):
     assert "failed self-verification" in warn_html and "Tree verification: FAILED" in warn_html
 
 
-def test_local_provenance_helper_matches_engine_helper():
+def test_shared_helpers_have_a_single_implementation():
+    import ec_property_tracer as T
+
+    for mod in (TB, ENGINE):
+        src = inspect.getsource(mod)
+        assert "strptime" not in src, f"{mod.__name__} must not carry its own date parser"
+    assert TB._parse_date is T.parse_registration_date
+    assert "re.sub" not in inspect.getsource(TB)
+
     _, target = _base_chain()
-    assert TB._provenance(target) == {
-        **TitleScrutinyEngine._tx_provenance(target),
-        "source_pdf": TitleScrutinyEngine._tx_provenance(target)["source_pdf"] or None,
-    }
-    sparse = {"registration_particulars": {"serial_no": 9}, "source_metadata": {"source_pdf": "x.pdf", "source_page": 4}}
-    assert TB._provenance(sparse) == TitleScrutinyEngine._tx_provenance(sparse)
+    sparse = {"registration_particulars": {"serial_no": 9},
+              "source_metadata": {"source_pdf": "x.pdf", "source_page": 4}}
+    for tx in (target, sparse, {}, None):
+        assert TitleScrutinyEngine._tx_provenance(tx) == T.tx_provenance(tx)
+    assert TB._provenance(sparse) == T.tx_provenance(sparse)
     assert TB._provenance({})["source_pdf"] is None
+    assert TitleScrutinyEngine._parse_date("05-Apr-2021") == T.parse_registration_date("05-Apr-2021")
+    assert TitleScrutinyEngine._parse_date("") is None and T.parse_registration_date("not a date") is None
+    assert TitleScrutinyEngine._display_party("1. B. Murugan 2") == T.display_party("1. B. Murugan 2") == "B. Murugan"
+
+
+# ---------------------------------------------------------------------------------------------
+# DISPLAY_ANCHOR_TARGET escape hatch: proven to fire, to be counted, and to reach the report
+# ---------------------------------------------------------------------------------------------
+def _orphan_alteration_inputs():
+    parent, target = _base_chain()
+    orphan = _make_entry(
+        "901/2023", "Cancellation Deed", ["Venkatraman"], ["B. Murugan"], date="10-Jun-2023",
+        survey="173/2H", plot="12", pr_docs=[], ec_serial=6, source_page=6)
+    tx_lookup = {"2776/1983": parent, "1579/2021": target, "901/2023": orphan}
+    report = {"title_scrutiny_audit": {
+        "target_property": {"document_id": "1579/2021"},
+        "overall_title_risk": "CLEAR",
+        "alterations": [{"type": "CANCELLATION", "document": "901/2023", "severity": "HIGH", "cancels": []}],
+    }}
+    kwargs = dict(
+        tx_lookup=tx_lookup,
+        full_title_chain=["2776/1983", "1579/2021"],
+        pr_citations_map={"1579/2021": ["2776/1983"], "2776/1983": []},
+        cited_ids_map={"1579/2021": ["2776/1983"], "2776/1983": [], "901/2023": []},
+        cat_of={},
+    )
+    return report, kwargs
+
+
+def test_display_anchor_hatch_fires_and_is_flagged_counted_and_rendered():
+    report, kwargs = _orphan_alteration_inputs()
+    tree = TB.build_title_tree(report, **kwargs)
+
+    edge = _edges(tree, edge_type=TB.EdgeType.ATTACHED_TO, **{"from": "901/2023"})
+    assert len(edge) == 1
+    assert (edge[0]["to"], edge[0]["basis"]) == ("1579/2021", TB.EdgeBasis.DISPLAY_ANCHOR_TARGET)
+    assert TB.FLAG_NO_DETERMINED_CHAIN_BASIS in _node(tree, "901/2023")["flags"]
+    assert tree["summary"]["display_anchor_count"] == 1
+    assert tree["summary"]["display_anchor_documents"] == ["901/2023"]
+    assert tree["verification"]["passed"] is True, tree["verification"]["violations"]
+
+    html_text = TB.render_title_tree_html(tree)
+    assert "1 record(s) are shown without a determined chain basis" in html_text and "901/2023" in html_text
+
+    t = copy.deepcopy(tree)
+    t["summary"]["display_anchor_count"] = 0
+    assert "DISPLAY_ANCHOR_ACCOUNTING" in _failed(TB.verify_title_tree(t))
+    t = copy.deepcopy(tree)
+    _node(t, "901/2023")["flags"].remove(TB.FLAG_NO_DETERMINED_CHAIN_BASIS)
+    assert "DISPLAY_ANCHOR_ACCOUNTING" in _failed(TB.verify_title_tree(t))
+
+    clean = TB.build_title_tree(
+        {"title_scrutiny_audit": {**report["title_scrutiny_audit"], "alterations": []}},
+        **{**kwargs, "tx_lookup": {k: v for k, v in kwargs["tx_lookup"].items() if k != "901/2023"}})
+    assert clean["summary"]["display_anchor_count"] == 0 and clean["summary"]["display_anchor_documents"] == []
+    assert "shown without a determined chain basis" not in TB.render_title_tree_html(clean)
+
+
+# ---------------------------------------------------------------------------------------------
+# Integrity gate: the report verdict can never sit above a tree that failed its own checks
+# ---------------------------------------------------------------------------------------------
+def _clear_run(tmp_path):
+    p = _make_entry("10/1990", "Sale", ["A"], ["B"], date="01-Jan-1990", survey="173/2H", plot="26", extent_raw="1 Ground")
+    t = _make_entry("20/2021", "Sale", ["B"], ["C"], date="05-Apr-2021", survey="173/2H", plot="26",
+                    sqft=2430.0, pr_docs=["10/1990"], bounds=BOUNDS_26)
+    return _write_run(tmp_path, [t, p], [p, t])
+
+
+def _conditional_run(tmp_path):
+    p = _make_entry("12/1990", "Sale", ["A"], ["B"], date="01-Jan-1990", survey="173/2", plot="", sqft=3000.0)
+    t = _make_entry("22/2021", "Sale", ["B"], ["C"], date="05-Apr-2021", survey="173/2H", plot="26",
+                    sqft=1200.0, pr_docs=["12/1990"], bounds=BOUNDS_26)
+    sib = _make_entry("23/2023", "Sale", ["B"], ["D"], date="10-Jul-2023", survey="173/2H", plot="27",
+                      sqft=2200.0, pr_docs=["12/1990"])
+    return _write_run(tmp_path, [t, p], [p, t, sib])
+
+
+def _high_risk_run(tmp_path):
+    p = _make_entry("13/1990", "Sale", ["A"], ["B"], date="01-Jan-1990", survey="173/2", plot="",
+                    extent_raw="1 Ground 600 Sq.ft")
+    sib = _make_entry("14/2019", "Sale", ["B"], ["X"], date="01-Jan-2019", survey="173/2H", plot="25",
+                      sqft=2000.0, pr_docs=["13/1990"])
+    t = _make_entry("24/2021", "Sale", ["B"], ["C"], date="05-Apr-2021", survey="173/2H", plot="26",
+                    sqft=1200.0, pr_docs=["13/1990"], bounds=BOUNDS_26)
+    return _write_run(tmp_path, [t, p], [p, sib, t])
+
+
+def _break_tree_verification(monkeypatch):
+    original = ENGINE.build_title_tree
+
+    def wrapper(report_data, **kw):
+        tree = original(report_data, **kw)
+        tree["chain_top"]["root_declared"] = True
+        tree["verification"] = TB.verify_title_tree(tree)
+        return tree
+
+    monkeypatch.setattr(ENGINE, "build_title_tree", wrapper)
+
+
+def _reread(run):
+    return json.loads((Path(run) / "06_title_scrutiny_report.json").read_text(encoding="utf-8"))["title_scrutiny_audit"]
+
+
+def test_healthy_run_has_no_gate_and_records_a_visible_zero_anchor_count(tmp_path):
+    run = _clear_run(tmp_path)
+    report, tree = _scrutinize(run)
+    audit = report["title_scrutiny_audit"]
+    assert audit["overall_title_risk"] == TitleRiskStatus.CLEAR
+    assert "title_tree_gate" not in audit
+    assert audit["elimination_audit"]["records_displayed_without_chain_basis"] == {"count": 0, "documents": []}
+    assert audit["title_tree"]["display_anchor_count"] == 0
+    assert tree["summary"]["overall_title_risk"] == TitleRiskStatus.CLEAR
+
+
+@pytest.mark.parametrize("maker, before", [(_clear_run, "CLEAR"), (_conditional_run, "CONDITIONAL_CLEAR")])
+def test_failed_tree_verification_blocks_clear_verdicts(tmp_path, monkeypatch, maker, before):
+    run = maker(tmp_path)
+    assert _scrutinize(run)[0]["title_scrutiny_audit"]["overall_title_risk"] == before
+
+    _break_tree_verification(monkeypatch)
+    report, tree = _scrutinize(maker(tmp_path / "gated"))
+    audit = report["title_scrutiny_audit"]
+    assert audit["overall_title_risk"] == TitleRiskStatus.INCONCLUSIVE_TREE_VERIFICATION_FAILED
+    assert audit["title_tree_gate"]["risk_before_gate"] == before
+    assert audit["title_tree_gate"]["risk_after_gate"] == TitleRiskStatus.INCONCLUSIVE_TREE_VERIFICATION_FAILED
+    assert "NO_INVENTED_ROOT" in audit["title_tree_gate"]["reasons"][0]
+    assert audit["legal_opinion_summary"].startswith("INTEGRITY CHECK FAILED")
+    assert audit["opinion_qualifications"][0].startswith("INTEGRITY CHECK FAILED")
+    assert "passes verification" in audit["requisitions"][0]
+    assert audit["title_tree"]["verification_passed"] is False
+
+    assert tree["summary"]["overall_title_risk"] == TitleRiskStatus.INCONCLUSIVE_TREE_VERIFICATION_FAILED
+    gated_run = Path(tmp_path / "gated" / "run_wp4")
+    assert _reread(gated_run)["overall_title_risk"] == TitleRiskStatus.INCONCLUSIVE_TREE_VERIFICATION_FAILED
+    assert _reread(gated_run)["title_tree_gate"] == audit["title_tree_gate"]
+    final_html = (gated_run / "FINAL_OUTPUT" / "Title_Tree.html").read_text(encoding="utf-8")
+    assert "failed self-verification" in final_html
+    assert "INCONCLUSIVE_TREE_VERIFICATION_FAILED" in final_html
+
+
+def test_failed_tree_verification_never_softens_a_worse_verdict(tmp_path, monkeypatch):
+    _break_tree_verification(monkeypatch)
+    report, _ = _scrutinize(_high_risk_run(tmp_path))
+    audit = report["title_scrutiny_audit"]
+    assert audit["overall_title_risk"] == TitleRiskStatus.HIGH_RISK_DEFECT
+    assert audit["title_tree_gate"]["risk_before_gate"] == audit["title_tree_gate"]["risk_after_gate"] == "HIGH_RISK_DEFECT"
+    assert audit["legal_opinion_summary"].startswith("INTEGRITY CHECK FAILED")
+
+
+def test_tree_build_or_write_failure_also_blocks_clear(tmp_path, monkeypatch):
+    def boom(*_a, **_k):
+        raise RuntimeError("simulated builder crash")
+
+    monkeypatch.setattr(ENGINE, "build_title_tree", boom)
+    run_a = _clear_run(tmp_path / "build")
+    report = TitleScrutinyEngine.scrutinize_run(run_a, target_plot="26", log_callback=lambda *_: None)
+    audit = report["title_scrutiny_audit"]
+    assert audit["overall_title_risk"] == TitleRiskStatus.INCONCLUSIVE_TREE_VERIFICATION_FAILED
+    assert audit["title_tree"]["status"] == "FAILED" and "simulated builder crash" in audit["title_tree"]["error"]
+    assert not (Path(run_a) / "07_title_tree.json").exists()
+    assert _reread(run_a)["overall_title_risk"] == TitleRiskStatus.INCONCLUSIVE_TREE_VERIFICATION_FAILED
+    monkeypatch.undo()
+
+    def disk_full(*_a, **_k):
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(ENGINE, "write_title_tree", disk_full)
+    run_b = _clear_run(tmp_path / "write")
+    report = TitleScrutinyEngine.scrutinize_run(run_b, target_plot="26", log_callback=lambda *_: None)
+    audit = report["title_scrutiny_audit"]
+    assert audit["overall_title_risk"] == TitleRiskStatus.INCONCLUSIVE_TREE_VERIFICATION_FAILED
+    assert audit["title_tree"]["status"] == "FAILED" and "simulated disk full" in audit["title_tree"]["error"]
+
+
+def test_display_anchor_in_a_real_run_is_surfaced_and_blocks_clear(tmp_path, monkeypatch):
+    original = ENGINE.build_title_tree
+
+    def wrapper(report_data, **kw):
+        report, extra = copy.deepcopy(report_data), None
+        orphan = _make_entry("901/2023", "Cancellation Deed", ["A"], ["C"], date="10-Jun-2023",
+                             survey="173/2H", plot="12", pr_docs=[], ec_serial=9, source_page=9)
+        extra = {**kw, "tx_lookup": {**kw["tx_lookup"], "901/2023": orphan},
+                 "cited_ids_map": {**kw["cited_ids_map"], "901/2023": []}}
+        report["title_scrutiny_audit"]["alterations"] = list(report["title_scrutiny_audit"].get("alterations") or []) + [
+            {"type": "CANCELLATION", "document": "901/2023", "severity": "HIGH", "cancels": []}]
+        return original(report, **extra)
+
+    monkeypatch.setattr(ENGINE, "build_title_tree", wrapper)
+    run = _clear_run(tmp_path)
+    report, tree = _scrutinize(run)
+    audit = report["title_scrutiny_audit"]
+
+    assert tree["summary"]["display_anchor_documents"] == ["901/2023"]
+    assert tree["verification"]["passed"] is True
+    assert audit["overall_title_risk"] == TitleRiskStatus.CONDITIONAL_CLEAR
+    assert audit["elimination_audit"]["records_displayed_without_chain_basis"] == {"count": 1, "documents": ["901/2023"]}
+    assert audit["title_tree"]["display_anchor_count"] == 1
+    assert any("without a determined chain basis" in c for c in audit["opinion_basis"]["conditions"])
+    assert any("901/2023" in q for q in audit["opinion_qualifications"])
+    assert "NO ADVERSE RECORD FOUND" not in audit["legal_opinion_summary"]
+    assert "901/2023" in audit["legal_opinion_summary"]
+    assert "title_tree_gate" not in audit
+    assert _reread(run)["elimination_audit"]["records_displayed_without_chain_basis"]["count"] == 1
+    assert tree["summary"]["overall_title_risk"] == TitleRiskStatus.CONDITIONAL_CLEAR
