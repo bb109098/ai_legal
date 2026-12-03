@@ -253,8 +253,8 @@ def test_expanded_record_details_and_all_joint_parties_are_rendered(tmp_path):
     for expected in (
         "Venkatraman", "Lakshmi Narayanan", "Meenakshi Sundaram",
         "B. Murugan", "K. Anitha", "S. Karthik",
-        "Trichy Joint 1", "Book 1 · Vol 412 · Page 88",
-        "K.Abishekapuram", "Tiruchirappalli West", "Trichy",
+        "Sub-Registrar&#x27;s Office, Tiruchirappalli Joint I", "Book 1 · Vol 412 · Page 88",
+        "K.Abishekapuram", "Tiruchirappalli West", "Tiruchirappalli",
         "TSLR Survey 13, Plot No. 26 with RCC building",
         "<details class='more'>",
     ):

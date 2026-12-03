@@ -39,10 +39,14 @@ import sys
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-if _HERE not in sys.path:
-    sys.path.insert(0, _HERE)
+_ENGINES = os.path.dirname(_HERE)
+for _p in (_HERE, _ENGINES):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import ec_property_tracer as T  # noqa: E402
+from pdf_deterministic_extractor import PDFDeterministicExtractor  # noqa: E402
+from sro_official_names import official_district_name, official_sro_full  # noqa: E402
 
 TREE_SCHEMA_VERSION = "1.0"
 TREE_JSON_NAME = "07_title_tree.json"
@@ -162,7 +166,7 @@ _parse_date = T.parse_registration_date
 def _party_list(tx: Optional[Dict[str, Any]], role: str) -> List[str]:
     out: List[str] = []
     for p in T.party_names(tx or {}, role):
-        c = T.display_party(p)
+        c = PDFDeterministicExtractor.repair_displaced_tamil_marks(T.display_party(p) or "").strip()
         if c and c not in out:
             out.append(c)
     return out
@@ -199,7 +203,7 @@ _EMPTY_SENTINELS = {"", "-", "--", "nil", "n/a", "na", "none", "null", "not_on_r
 
 
 def _clean_val(raw: Any) -> Optional[str]:
-    s = str(raw or "").strip()
+    s = PDFDeterministicExtractor.repair_displaced_tamil_marks(str(raw or "")).strip()
     if not s or s.lower() in _EMPTY_SENTINELS:
         return None
     return s
@@ -273,7 +277,7 @@ def _extract_location(tx: Dict[str, Any], fp: Dict[str, Any],
     sch = schedules[0] if schedules else {}
     rp = tx.get("registration_particulars") or {}
     tp = target_property or {}
-    doors = [str(d).strip() for d in (fp.get("doors") or []) if str(d).strip()]
+    doors = [d for d in (_clean_val(x) for x in (fp.get("doors") or [])) if d]
     return {
         "village": _clean_val(sch.get("village")),
         "street": _clean_val(sch.get("street")),
@@ -1400,13 +1404,18 @@ def _render_node(n: Dict[str, Any]) -> str:
         else:
             amount_row = _kv_or_missing("Consideration value", fin.get("consideration_value_raw"))
 
+        sro_disp = official_sro_full(reg.get("sro_name")) if reg.get("sro_name") else None
+        loc_disp = dict(loc)
+        if loc_disp.get("district"):
+            loc_disp["district"] = official_district_name(loc_disp["district"])
+
         rows = "".join([
             _kv_parties("From (executant)", n["executants"]),
             _kv_parties("To (claimant)", n["claimants"]),
             amount_row,
-            _kv_or_missing("SRO", reg.get("sro_name")),
+            _kv_or_missing("SRO", sro_disp),
             _kv("Registration particulars", _reg_summary(reg)),
-            _kv("Location", _location_summary(loc)),
+            _kv("Location", _location_summary(loc_disp)),
             _kv_or_missing("Plot", n.get("plot")),
             survey_row,
             _kv_or_missing("Extent (sq.ft)", f"{n['extent_sqft']:,.2f}" if n.get("extent_sqft") else None),
@@ -1425,7 +1434,7 @@ def _render_node(n: Dict[str, Any]) -> str:
             if loc.get(k)
         ]
         detail_rows = "".join([
-            _kv_or_missing("SRO name", reg.get("sro_name")),
+            _kv_or_missing("SRO name", sro_disp),
             _kv_or_missing("Book no.", reg.get("book_no")),
             _kv_or_missing("Volume no.", reg.get("volume_no")),
             _kv_or_missing("Page no.", reg.get("page_no")),
@@ -1435,7 +1444,7 @@ def _render_node(n: Dict[str, Any]) -> str:
             _kv_or_missing("Village", loc.get("village")),
             _kv_or_missing("Street", loc.get("street")),
             _kv_or_missing("Taluk", loc.get("taluk")),
-            _kv_or_missing("District", loc.get("district")),
+            _kv_or_missing("District", loc_disp.get("district")),
             _kv_or_missing("Property type", loc.get("property_type")),
             _kv("Unit / address details", " · ".join(unit_bits)) if unit_bits else "",
             _kv_or_missing("Consideration value", fin.get("consideration_value_raw")),
@@ -1550,8 +1559,13 @@ def render_title_tree_html(tree: Dict[str, Any]) -> str:
     return (
         "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        f"<title>Title Tree - {_E(tree['target_document_id'])}</title><style>{_CSS}</style></head><body><div class='wrap'>"
-        f"<h1>Title Tree: Doc {_E(tree['target_document_id'])}</h1>"
+        f"<title>Technical Audit Trail &amp; Title Tree - {_E(tree['target_document_id'])}</title><style>{_CSS}</style></head><body><div class='wrap'>"
+        "<div class='notice neutral' style='background:#f1f5f9;border-color:#94a3b8;color:#1e293b;margin-top:0'>"
+        "<b>Internal Technical Audit Trail — For Advocate / QA Review Only.</b> "
+        "This file contains extraction provenance, matching basis, and automated verification checks. "
+        "For the client-facing deliverable, open <b>Scrutiny_Report.html</b>."
+        "</div>"
+        f"<h1>Technical Audit Trail &amp; Title Tree: Doc {_E(tree['target_document_id'])}</h1>"
         f"<div class='sub'>Ownership history reconstructed from the registered documents on record ({_E(tree.get('run_label') or 'run')}). "
         "Oldest document first.</div>"
         f"<div class='badges'>{badges}</div>{ver_warn}{anchor_warn}{top_note}"

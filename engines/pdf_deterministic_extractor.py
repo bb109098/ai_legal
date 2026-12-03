@@ -52,9 +52,67 @@ class PDFDeterministicExtractor:
 
     """Deterministic extractor for official TNREGINET Certificate of Encumbrance PDFs."""
 
-    @staticmethod
-    def _plumber_page_unclipped(page):
-        """Widen a pdfplumber page so table extract includes glyphs past MediaBox."""
+    # Right/above Tamil combining marks (excluding pre-base 0x0BC6/0x0BC7/0x0BC8 which visually precede the consonant)
+    _TAMIL_POST_COMBINING_MARKS = frozenset(
+        list(range(0x0BBE, 0x0BC6)) + list(range(0x0BCA, 0x0BCE)) + [0x0BD7]
+    )
+
+    @classmethod
+    def _fix_tamil_combining_glyph_coords(cls, page):
+        """Anchor right/above Tamil combining marks back onto their preceding base consonant.
+
+        Some TNREGINET EC fonts emit zero-width combining glyphs (notably U+0BC0 'ீ') with a
+        positive horizontal bearing slightly past the start of the next syllable (e.g. 'வ' + 'ீ' + 'டு'
+        has x0('ீ') > x0('டு')). Because pdfplumber sorts characters left-to-right by x0, that
+        displaces 'ீ' past the following character, corrupting 'வீடு' -> 'வடுீ', 'விஸ்தீர்' ->
+        'விஸ்தர்ீ', 'வீதி' -> 'வதீ', etc. Clamping the combining mark's x0 inside its stream-order
+        predecessor's [x0, x1] preserves true logical order before table/text extraction.
+        """
+        try:
+            chars = page.objects.get("char") if hasattr(page, "objects") else None
+            if not chars:
+                return page
+            for i in range(1, len(chars)):
+                c = chars[i]
+                t = c.get("text") or ""
+                if len(t) != 1 or ord(t) not in cls._TAMIL_POST_COMBINING_MARKS:
+                    continue
+                prev = chars[i - 1]
+                pt = prev.get("text") or ""
+                if not pt or not (0x0B95 <= ord(pt[0]) <= 0x0BB9):
+                    continue
+                if abs(float(c.get("top", 0.0)) - float(prev.get("top", 0.0))) >= 2.5:
+                    continue
+                px0 = float(prev.get("x0", 0.0))
+                px1 = float(prev.get("x1", px0))
+                cx0 = float(c.get("x0", 0.0))
+                cx1 = float(c.get("x1", cx0))
+                width = cx1 - cx0
+                # Only adjust marks that actually overshoot their base consonant:
+                # 1. Zero-width/near-zero-width combining glyphs (notably U+0BC0 'ீ') whose
+                #    bearing puts x0 past prev.x1 — clamp back onto prev without disturbing
+                #    positive-width spacing signs like 'ா' (U+0BBE) whose x1 bridges to the next glyph.
+                # 2. Any mark whose x0 strictly exceeds the following same-line glyph's x0.
+                overshoots_next = False
+                if i + 1 < len(chars):
+                    nxt = chars[i + 1]
+                    if abs(float(nxt.get("top", 0.0)) - float(c.get("top", 0.0))) < 2.5:
+                        if cx0 >= float(nxt.get("x0", cx0 + 1.0)) - 0.01:
+                            overshoots_next = True
+                if (width <= 1.0 and cx0 > px1) or overshoots_next:
+                    target_x = max(px0 + 0.01, px1 - 0.01)
+                    if cx0 > target_x:
+                        c["x0"] = target_x
+                        if width <= 1.0 and cx1 > px1:
+                            c["x1"] = px1
+        except Exception:
+            pass
+        return page
+
+    @classmethod
+    def _plumber_page_unclipped(cls, page):
+        """Fix Tamil combining glyph coordinates and widen bbox past MediaBox for table extraction."""
+        cls._fix_tamil_combining_glyph_coords(page)
         try:
             from ec_rest_pdf_fit import unclip_plumber_page
         except ImportError:
@@ -62,7 +120,10 @@ class PDFDeterministicExtractor:
                 from engines.engine_b.ec_rest_pdf_fit import unclip_plumber_page
             except ImportError:
                 return page
-        return unclip_plumber_page(page)
+        cropped = unclip_plumber_page(page)
+        if cropped is not page:
+            cls._fix_tamil_combining_glyph_coords(cropped)
+        return cropped
 
     ORGANIZATION_KEYWORDS = [
         "bank", "வங்கி", "limited", "லிமிடெட்", "லிமிெடட்", "ltd", "pvt", "பிரைவேட்", "private",
@@ -86,19 +147,48 @@ class PDFDeterministicExtractor:
     BOUNDARY_DATIVE_RE = r'(?:க்கு|க்கும்|ற்கு|ற்கும்|க்குச்|டுக்கு|கு|கும்|க்க)$'
 
     @staticmethod
-    def normalize_tamil_unicode(text: str) -> str:
+    def repair_displaced_tamil_marks(text: str) -> str:
+        """Idempotently repair corrupted Tamil combining sequences in logical Unicode text.
+
+        Safe to call repeatedly on already-extracted Unicode JSON/HTML strings — NEVER alters
+        valid logical Unicode words such as 'பேங்க்', 'கெட்டி', 'மெத்தை', 'ஏட்வேட்', or 'வீடு'.
+        Fixes:
+          1. Displaced U+0BC0 ('ீ') landed after the next syllable's combining mark
+             (illegal double-combining sequence): 'வடுீ' -> 'வீடு', 'வட்ீ' -> 'வீட்',
+             'விஸ்தர்ீ' -> 'விஸ்தீர்', 'உள்ளடுீ' -> 'உள்ளீடு'.
+          2. Unambiguous stray visual-order pre-base signs not preceded by a Tamil consonant:
+             'ேமற்கு' -> 'மேற்கு', 'ெதற்கு' -> 'தெற்கு', 'பாைத' -> 'பாதை', 'சந்ைத' -> 'சந்தை'.
         """
-        Normalizes legacy Tamil font glyph sequences:
-        Swaps pre-vowel signs (\u0BC6, \u0BC7, \u0BC8) placed before consonants (\u0B95-\u0BB9)
-        so that standard Unicode ordering (consonant + vowel sign) is maintained.
-        e.g. 'ேமற்கு' -> 'மேற்கு', 'ெதற்கு' -> 'தெற்கு', 'ேராடு' -> 'ரோடு'.
+        if not text:
+            return ""
+        cleaned = re.sub('[​‌‍﻿]', '', text)
+        # 1. Repair unambiguous stray pre-base vowel signs (never after a bare consonant)
+        cleaned = re.sub(r'(?<![\u0B95-\u0BB9])([\u0BC6\u0BC7\u0BC8])([\u0B95-\u0BB9])', r'\2\1', cleaned)
+        # 2. Repair displaced U+0BC0 ('ீ') after a following consonant+combining mark
+        cleaned = re.sub(
+            r'([\u0B95-\u0BB9])([\u0B95-\u0BB9][\u0BBE\u0BBF\u0BC1\u0BC2\u0BC6-\u0BC8\u0BCA-\u0BCD])\u0BC0',
+            r'\1' + '\u0BC0' + r'\2',
+            cleaned,
+        )
+        return unicodedata.normalize("NFC", cleaned)
+
+    @classmethod
+    def normalize_tamil_unicode(cls, text: str) -> str:
+        """
+        Normalizes raw visual-order Tamil font glyph sequences extracted from PDFs:
+        1. Swaps pre-vowel signs (\u0BC6, \u0BC7, \u0BC8) placed before consonants (\u0B95-\u0BB9)
+           so that standard Unicode ordering (consonant + vowel sign) is maintained.
+           e.g. 'ேமற்கு' -> 'மேற்கு', 'ெதற்கு' -> 'தெற்கு', 'ேராடு' -> 'ரோடு', 'மைன' -> 'மனை'.
+        2. Repairs displaced U+0BC0 ('ீ') combining marks and composes two-part vowel signs via NFC.
+
+        NOTE: Call this ONLY once on raw visual-order PDF text. For already-extracted logical
+        Unicode text (JSON/HTML), call ``repair_displaced_tamil_marks`` which is idempotent.
         """
         if not text:
             return ""
         text = re.sub('[​‌‍﻿]', '', text)
         swapped = re.sub(r'([\u0BC6\u0BC7\u0BC8])([\u0B95-\u0BB9])', r'\2\1', text)
-        # Compose split two-part vowel signs (e.g. 'ே'+'ா' -> 'ோ') so "ரோடு" matches standard text.
-        return unicodedata.normalize("NFC", swapped)
+        return cls.repair_displaced_tamil_marks(swapped)
 
     @classmethod
     def extract_from_pdf(cls, pdf_path: str, fallback_doc_no: str = "", fallback_year: str = "", fallback_sro: str = "") -> Dict[str, Any]:
