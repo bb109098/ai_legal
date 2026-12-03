@@ -15,6 +15,7 @@ from ec_rest_query import (
     VillageUnit,
     build_survey_wise_requests,
     crosscheck_villages,
+    document_wise_body,
     expand_union,
     iter_beans,
     split_sro_id,
@@ -123,3 +124,36 @@ def test_village_crosscheck_fails_loud_if_a_requested_village_is_silently_droppe
         assert K_ABISH[0] in str(exc)
     else:
         raise AssertionError("expected VillageCrosscheckError")
+
+
+def test_document_wise_body_matches_official_app_form_model():
+    body = document_wise_body(sro_id="20445:1", doc_no="1579", reg_year="2021")
+    assert body == {
+        "sroId": "20445",
+        "docNO": "1579",
+        "regYear": "2021",
+        "docTypeId": "1",
+        "langId": 1,
+        "isPrDocWise": False,
+    }
+    assert "docNO" in body and "docNo" not in body
+
+
+def test_document_wise_body_previous_document_flag():
+    body = document_wise_body(
+        sro_id="20445", doc_no="2776", reg_year="1983", is_pr_doc_wise=True
+    )
+    assert body["isPrDocWise"] is True
+    assert body["docNO"] == "2776"
+    assert body["regYear"] == "1983"
+
+
+def test_document_wise_body_requires_sro_doc_and_year():
+    import pytest
+
+    with pytest.raises(ValueError):
+        document_wise_body(sro_id="20445", doc_no="", reg_year="2021")
+    with pytest.raises(ValueError):
+        document_wise_body(sro_id="20445", doc_no="1579", reg_year="")
+    with pytest.raises(ValueError):
+        document_wise_body(sro_id="", doc_no="1579", reg_year="2021")

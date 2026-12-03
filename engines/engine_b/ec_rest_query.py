@@ -214,3 +214,31 @@ def crosscheck_villages(requested: Iterable[str], observed: Iterable[str]) -> No
 class VillageCrosscheckError(ValueError):
     """A requested village did not appear in the returned EC."""
 
+
+def document_wise_body(
+    *,
+    sro_id: str,
+    doc_no: str,
+    reg_year: str,
+    doc_type_id: str = "1",
+    lang_id: int = 1,
+    is_pr_doc_wise: bool = False,
+) -> Dict[str, Any]:
+    """JSON body for getDocSearchPropBean and getDocument (3520.js viewECModel)."""
+    sro = split_sro_id(sro_id)
+    if not sro:
+        raise ValueError("sro_id is required")
+    doc = "" if doc_no is None else str(doc_no).strip()
+    year = "" if reg_year is None else str(reg_year).strip()
+    if not doc or not year:
+        raise ValueError("doc_no and reg_year are required")
+    dtype = "" if doc_type_id is None else str(doc_type_id).strip()
+    return {
+        "sroId": sro,
+        "docNO": doc,  # official spelling is docNO, not docNo
+        "regYear": year,
+        "docTypeId": dtype or "1",
+        "langId": int(lang_id),
+        "isPrDocWise": bool(is_pr_doc_wise),
+    }
+

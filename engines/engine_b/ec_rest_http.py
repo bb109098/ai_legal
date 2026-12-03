@@ -25,8 +25,11 @@ ENDPOINT_SURVEY_WISE = "ECViewRest/surveyWise"
 ENDPOINT_LOAD_VILLAGE = "ECViewRest/loadVillage"
 ENDPOINT_LOAD_SRO = "ECViewRest/loadSro"
 ENDPOINT_LOAD_DISTRICT = "ECViewRest/loadAllDistrict"
+ENDPOINT_GET_DOCUMENT = "ECRestController/getDocument"
+ENDPOINT_DOC_SEARCH = "ECRestController/getDocSearchPropBean"
 
 KIND_PDF = "pdf"
+KIND_DOC_LIST = "doc_list"
 KIND_NIL = "nil"
 KIND_OVERFLOW = "overflow"
 KIND_EMPTY_200 = "empty_200"
@@ -48,6 +51,7 @@ class ClassifiedRestResponse:
     content_type: str = ""
     body_len: int = 0
     pdf_bytes: Optional[bytes] = None
+    doc_list: Tuple[Dict[str, Any], ...] = ()
     error_code: Optional[str] = None
     message: str = ""
     json_keys: Tuple[str, ...] = ()
@@ -223,6 +227,15 @@ def classify_response(
                     json_keys=json_keys,
                 )
 
+    if status_code == 200 and isinstance(payload, list) and all(isinstance(item, dict) for item in payload):
+        return ClassifiedRestResponse(
+            kind=KIND_DOC_LIST,
+            status_code=status_code,
+            content_type=ctype,
+            body_len=length,
+            doc_list=tuple(payload),
+        )
+
     if status_code >= 500:
         return ClassifiedRestResponse(
             kind=KIND_UNREACHABLE,
@@ -329,3 +342,9 @@ class RestEcClient:
 
     def load_village(self, body: Dict[str, Any]) -> ClassifiedRestResponse:
         return self.post(ENDPOINT_LOAD_VILLAGE, body)
+
+    def get_doc_search(self, body: Dict[str, Any]) -> ClassifiedRestResponse:
+        return self.post(ENDPOINT_DOC_SEARCH, body)
+
+    def get_document(self, body: Dict[str, Any]) -> ClassifiedRestResponse:
+        return self.post(ENDPOINT_GET_DOCUMENT, body)
