@@ -78,6 +78,24 @@ def test_clean_survey_raw_never_returns_a_label_as_a_value(raw, value, status):
     assert T.clean_survey_raw(raw) == (value, status)
 
 
+@pytest.mark.parametrize("label", [
+    "புல எண்", "புல நம்பர்", "சர்வே எண்", "சர்வே நம்பர்", "கணக்கு எண்", "நில எண்", "மனை எண்",
+    "field no", "field number", "survey no", "Survey Number", "s.no", "s no", "sy no", "sy.no",
+    "plot no", "plot number",
+])
+def test_every_known_bare_label_is_rejected(label):
+    assert T.clean_survey_raw(label) == ("", T.SURVEY_LABEL_REJECTED)
+
+
+@pytest.mark.parametrize("raw, value", [
+    ("173/2A", "173/2A"), ("39", "39"), ("2776/1983", "2776/1983"),
+    ("Survey No. 173/2H", "173/2H"), (LABEL + ": 173/2H", "173/2H"),
+    ("S.F.No 13, 173/2H", "13, 173/2H"), ("plot no 39", "39"),
+])
+def test_real_values_beside_a_label_are_kept(raw, value):
+    assert T.clean_survey_raw(raw) == (value, T.SURVEY_OK)
+
+
 def test_floor_ward_block_label_prefixes_are_stripped():
     assert T.strip_field_label("தள எண்: First Floor") == "First Floor"
     assert T.strip_field_label("வார்டு எண்: AG") == "AG"

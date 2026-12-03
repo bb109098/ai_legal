@@ -339,9 +339,11 @@ SURVEY_NOT_ON_RECORD = "NOT_ON_RECORD"
 SURVEY_LABEL_REJECTED = "LABEL_REJECTED"
 
 _SURVEY_LABEL_WORDS_RE = re.compile(
-    r'புல|சர்வே|சர்ேவ|எண்|விஸ்|survey|s\.?\s*f\.?\s*no|sy\.?\s*no|\bno\b|extent|sub[\s\-]*div', re.I)
+    r'புல|சர்வே|சர்ேவ|எண்|நம்பர்|கணக்கு|நில|மனை|விஸ்|survey|field|plot|s\.?\s*f\.?\s*no|s\.?\s*no|sy\.?\s*no'
+    r'|\bno\b|number|extent|sub[\s\-]*div', re.I)
 _SURVEY_LABEL_PREFIX_RE = re.compile(
-    r'^\s*(?:survey\s*no\.?|s\.?\s*f\.?\s*no\.?|புல\s*எண்|சர்வே\s*எண்)\s*[:/\-]*\s*', re.I)
+    r'^\s*(?:(?:survey|field|plot)\s*(?:no|number)\.?|s\.?\s*f\.?\s*no\.?|s\.?\s*no\.?|sy\.?\s*no\.?'
+    r'|(?:புல|சர்வே|கணக்கு|நில|மனை)\s*(?:எண்|நம்பர்))\s*[:/\-]*\s*', re.I)
 _FIELD_LABEL_PREFIX_RE = re.compile(
     r'^\s*(?:தள|வார்டு|பிளாக்|floor|ward|block)\s*(?:எண்|no\.?)?\s*:\s*', re.I)
 
