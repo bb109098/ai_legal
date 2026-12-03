@@ -469,8 +469,10 @@ class ECEliminationFunnel:
 
         # Precompute whether this row qualifies for the narrow Big-Layout Master POA /
         # Promoter companion-unit exception (ONLY when explicit parent/POA doc IDs or
-        # promoter parties are provided, explicit different plot/flat, NOT CANCELLATION
-        # or COURT_ORDER, never cites the target deed, never matches target owner).
+        # promoter parties are provided, cites_chain or party_link triggered, explicit
+        # different plot/flat, no target plot/flat/door match, <3 matching boundaries,
+        # NOT CANCELLATION or COURT_ORDER, never cites the target deed, never matches
+        # target owner).
         parent_poa_set = set(parent_or_poa_doc_ids or set())
         promoter_list = list(promoter_or_poa_parties or [])
         only_parent_poa_cited = bool(parent_poa_set) and (
@@ -484,7 +486,12 @@ class ECEliminationFunnel:
             )
         )
         is_harmless_master_poa_companion = (
-            (plot_diff or flat_diff)
+            (cites_chain or party_link)
+            and (plot_diff or flat_diff)
+            and not plot_eq
+            and not flat_eq
+            and not door_eq
+            and len(bsim.get("matched_sides") or []) < 3
             and nature_category not in ("CANCELLATION", "COURT_ORDER")
             and (not cites_chain or only_parent_poa_cited)
             and (not party_link or only_promoter_matched)

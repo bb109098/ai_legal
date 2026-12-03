@@ -350,9 +350,24 @@ def test_master_poa_companion_plot_nuance_vs_poa_cancellation():
     poa_cancel = _make_tx(
         "302/2016", "Cancellation", plot="15", executants=["Landowner"], claimants=["Promoter P"], pr_docs=["99/2012"]
     )
+    # CRITICAL: Plot-number typo (Plot 15 matching 3/4 boundaries of Target Plot 26) must NEVER be excluded!
+    typo_boundary_sale = _make_tx(
+        "303/2017",
+        "Sale",
+        plot="15",
+        executants=["Promoter P"],
+        claimants=["Other Buyer 2"],
+        pr_docs=["99/2012"],
+        boundaries={
+            "north": "20 feet layout road",
+            "south": "Plot No 27",
+            "east": "Plot No 25",
+            "west": "Plot No 99",
+        },
+    )
 
     res = ECEliminationFunnel.run(
-        [companion_sale, poa_cancel],
+        [companion_sale, poa_cancel, typo_boundary_sale],
         target_fp,
         pr_chain_doc_ids=chain_ids,
         chain_parties=chain_parties,
@@ -366,6 +381,9 @@ def test_master_poa_companion_plot_nuance_vs_poa_cancellation():
     assert by_doc["302/2016"]["bucket"] == BUCKET_ACTIVE
     assert by_doc["302/2016"]["audit_code"] == CODE_FLAG_TRIPWIRE_ADVERSE
     assert by_doc["302/2016"]["tripwire_triggered"] is True
+    assert by_doc["303/2017"]["bucket"] == BUCKET_ACTIVE
+    assert by_doc["303/2017"]["audit_code"] == CODE_FLAG_TRIPWIRE_ADVERSE
+    assert by_doc["303/2017"]["tripwire_triggered"] is True
 
 
 # ---------------------------------------------------------------------------
