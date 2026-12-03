@@ -299,6 +299,8 @@ def tx_provenance(tx: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     ec_serial = tx.get("ec_serial")
     if ec_serial is None:
         ec_serial = rp.get("serial_no")
+    if ec_serial is None:
+        ec_serial = tx.get("entry_index")
     src_pdfs = [s for s in (tx.get("source_pdfs") or []) if s]
     raw_pdf = (
         tx.get("source_pdf")
@@ -905,20 +907,160 @@ def _parse_dt(v: Any) -> Optional[datetime]:
     return None
 
 
+def _parse_cov_date(v: Any) -> Optional[datetime]:
+    s = str(v or "").strip()
+    if not s:
+        return None
+    for fmt in ("%d-%b-%Y", "%d/%m/%Y", "%d-%m-%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            pass
+    return None
+
+
+def _extract_search_period(
+    run_dir: str,
+    recon: Optional[Dict[str, Any]],
+    query_plan: Optional[Dict[str, Any]],
+    matrix_plan: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, str]]:
+    """Extract the real EC search period (start/end in DD-Mon-YYYY) from recorded artefacts.
+    Never invents a span when no genuine dates exist."""
+    def _span_from_items(items: Any) -> Optional[Tuple[str, str]]:
+        starts, ends = [], []
+        for it in items or []:
+            if not isinstance(it, dict):
+                continue
+            a = _parse_cov_date(it.get("date_start"))
+            b = _parse_cov_date(it.get("date_end"))
+            if a:
+                starts.append(a)
+            if b:
+                ends.append(b)
+        if starts and ends:
+            return min(starts).strftime("%d-%b-%Y"), max(ends).strftime("%d-%b-%Y")
+        return None
+
+    if isinstance(recon, dict):
+        sp = recon.get("search_period")
+        if isinstance(sp, dict) and _parse_cov_date(sp.get("start")) and _parse_cov_date(sp.get("end")):
+            return {
+                "start": _parse_cov_date(sp["start"]).strftime("%d-%b-%Y"),
+                "end": _parse_cov_date(sp["end"]).strftime("%d-%b-%Y"),
+                "source": str(sp.get("source") or "EC_Coverage_Reconciliation.json"),
+            }
+        win_span = _span_from_items(recon.get("windows"))
+        if win_span:
+            return {"start": win_span[0], "end": win_span[1], "source": "EC_Coverage_Reconciliation.json"}
+
+    if isinstance(query_plan, dict):
+        q_items: List[Dict[str, Any]] = []
+        raw_qs = query_plan.get("queries")
+        qs_list = list(raw_qs.values()) if isinstance(raw_qs, dict) else list(raw_qs or [])
+        for q in qs_list:
+            if not isinstance(q, dict):
+                continue
+            if isinstance(q.get("windows"), list):
+                q_items.extend(q["windows"])
+            else:
+                q_items.append(q)
+        rest_qs = ((query_plan.get("rest_ec") or {}).get("queries") or []) if isinstance(query_plan.get("rest_ec"), dict) else []
+        for q in rest_qs:
+            if isinstance(q, dict):
+                q_items.extend(q.get("windows") or [q])
+        qp_span = _span_from_items(q_items)
+        if qp_span:
+            return {"start": qp_span[0], "end": qp_span[1], "source": "ec_query_plan.json"}
+
+    if isinstance(matrix_plan, dict):
+        wo_span = _span_from_items(matrix_plan.get("window_outcomes"))
+        if wo_span:
+            return {"start": wo_span[0], "end": wo_span[1], "source": "01_ec_search_matrix_plan.json"}
+        sj_span = _span_from_items(matrix_plan.get("search_jobs"))
+        if sj_span:
+            return {"start": sj_span[0], "end": sj_span[1], "source": "01_ec_search_matrix_plan.json"}
+
+    # Fallback: real date spans encoded in certified EC PDF / Master EC filenames on disk
+    _win_re = re.compile(r"(\d{2}-[A-Za-z]{3}-\d{4})_to_(\d{2}-[A-Za-z]{3}-\d{4})")
+    starts, ends = [], []
+    for d in (
+        os.path.join(run_dir, "FINAL_OUTPUT"),
+        os.path.join(run_dir, "downloaded_ec_pdfs"),
+        os.path.join(run_dir, "ec_engine_full_trace", "downloaded_ec_pdfs"),
+    ):
+        if not os.path.isdir(d):
+            continue
+        for fname in sorted(os.listdir(d)):
+            if not fname.lower().endswith(".pdf"):
+                continue
+            if "deed_document_copy" in fname.lower() or "not_an_ec" in fname.lower():
+                continue
+            m = _win_re.search(fname)
+            if m:
+                a, b = _parse_cov_date(m.group(1)), _parse_cov_date(m.group(2))
+                if a:
+                    starts.append(a)
+                if b:
+                    ends.append(b)
+    if starts and ends:
+        return {
+            "start": min(starts).strftime("%d-%b-%Y"),
+            "end": max(ends).strftime("%d-%b-%Y"),
+            "source": "ec_pdf_filenames",
+        }
+    return None
+
+
 def load_coverage(run_dir: str, ledger: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Reads Engine B's audit verdict from the ledger and from
-    ec_engine_full_trace/01_ec_search_matrix_plan.json (window outcomes). Coverage is
-    COMPLETE only when Engine B says VERIFIED_EXHAUSTIVE, no blocker is open and no search
-    window failed. Missing audit data is UNKNOWN, never complete.
+    Single-source-of-truth EC coverage loader for Engine C.
+
+    Priority:
+      1. ``FINAL_OUTPUT/EC_Coverage_Reconciliation.json`` (authoritative when present so
+         Engine C and Engine B / ``Bundle_Manifest.json`` never disagree).
+      2. ``ec_query_plan.json`` (evaluated via Engine B's ``ec_final_output`` rules when
+         reconciliation has not been written yet).
+      3. Legacy fallback: ``01_ec_search_matrix_plan.json`` + ``ledger.audit_status`` /
+         ``ledger.audit_blockers`` (for unit tests and runs without a query plan).
     """
-    sources = []
+    sources: List[str] = []
     cov_warnings: List[Dict[str, Any]] = []
     status = ledger.get("audit_status")
     blockers = list(ledger.get("audit_blockers") or [])
     if status:
         sources.append("master_ledger.audit_status")
-    windows: List[Dict[str, Any]] = []
+
+    recon_path = os.path.join(run_dir, "FINAL_OUTPUT", "EC_Coverage_Reconciliation.json")
+    recon: Optional[Dict[str, Any]] = None
+    if os.path.isfile(recon_path):
+        try:
+            with open(recon_path, "r", encoding="utf-8") as fp:
+                data = json.load(fp)
+            if isinstance(data, dict) and data.get("coverage"):
+                recon = data
+                sources.append(os.path.relpath(recon_path, run_dir))
+        except Exception as e:
+            blockers.append({"type": "COVERAGE_AUDIT_UNREADABLE", "reason": str(e)})
+
+    query_plan: Optional[Dict[str, Any]] = None
+    for cand in (
+        os.path.join(run_dir, "ec_query_plan.json"),
+        os.path.join(run_dir, "ec_engine_full_trace", "ec_query_plan.json"),
+    ):
+        if os.path.isfile(cand):
+            try:
+                with open(cand, "r", encoding="utf-8") as fp:
+                    qp_data = json.load(fp)
+                if isinstance(qp_data, dict):
+                    query_plan = qp_data
+                    if not recon:
+                        sources.append(os.path.relpath(cand, run_dir))
+                    break
+            except Exception:
+                pass
+
+    matrix_plan: Optional[Dict[str, Any]] = None
     plan_path = None
     for cand in (os.path.join(run_dir, "ec_engine_full_trace", "01_ec_search_matrix_plan.json"),
                  os.path.join(run_dir, "01_ec_search_matrix_plan.json")):
@@ -928,23 +1070,128 @@ def load_coverage(run_dir: str, ledger: Dict[str, Any]) -> Dict[str, Any]:
     if plan_path:
         try:
             with open(plan_path, "r", encoding="utf-8") as fp:
-                plan = json.load(fp)
-            sources.append(os.path.relpath(plan_path, run_dir))
-            windows = plan.get("window_outcomes") or []
-            cov_warnings = plan.get("coverage_warnings") or []
-            if plan.get("audit_status") and (not status or plan["audit_status"] != "VERIFIED_EXHAUSTIVE"):
-                status = plan["audit_status"] if status in (None, "", "VERIFIED_EXHAUSTIVE") else status
-            seen = {json.dumps(b, sort_keys=True, ensure_ascii=False) for b in blockers}
-            for b in plan.get("audit_blockers") or []:
-                k = json.dumps(b, sort_keys=True, ensure_ascii=False)
-                if k not in seen:
-                    blockers.append(b)
-                    seen.add(k)
+                matrix_plan = json.load(fp)
+            if not recon:
+                sources.append(os.path.relpath(plan_path, run_dir))
+            cov_warnings = (matrix_plan or {}).get("coverage_warnings") or []
         except Exception as e:  # unreadable audit file is itself a coverage gap
-            blockers.append({"type": "COVERAGE_AUDIT_UNREADABLE", "reason": str(e)})
-    failed_all = [w for w in windows if w.get("outcome") == "FAILED"]
+            if not recon:
+                blockers.append({"type": "COVERAGE_AUDIT_UNREADABLE", "reason": str(e)})
+
+    search_period = _extract_search_period(run_dir, recon, query_plan, matrix_plan)
     parents = cited_parent_deeds(run_dir)
     pol_years = ec_policy_years()
+
+    # Path 1: Authoritative EC_Coverage_Reconciliation.json exists
+    if recon is not None:
+        recon_cov = str(recon.get("coverage") or "").upper()
+        recon_wins = list(recon.get("windows") or [])
+        recon_remaining = list(recon.get("remaining") or [])
+        recon_blockers = list(recon.get("open_blockers") or [])
+        if not recon_blockers and recon_cov != "COMPLETE":
+            recon_blockers = list(blockers)
+        verified_statuses = {"MATCHED", "NIL_VERIFIED"}
+        failed_wins = [w for w in recon_wins if str(w.get("status") or "").upper() not in verified_statuses]
+        by_type: Dict[str, int] = {}
+        by_reason: Dict[str, int] = {}
+        for b in recon_blockers:
+            if isinstance(b, dict):
+                t = str(b.get("type") or "UNSPECIFIED")
+                by_type[t] = by_type.get(t, 0) + 1
+                rk = str(b.get("reason") or t).split(":")[0]
+                by_reason[rk] = by_reason.get(rk, 0) + 1
+        for w in failed_wins:
+            st = str(w.get("status") or "UNVERIFIED")
+            by_reason[st] = by_reason.get(st, 0) + 1
+        if recon_cov == "COMPLETE":
+            verdict = "COMPLETE"
+        else:
+            verdict = "INCOMPLETE"
+            if not by_reason and recon_remaining:
+                by_reason[recon_cov or "INCOMPLETE"] = len(recon_remaining)
+        return {
+            "coverage_verdict": verdict,
+            "engine_b_audit_status": status or recon_cov or "NOT_REPORTED",
+            "reconciliation_coverage": recon_cov,
+            "audit_sources": sources,
+            "search_period": search_period,
+            "blocker_count": len(recon_blockers),
+            "blockers_by_type": by_type,
+            "failure_reasons": by_reason,
+            "failed_window_count": len(failed_wins),
+            "window_count": len(recon_wins),
+            "failed_jobs": [],
+            "reconciliation_remaining": recon_remaining,
+            "cleared_blockers_count": len(recon.get("cleared_blockers") or []),
+            "note": ("A portal search that failed or was not executed is NOT evidence that no "
+                     "transaction exists for that period / survey.") if verdict not in ("COMPLETE", "COMPLETE_WITHIN_POLICY") else "",
+            "policy": {"rule": f"{pol_years}-year EC search is sufficient; older failed windows are non-blocking unless a cited parent deed falls in them",
+                       "years": pol_years, "cited_parent_deeds": parents,
+                       "policy_exempt_windows": [],
+                       "blocking_count_before_policy": len(recon_blockers) + len(failed_wins)},
+            "coverage_warnings": cov_warnings,
+        }
+
+    # Path 2: ec_query_plan.json exists (without EC_Coverage_Reconciliation.json yet)
+    if query_plan is not None:
+        try:
+            _eng_b = os.path.join(os.path.dirname(_HERE), "engine_b")
+            if _eng_b not in sys.path:
+                sys.path.insert(0, _eng_b)
+            import ec_final_output as _efo
+            q_wins = _efo._collect_windows(query_plan, ledger)
+            if q_wins:
+                rem_blockers, _cleared = _efo._reconcile_prior_blockers(blockers, q_wins)
+                q_complete = _efo._coverage_complete(q_wins) and not rem_blockers
+                failed_q = [w for w in q_wins if w.get("status") not in (_efo.MATCHED, _efo.NIL_VERIFIED)]
+                by_type_q: Dict[str, int] = {}
+                by_reason_q: Dict[str, int] = {}
+                for b in rem_blockers:
+                    if isinstance(b, dict):
+                        t = str(b.get("type") or "UNSPECIFIED")
+                        by_type_q[t] = by_type_q.get(t, 0) + 1
+                        rk = str(b.get("reason") or t).split(":")[0]
+                        by_reason_q[rk] = by_reason_q.get(rk, 0) + 1
+                for w in failed_q:
+                    st = str(w.get("status") or "UNVERIFIED")
+                    by_reason_q[st] = by_reason_q.get(st, 0) + 1
+                verdict_q = "COMPLETE" if q_complete else "INCOMPLETE"
+                return {
+                    "coverage_verdict": verdict_q,
+                    "engine_b_audit_status": status or ("VERIFIED_EXHAUSTIVE" if q_complete else "INCOMPLETE"),
+                    "audit_sources": sources,
+                    "search_period": search_period,
+                    "blocker_count": len(rem_blockers),
+                    "blockers_by_type": by_type_q,
+                    "failure_reasons": by_reason_q,
+                    "failed_window_count": len(failed_q),
+                    "window_count": len(q_wins),
+                    "failed_jobs": [],
+                    "note": ("A portal search that failed or was not executed is NOT evidence that no "
+                             "transaction exists for that period / survey.") if verdict_q != "COMPLETE" else "",
+                    "policy": {"rule": f"{pol_years}-year EC search is sufficient; older failed windows are non-blocking unless a cited parent deed falls in them",
+                               "years": pol_years, "cited_parent_deeds": parents,
+                               "policy_exempt_windows": [],
+                               "blocking_count_before_policy": len(rem_blockers) + len(failed_q)},
+                    "coverage_warnings": cov_warnings,
+                }
+        except Exception:
+            pass
+
+    # Path 3: Legacy fallback (01_ec_search_matrix_plan.json + ledger.audit_status)
+    windows: List[Dict[str, Any]] = []
+    if isinstance(matrix_plan, dict):
+        windows = matrix_plan.get("window_outcomes") or []
+        if matrix_plan.get("audit_status") and (not status or matrix_plan["audit_status"] != "VERIFIED_EXHAUSTIVE"):
+            status = matrix_plan["audit_status"] if status in (None, "", "VERIFIED_EXHAUSTIVE") else status
+        seen = {json.dumps(b, sort_keys=True, ensure_ascii=False) for b in blockers}
+        for b in matrix_plan.get("audit_blockers") or []:
+            k = json.dumps(b, sort_keys=True, ensure_ascii=False)
+            if k not in seen:
+                blockers.append(b)
+                seen.add(k)
+
+    failed_all = [w for w in windows if w.get("outcome") == "FAILED"]
     blockers_all = blockers
     blockers, exempt_b = apply_ec_coverage_policy(blockers_all, parents, years=pol_years)
     failed, exempt_w = apply_ec_coverage_policy(failed_all, parents, years=pol_years)
@@ -956,21 +1203,13 @@ def load_coverage(run_dir: str, ledger: Dict[str, Any]) -> Dict[str, Any]:
             _seen_ex.add(k)
             policy_exempt.append({"job_id": it.get("job_id"), "date_start": it.get("date_start"), "date_end": it.get("date_end"),
                                   "reason": it.get("reason"), "policy_note": it.get("policy_note")})
-    by_type: Dict[str, int] = {}
+    by_type = {}
     for b in blockers:
         t = b.get("type") if isinstance(b, dict) else "UNSPECIFIED"
         by_type[t or "UNSPECIFIED"] = by_type.get(t or "UNSPECIFIED", 0) + 1
-    by_reason: Dict[str, int] = {}
+    by_reason = {}
     failed_jobs: Dict[str, Dict[str, Any]] = {}
     seen_win: Set[Tuple[Any, Any, Any]] = set()
-
-    def _d(v: str):
-        for fmt in ("%d-%b-%Y", "%d/%m/%Y", "%Y-%m-%d"):
-            try:
-                return datetime.strptime(v, fmt)
-            except (TypeError, ValueError):
-                pass
-        return None
 
     for b in blockers + failed:
         if not isinstance(b, dict):
@@ -987,11 +1226,11 @@ def load_coverage(run_dir: str, ledger: Dict[str, Any]) -> Dict[str, Any]:
             j["windows"] += 1
             j["reasons"].add(r_key)
             for k in ("date_start", "date_end"):
-                dv = _d(b.get(k) or "")
+                dv = _parse_cov_date(b.get(k) or "")
                 if dv:
-                    if j["earliest"] is None or dv < _d(j["earliest"]):
+                    if j["earliest"] is None or dv < _parse_cov_date(j["earliest"]):
                         j["earliest"] = b[k]
-                    if j["latest"] is None or dv > _d(j["latest"]):
+                    if j["latest"] is None or dv > _parse_cov_date(j["latest"]):
                         j["latest"] = b[k]
     if not status and not windows:
         verdict = "UNKNOWN"
@@ -1005,6 +1244,7 @@ def load_coverage(run_dir: str, ledger: Dict[str, Any]) -> Dict[str, Any]:
         "coverage_verdict": verdict,
         "engine_b_audit_status": status or "NOT_REPORTED",
         "audit_sources": sources,
+        "search_period": search_period,
         "blocker_count": len(blockers),
         "blockers_by_type": by_type,
         "failure_reasons": by_reason,

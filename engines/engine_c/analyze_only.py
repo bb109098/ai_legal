@@ -41,6 +41,7 @@ def run_analyze_only(
     door: Optional[str] = None,
     ec_windows: Sequence[Dict[str, Any]] = (),
     sro_name: str = "",
+    refresh_ledger: bool = False,
     log_callback: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     log = log_callback or print
@@ -58,6 +59,28 @@ def run_analyze_only(
             trace = os.path.join(run_dir, _TRACE_LEDGER)
             if os.path.isfile(trace):
                 shutil.copy2(trace, os.path.join(run_dir, _ROOT_LEDGER))
+        elif refresh_ledger:
+            from ec_final_output import write_final_output
+            log("[OFFLINE] Refreshing master EC ledger from local EC PDFs (no portal calls)...")
+            write_final_output(run_dir, ledger=None, log_callback=log, sync_root_ledger=True)
+        else:
+            recon_path = os.path.join(run_dir, "FINAL_OUTPUT", "EC_Coverage_Reconciliation.json")
+            if not (os.path.isfile(recon_path) and os.path.getsize(recon_path) > 0):
+                from ec_final_output import write_final_output
+                import json as _json
+                saved = None
+                for rel in (_ROOT_LEDGER, _TRACE_LEDGER):
+                    p = os.path.join(run_dir, rel)
+                    if os.path.isfile(p):
+                        try:
+                            with open(p, "r", encoding="utf-8") as fp:
+                                data = _json.load(fp)
+                            if isinstance(data, dict):
+                                saved = data
+                                break
+                        except (OSError, ValueError):
+                            pass
+                write_final_output(run_dir, ledger=saved, log_callback=log)
 
         report = TitleScrutinyEngine.scrutinize_run(
             run_dir=run_dir, target_plot=plot, log_callback=log,

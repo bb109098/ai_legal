@@ -9,7 +9,8 @@ base-tier bundle it produces. It was approved after review; code and tests follo
 | --- | --- |
 | `--analyze-only` | Offline. Requires `--resume_run <existing run folder>`. Skips Engines A and B, runs Engine C, then publishes the bundle. `--doc`, `--year`, `--sro` are not required. The whole call runs inside a network block; any attempt to reach the network is recorded and fails the run (exit 3). Cannot be combined with `--final-output-only`. |
 | `--flat`, `--door` | Override the target unit's flat / door number(s) (door: comma or semicolon separated). The report records, under `target_property.unit_identity`, the value used, the deed's own value and the source (`USER_OVERRIDE`, `TARGET_DEED`, `NOT_ON_RECORD`). An override that contradicts the deed is added to the opinion conditions ("confirm which unit is being scrutinised"). It is never applied silently. |
-| `--ec-window "path\|DD-Mon-YYYY\|DD-Mon-YYYY\|PORTAL_COUNT"` | Repeatable. Ingests a user-downloaded EC PDF for that window through the existing offline `ingest_client_windows`. Valid only with `--analyze-only`; otherwise exit 2. |
+| `--ec-window "path\|DD-Mon-YYYY\|DD-Mon-YYYY\|PORTAL_COUNT"` | Repeatable. Ingests a user-downloaded EC PDF for that window through the existing offline `ingest_client_windows` (which also syncs the root `04_` ledger and re-evaluates covered date-window blockers). Valid only with `--analyze-only`; otherwise exit 2. |
+| `--refresh-ledger` | Offline. Re-extracts the run's downloaded EC PDFs, repairs stale schedule extents, refreshes `04_unified_master_property_ledger_1975_2026.json` and `FINAL_OUTPUT/EC_Coverage_Reconciliation.json`, then runs Engine C. Valid only with `--analyze-only`; otherwise exit 2. |
 
 ### Exit codes (`--analyze-only`)
 
@@ -17,7 +18,7 @@ base-tier bundle it produces. It was approved after review; code and tests follo
 | --- | --- |
 | 0 | Analysis ran and the bundle is COMPLETE. |
 | 1 | Run folder not found, or the bundle is INCOMPLETE (a file missing, or a consistency problem listed in the manifest). |
-| 2 | Usage error (missing `--resume_run`, bad `--ec-window`, `--ec-window` without `--analyze-only`, `--analyze-only` with `--final-output-only`). |
+| 2 | Usage error (missing `--resume_run`, bad `--ec-window`, `--ec-window` or `--refresh-ledger` without `--analyze-only`, `--analyze-only` with `--final-output-only`). |
 | 3 | A network attempt was blocked during analysis. |
 
 ## The bundle (`<run>/FINAL_OUTPUT/`)
@@ -43,19 +44,20 @@ EC coverage. The coverage check is deliberately strict: a disagreement makes the
 * **Audit blockers are never dropped by a recompile.** When `write_final_output` recompiles the ledger it carries
   forward the audit status and blockers already saved on the run's ledgers.
 
-## Known gaps (WP-7 backlog)
+## Resolved WP-7 items
 
-1. **EC coverage has two sources of truth.** Engine C's `load_coverage` reads `01_ec_search_matrix_plan.json`
-   (`window_outcomes`) and the ledger; Engine B's reconciliation reads `ec_query_plan.json`. They can disagree
-   (legacy runs have no `ec_query_plan.json`). Engine C must read the reconciliation data instead of computing its own
-   answer. Until then the bundle reports the disagreement and stays INCOMPLETE.
-2. **Funnel provenance extraction differs from the engine's.** `ec_elimination_funnel` reads source file and page
-   (`_source_pdf` / `source_pdfs`, basename) separately from the shared `tx_provenance` helper.
-3. **Saved ledgers can pre-date the current extractor.** `--analyze-only` reads the saved ledger as is; stale
-   ledgers (survey label, label-prefixed floor / ward values, no page provenance) are surfaced by the integrity
-   block but not repaired. A `--refresh-ledger` option would re-extract; not built.
-4. **Blockers are carried forward, not re-evaluated.** A blocker saved on a ledger stays until a live Engine B
-   run replaces the ledger; client-ingested windows do not clear it.
-5. **Old ledgers carry a wrong extent.** The saved 1579/2021 ledger has `sqft` 13.0 for 83/2024 where the tracer's
-   own extent parse gives 2340. `ingest_client_windows` also does not refresh the root `04_` ledger
-   (`--analyze-only` copies the trace ledger over it).
+1. **Single source of truth for EC coverage + search-period disclosure.** Engine B's `write_final_output`
+   records `search_period`, reconciles open blockers into `coverage`, and writes `FINAL_OUTPUT/EC_Coverage_Reconciliation.json`.
+   Engine C's `load_coverage` reads `EC_Coverage_Reconciliation.json` first (falling back to `ec_query_plan.json`,
+   then `01_ec_search_matrix_plan.json` + ledger on legacy runs) so the report and reconciliation never disagree.
+   `Scrutiny_Report.html` discloses the real EC search period in Property Description and Disclaimer when recorded.
+2. **Unified funnel provenance.** `ec_elimination_funnel` delegates to `ec_property_tracer.tx_provenance`, which
+   also falls back to `entry_index` when `ec_serial` and `serial_no` are absent.
+3. **Offline `--refresh-ledger`.** `--analyze-only --refresh-ledger` re-extracts local downloaded EC PDFs offline
+   inside `blocked_network()` and refreshes both the trace and root `04_` ledgers before Engine C runs.
+4. **Date-window blocker re-evaluation.** `write_final_output` clears prior date-window coverage blockers whose
+   span is completely covered by verified (`MATCHED` / `NIL_VERIFIED`) windows while preserving non-window parcel
+   or recall blockers (`PARCEL_UNRESOLVED`, `KNOWN_DEED_MISSING`, `CONTRADICTED_NIL`).
+5. **Root `04_` ledger sync & stale extent repair.** `ingest_client_windows` and `--refresh-ledger` sync the root
+   `04_unified_master_property_ledger_1975_2026.json`, and `write_final_output` repairs stale schedule extents
+   (e.g. `13.0` -> `2340.0 sqft` for `83/2024`) via `ec_property_tracer.extent_sqft`.

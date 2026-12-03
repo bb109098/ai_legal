@@ -462,14 +462,12 @@ class ECEliminationFunnel:
         )
         door_eq = bool(set(target_fp.get("doors") or []) & set(cand_fp.get("doors") or []))
 
-        # Provenance from WP-1 / WP-2
-        ec_serial = tx.get("ec_serial") if tx.get("ec_serial") is not None else tx.get("entry_index")
-        source_page = tx.get("source_page")
-        source_page_end = tx.get("source_page_end") if tx.get("source_page_end") is not None else source_page
-        src_pdfs = list(tx.get("source_pdfs") or [])
-        source_pdf = os.path.basename(
-            str(tx.get("_source_pdf") or (src_pdfs[0] if src_pdfs else ""))
-        )
+        # Provenance from WP-1 / WP-2 (unified with ec_property_tracer.tx_provenance)
+        prov = T.tx_provenance(tx)
+        ec_serial = prov["ec_serial"]
+        source_page = prov["source_page"]
+        source_page_end = prov["source_page_end"]
+        source_pdf = prov["source_pdf"]
 
         orientation_info = detect_boundary_orientation_shift(
             target_fp.get("boundaries") or {},

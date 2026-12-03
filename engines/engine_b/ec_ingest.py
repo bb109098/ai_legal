@@ -148,7 +148,7 @@ def ingest_client_windows(
         log(f"  ingest {qid} {start}..{end} -> {w.get('status')}")
 
     runner._save()
-    final = write_final_output(run_dir, log_callback=log)
+    final = write_final_output(run_dir, log_callback=log, sync_root_ledger=True)
     certified_n = sum(1 for row in ingested if row.get("status") == CERTIFIED)
     return {
         "success": True,

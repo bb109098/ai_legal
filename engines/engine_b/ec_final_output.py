@@ -11,7 +11,7 @@ import os
 import re
 import shutil
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 _ENGINES_B = os.path.dirname(os.path.abspath(__file__))
@@ -325,7 +325,8 @@ def _load_merged_plan(run_dir: str) -> Dict[str, Any]:
         matrix = _load_json(path)
         if not matrix:
             continue
-        for k in ("rest_ec", "harvested_envelope", "as_on_date", "ec_route", "union_queries"):
+        for k in ("rest_ec", "harvested_envelope", "as_on_date", "ec_route", "union_queries",
+                  "search_jobs", "window_outcomes", "timeline"):
             if k not in plan and k in matrix:
                 plan[k] = matrix[k]
         break
@@ -720,10 +721,189 @@ def _prior_audit_state(run_dir: str) -> Tuple[str, List[Dict[str, Any]]]:
     return status, blockers
 
 
+_DATE_WINDOW_BLOCKER_TYPES = frozenset({
+    "",
+    "EC_WINDOW_NOT_CERTIFIED",
+    "EC_JOB_NOT_EXECUTED",
+    "EC_WINDOW_FAILED",
+    "PORTAL_DAILY_LIMIT",
+    "OVERFLOW_UNSPLIT",
+    "BUDGET_EXHAUSTED",
+})
+
+
+def _norm_sro_key(sro: Any) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(sro or "").lower())
+
+
+def _merge_date_intervals(intervals: List[Tuple[datetime, datetime]]) -> List[Tuple[datetime, datetime]]:
+    if not intervals:
+        return []
+    ordered = sorted(intervals, key=lambda pair: (pair[0], pair[1]))
+    merged: List[Tuple[datetime, datetime]] = [ordered[0]]
+    for s, e in ordered[1:]:
+        ps, pe = merged[-1]
+        if s <= pe + timedelta(days=1):
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _reconcile_prior_blockers(
+    blockers: List[Dict[str, Any]],
+    windows: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Re-evaluate saved audit blockers against currently verified EC windows.
+
+    Only date-window coverage blockers whose [date_start, date_end] is completely covered by
+    MATCHED / NIL_VERIFIED windows (and matching SRO when both specify one) are cleared.
+    Non-window / parcel / recall blockers (e.g. PARCEL_UNRESOLVED) are NEVER cleared here.
+    """
+    verified_wins = [w for w in (windows or []) if w.get("status") in (MATCHED, NIL_VERIFIED)]
+    all_intervals: List[Tuple[datetime, datetime]] = []
+    by_sro: Dict[str, List[Tuple[datetime, datetime]]] = {}
+    for w in verified_wins:
+        ws = _parse_date(w.get("date_start"))
+        we = _parse_date(w.get("date_end"))
+        if not (ws and we) or we < ws:
+            continue
+        all_intervals.append((ws, we))
+        sk = _norm_sro_key(w.get("sro") or w.get("sro_name"))
+        if sk:
+            by_sro.setdefault(sk, []).append((ws, we))
+    merged_all = _merge_date_intervals(all_intervals)
+    merged_by_sro = {k: _merge_date_intervals(v) for k, v in by_sro.items()}
+
+    remaining: List[Dict[str, Any]] = []
+    cleared: List[Dict[str, Any]] = []
+    for b in (blockers or []):
+        if not isinstance(b, dict):
+            remaining.append(b)
+            continue
+        btype = str(b.get("type") or "").strip().upper()
+        if btype not in _DATE_WINDOW_BLOCKER_TYPES:
+            remaining.append(b)
+            continue
+        bs = _parse_date(b.get("date_start"))
+        be = _parse_date(b.get("date_end"))
+        if not (bs and be) or be < bs:
+            remaining.append(b)
+            continue
+        b_sro = _norm_sro_key(b.get("sro") or b.get("sro_name"))
+        if b_sro and merged_by_sro:
+            intervals = merged_by_sro.get(b_sro, [])
+        else:
+            intervals = merged_all
+        covered = any(s <= bs and be <= e for s, e in intervals)
+        if covered:
+            cleared.append(b)
+        else:
+            remaining.append(b)
+    return remaining, cleared
+
+
+def _repair_stale_schedule_extents(ledger: Optional[Dict[str, Any]]) -> int:
+    """Repair stale saved schedule extents (e.g. legacy sqft=13.0 on '13, 173/2H - 2340.0 SQUARE FEET')
+    using Engine C's shared ``extent_sqft`` parser without inventing values."""
+    if not isinstance(ledger, dict):
+        return 0
+    try:
+        from engines.engine_c.ec_property_tracer import extent_sqft as _extent_sqft
+    except ImportError:
+        try:
+            _eng_c = os.path.join(_ENGINES, "engine_c")
+            if _eng_c not in sys.path:
+                sys.path.insert(0, _eng_c)
+            from ec_property_tracer import extent_sqft as _extent_sqft
+        except ImportError:
+            return 0
+    repaired = 0
+    for tx in ledger.get("transactions") or []:
+        if not isinstance(tx, dict):
+            continue
+        for sched in tx.get("schedules") or []:
+            if not isinstance(sched, dict):
+                continue
+            ext = sched.get("extent")
+            if not isinstance(ext, dict):
+                continue
+            raw = str(ext.get("raw") or "").strip()
+            if not raw:
+                continue
+            try:
+                stored = float(ext.get("sqft") or 0.0)
+            except (TypeError, ValueError):
+                stored = 0.0
+            parsed = float(_extent_sqft(ext) or 0.0)
+            if parsed >= 50.0 and (stored < 50.0 or abs(parsed - stored) / parsed > 0.05):
+                ext["sqft"] = round(parsed, 2)
+                ext["sq_meters"] = round(parsed / 10.7639, 2)
+                repaired += 1
+    return repaired
+
+
+def _search_period_from_windows(
+    windows: List[Dict[str, Any]],
+    plan: Optional[Dict[str, Any]],
+    certified_pdfs: List[str],
+) -> Optional[Dict[str, str]]:
+    """Real EC search period from reconciled windows, plan metadata, or certified PDF names.
+    Returns None when no genuine date span is recorded (never invents a period)."""
+    def _span(items, s_key="date_start", e_key="date_end"):
+        starts, ends = [], []
+        for it in items or []:
+            if not isinstance(it, dict):
+                continue
+            a, b = _parse_date(it.get(s_key)), _parse_date(it.get(e_key))
+            if a:
+                starts.append(a)
+            if b:
+                ends.append(b)
+        if starts and ends:
+            return _fmt(min(starts)), _fmt(max(ends))
+        return None
+
+    win_span = _span(windows)
+    if win_span:
+        return {"start": win_span[0], "end": win_span[1], "source": "reconciliation_windows"}
+
+    if isinstance(plan, dict):
+        qs = list(plan.get("queries").values()) if isinstance(plan.get("queries"), dict) else list(plan.get("queries") or [])
+        q_span = _span(qs)
+        if q_span:
+            return {"start": q_span[0], "end": q_span[1], "source": "ec_query_plan"}
+        rest_qs = list(((plan.get("rest_ec") or {}).get("queries") or [])) if isinstance(plan.get("rest_ec"), dict) else []
+        r_span = _span(rest_qs)
+        if r_span:
+            return {"start": r_span[0], "end": r_span[1], "source": "rest_ec_plan"}
+        wo_span = _span(plan.get("window_outcomes") or [])
+        if wo_span:
+            return {"start": wo_span[0], "end": wo_span[1], "source": "matrix_window_outcomes"}
+        sj_span = _span(plan.get("search_jobs") or [])
+        if sj_span:
+            return {"start": sj_span[0], "end": sj_span[1], "source": "matrix_search_jobs"}
+
+    starts, ends = [], []
+    for p in certified_pdfs or []:
+        w = _window_from_name(os.path.basename(p))
+        if w:
+            a, b = _parse_date(w[0]), _parse_date(w[1])
+            if a:
+                starts.append(a)
+            if b:
+                ends.append(b)
+    if starts and ends:
+        return {"start": _fmt(min(starts)), "end": _fmt(max(ends)), "source": "certified_ec_pdfs"}
+    return None
+
+
 def write_final_output(
     run_dir: str,
     ledger: Optional[Dict[str, Any]] = None,
     log_callback=None,
+    *,
+    sync_root_ledger: bool = False,
 ) -> Dict[str, Any]:
     """Build <run_dir>/FINAL_OUTPUT/ from existing artefacts. No portal calls."""
     log = log_callback or print
@@ -742,6 +922,7 @@ def write_final_output(
     plan = _load_merged_plan(run_dir)
     portal = _load_json(os.path.join(run_dir, "01_portal_summary.json")) or {}
     label = _run_label(run_dir, portal)
+    recompiled_ledger = False
 
     if ledger is None:
         # Prefer a freshly compiled ledger (picks up doc-less keep + flags). Fall back to saved.
@@ -752,6 +933,7 @@ def write_final_output(
                 run_dir, audit_status=prior_status, audit_blockers=prior_blockers, log_callback=log)
             if compiled:
                 ledger = compiled
+                recompiled_ledger = True
         except Exception as e:
             log(f"  [!] FINAL_OUTPUT: could not recompile ledger ({e}); using any saved copy.")
             ledger = None
@@ -765,11 +947,37 @@ def write_final_output(
                 "doc_less_entries_kept": 0,
             }
 
+    # Repair stale extents (e.g. legacy saved sqft=13.0 where raw text states 2340.0 SQUARE FEET)
+    extents_repaired = _repair_stale_schedule_extents(ledger)
+
+    # Collect reconciled windows BEFORE finalising ledger audit blockers & coverage
+    windows = _collect_windows(plan, ledger)
+    raw_blockers = list(ledger.get("audit_blockers") or [])
+    remaining_blockers, cleared_blockers = _reconcile_prior_blockers(raw_blockers, windows)
+    if cleared_blockers:
+        ledger["audit_blockers"] = remaining_blockers
+        if not remaining_blockers and ledger.get("audit_status") not in (None, "", "INCOMPLETE_UNRESOLVED_PARCEL"):
+            ledger["audit_status"] = "VERIFIED_EXHAUSTIVE"
+        log(f"  [✓] Cleared {len(cleared_blockers)} covered EC window blocker(s) after reconciliation.")
+
     # Ledger copy
     ledger_path = os.path.join(out_dir, LEDGER_JSON_NAME)
     slim = {k: v for k, v in ledger.items() if not str(k).startswith("_")}
     with open(ledger_path, "w", encoding="utf-8") as fp:
         json.dump(slim, fp, indent=2, ensure_ascii=False)
+
+    if sync_root_ledger or (recompiled_ledger and cleared_blockers):
+        trace_dir_path = os.path.join(run_dir, "ec_engine_full_trace")
+        os.makedirs(trace_dir_path, exist_ok=True)
+        for target_path in (
+            os.path.join(trace_dir_path, "unified_master_property_ledger_1975_2026.json"),
+            os.path.join(run_dir, "04_unified_master_property_ledger_1975_2026.json"),
+        ):
+            try:
+                with open(target_path, "w", encoding="utf-8") as fp:
+                    json.dump(slim, fp, indent=2, ensure_ascii=False)
+            except OSError as e_sync:
+                log(f"  [!] Could not sync ledger copy {os.path.basename(target_path)}: {e_sync}")
 
     # Certified master PDF (only if authentic survey ECs exist)
     certified = _list_certified_pdfs(run_dir)
@@ -793,14 +1001,20 @@ def write_final_output(
         except Exception as e:
             log(f"  [!] FINAL_OUTPUT: could not copy deed {info['path']}: {e}")
 
-    windows = _collect_windows(plan, ledger)
     remains = _what_remains(windows)
     if not windows:
         remains.append(
             "No EC search windows are recorded in this run's query plan, so per-window coverage could not be "
             "reconciled; coverage cannot be shown COMPLETE from this folder.")
     complete = _coverage_complete(windows)
+    if remaining_blockers:
+        complete = False
+        for b in remaining_blockers:
+            b_desc = (b.get("reason") or b.get("type") or "open EC audit blocker") if isinstance(b, dict) else str(b)
+            if b_desc not in remains:
+                remains.append(f"Open audit blocker: {b_desc}")
     coverage = "COMPLETE" if complete else "INCOMPLETE"
+    search_period = _search_period_from_windows(windows, plan, certified)
     recall = _known_deed_recall(run_dir, plan, ledger, windows)
     if recall.get("blocks_clear") or recall.get("contradicted_nil") or recall.get("missing"):
         # A known-deed contradiction blocks any CLEAR / COMPLETE verdict
@@ -861,9 +1075,13 @@ def write_final_output(
         "rest_ec_summary": rest_ec_summary,
         "coverage": coverage,
         "verdict": "NOT_CLEAR" if coverage in ("CONTRADICTED_NIL", "KNOWN_DEED_MISSING") else coverage,
+        "search_period": search_period,
         "windows": windows,
         "totals": totals,
         "remaining": remains,
+        "open_blockers": remaining_blockers,
+        "cleared_blockers": cleared_blockers,
+        "extents_repaired": extents_repaired,
         "known_deed_recall": recall,
         "as_on_date": (
             (plan or {}).get("as_on_date")

@@ -192,6 +192,9 @@ Example:
     parser.add_argument("--ec-window", dest="ec_windows", action="append", default=[],
                         help="With --analyze-only: ingest an already-downloaded EC PDF first, as "
                              "'path|DD-Mon-YYYY|DD-Mon-YYYY|PORTAL_COUNT' (repeatable). No portal calls.")
+    parser.add_argument("--refresh-ledger", "--refresh_ledger", dest="refresh_ledger", action="store_true",
+                        help="With --analyze-only: re-extract the run's downloaded EC PDFs offline and "
+                             "refresh the master ledger before running Engine C. No portal calls.")
 
     if "--final-output-only" in sys.argv or "--analyze-only" in sys.argv or "--analyze_only" in sys.argv:
         for action in parser._actions:
@@ -245,6 +248,7 @@ Example:
                 door=args.door,
                 ec_windows=ec_windows,
                 sro_name=str(args.sro or "").strip(),
+                refresh_ledger=bool(args.refresh_ledger),
                 log_callback=print,
             )
         except FileNotFoundError as e_fnf:
@@ -260,6 +264,9 @@ Example:
 
     if args.ec_windows:
         print("[!] --ec-window is only valid with --analyze-only.")
+        sys.exit(2)
+    if getattr(args, "refresh_ledger", False):
+        print("[!] --refresh-ledger is only valid with --analyze-only.")
         sys.exit(2)
 
 

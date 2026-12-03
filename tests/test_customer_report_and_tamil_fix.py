@@ -286,6 +286,7 @@ def test_ward_tamil_initialism_never_becomes_esa_and_not_duplicated_in_address(t
     TitleScrutinyEngine.scrutinize_run(run, target_plot="26", log_callback=lambda *_: None)
     customer_html = (Path(run) / "06_title_scrutiny_dossier.html").read_text(encoding="utf-8")
     assert "Ward esa" not in customer_html
-    assert "Ward -AG (K.Abishekapuram), Block 14" in customer_html
-    assert "Ward -AG (K.Abishekapuram), Ward AG" not in customer_html
+    assert "Ward -AG" not in customer_html
+    assert "Ward AG (K.Abishekapuram), Block 14" in customer_html
+    assert "Ward AG (K.Abishekapuram), Ward AG" not in customer_html
 

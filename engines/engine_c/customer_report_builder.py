@@ -881,7 +881,12 @@ def render_customer_scrutiny_report_html(
     sro_short = official_sro_short(raw_sro)
     sro_full = official_sro_full(raw_sro)
 
-    village = _clean(loc.get("village")) or _clean(tp.get("village"))
+    raw_village = _clean(loc.get("village")) or _clean(tp.get("village"))
+    village = (
+        re.sub(r"\bWard\s*-\s*([A-Za-z0-9]+)\b", r"Ward \1", raw_village, flags=re.I)
+        if raw_village
+        else None
+    )
     street = _clean(loc.get("street"))
     taluk = _clean(loc.get("taluk")) or _clean(tp.get("taluk"))
     district = official_district_name(_clean(loc.get("district")) or _clean(tp.get("district"))) or None
@@ -960,6 +965,15 @@ def render_customer_scrutiny_report_html(
               else "Not stated in deed")
     )
 
+    # EC search period disclosure (from coverage_assessment.search_period — never invented)
+    cov_sp = (audit.get("coverage_assessment") or {}).get("search_period")
+    ec_period_str: Optional[str] = None
+    if isinstance(cov_sp, dict):
+        sp_start = _fmt_date_dmy(cov_sp.get("start"), None)
+        sp_end = _fmt_date_dmy(cov_sp.get("end"), None)
+        if sp_start and sp_end:
+            ec_period_str = f"{sp_start} to {sp_end}"
+
     prop_rows = [
         ("Property Location", address_display),
         ("Sub-Registrar's Office", sro_full or "Not stated in deed"),
@@ -970,6 +984,8 @@ def render_customer_scrutiny_report_html(
         ("Current Registered Owner(s)", owners_display),
         ("Latest Title Deed", latest_deed_str),
     ]
+    if ec_period_str:
+        prop_rows.append(("Encumbrance Certificate Period", ec_period_str))
     prop_table_html = (
         "<table class='spec-table'><tbody>"
         + "".join(f"<tr><th>{_esc(k)}</th><td>{_esc(v)}</td></tr>" for k, v in prop_rows)
@@ -1023,9 +1039,18 @@ def render_customer_scrutiny_report_html(
     ) if flow_svg_html else ""
 
     disclaimer_num = "8" if flow_section else "7"
+    if ec_period_str:
+        period_clause = (
+            f"the official Encumbrance Certificate extracts examined for the period "
+            f"{ec_period_str} and the registered deed particulars on record"
+        )
+    else:
+        period_clause = (
+            "the official Encumbrance Certificate extracts and registered deed particulars "
+            "examined for the period covered"
+        )
     disclaimer_text = (
-        "This is a preliminary title scrutiny report prepared solely from the official Encumbrance "
-        "Certificate extracts and registered deed particulars examined for the period covered. It does "
+        f"This is a preliminary title scrutiny report prepared solely from {period_clause}. It does "
         "not constitute a formal legal opinion under the Advocates Act, 1961, nor does it substitute "
         "for physical inspection of original title deeds, verification of revenue records (Patta, "
         "Chitta, Adangal, TSLR, and FMB sketch), court litigation searches, or independent verification "
