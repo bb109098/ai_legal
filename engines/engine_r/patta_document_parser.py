@@ -494,19 +494,20 @@ def parse_tngis_rural_ownership_json(
                 if nm not in pattadars:
                     pattadars.append(nm)
 
-    govt_en = _clean(ld.get("govtPriEng") or "")
-    govt_ta = _clean(ld.get("govtPriTamil") or "")
-    poramboke_status = " / ".join([x for x in (govt_en, govt_ta) if x]) or None
+    govt_pri_raw = {
+        "govtPriEng": _clean(ld.get("govtPriEng") or "") or None,
+        "govtPriTamil": _clean(ld.get("govtPriTamil") or "") or None,
+    }
+    poramboke_status = None
     land_cls = _clean(
         ld.get("landTypeEng")
         or ld.get("landType")
         or ld.get("classification")
         or ld.get("landClass")
-        or govt_en
-        or govt_ta
+        or ""
     )
 
-    is_natham = bool(re.search(r"natham|நத்தம்", f"{land_cls} {poramboke_status or ''}", re.I))
+    is_natham = bool(re.search(r"natham|நத்தம்", land_cls, re.I))
     rtype = RecordType.NATHAM_PATTA if is_natham else RecordType.PATTA_CHITTA
     ext_fields = _parse_tngis_extent_fields(ld)
 
@@ -528,6 +529,7 @@ def parse_tngis_rural_ownership_json(
         "pattadars": pattadars,
         "land_classification": land_cls or None,
         "poramboke_status": poramboke_status,
+        "govt_pri_raw": govt_pri_raw,
         "remarks": _clean(ld.get("remarks") or ld.get("Remarks") or ""),
         "geometry": payload.get("geometry"),
         "spatial_overlays": payload.get("spatial_overlays"),
@@ -593,15 +595,16 @@ def parse_tngis_urban_tslr_json(
             if nm and nm != "-" and nm not in pattadars:
                 pattadars.append(nm)
 
-    govt_en = _clean(uareg.get("govtPriEng") or "")
-    govt_ta = _clean(uareg.get("govtPriTamil") or "")
-    poramboke_status = " / ".join([x for x in (govt_en, govt_ta) if x]) or None
+    govt_pri_raw = {
+        "govtPriEng": _clean(uareg.get("govtPriEng") or "") or None,
+        "govtPriTamil": _clean(uareg.get("govtPriTamil") or "") or None,
+    }
+    poramboke_status = None
     land_cls = _clean(
         uareg.get("LandType")
         or uareg.get("LandClassification")
         or uareg.get("HowTheHoldingIsUtilised")
-        or govt_en
-        or govt_ta
+        or ""
     )
 
     ext_fields = _parse_tngis_extent_fields(uareg)
@@ -635,6 +638,7 @@ def parse_tngis_urban_tslr_json(
         "pattadars": pattadars,
         "land_classification": land_cls or None,
         "poramboke_status": poramboke_status,
+        "govt_pri_raw": govt_pri_raw,
         "remarks": _clean(uareg.get("Remarks") or uareg.get("Street") or ""),
         "geometry": payload.get("geometry"),
         "spatial_overlays": payload.get("spatial_overlays"),
@@ -770,6 +774,10 @@ def normalize_revenue_record(raw: Dict[str, Any]) -> Dict[str, Any]:
         "pattadars": pattadars,
         "land_classification": _clean(d.get("land_classification") or "") or None,
         "poramboke_status": _clean(d.get("poramboke_status") or "") or None,
+        "govt_pri_raw": d.get("govt_pri_raw"),
+        "govt_pri_mapping_status": (
+            "UNVERIFIED_MEANING_NOT_USED_FOR_ALERTS" if d.get("govt_pri_raw") else None
+        ),
         "remarks": _clean(d.get("remarks") or "") or None,
         "extent": ext_block,
         "geometry": d.get("geometry"),  # Optional offline polygon / FMB measurements

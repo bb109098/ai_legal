@@ -808,3 +808,43 @@ def test_phase2_tngis_live_rural_and_urban_json_envelopes_parse_and_verify(tmp_p
     assert probe["unauth_secure_api_status"] in (401, 403)
 
 
+
+
+# ---------------------------------------------------------------------------
+# 11. Post-Phase-2 hardening: govtPri not used for alerts, names never false-fire,
+#     auth artifacts never persisted
+# ---------------------------------------------------------------------------
+def test_govt_pri_coded_field_is_logged_but_never_drives_alert_and_arumugam_is_not_govt():
+    from engines.engine_r import normalize_revenue_record
+    from engines.engine_r.revenue_crosscheck_engine import evaluate_classification_and_hazards
+
+    rec = normalize_revenue_record({
+        "success": 1,
+        "data": {
+            "land_detail": {
+                "surveyNo": "100", "subdivNo": "2A", "pattaNo": "1142",
+                "districtName": "Tiruchirappalli", "talukName": "Lalgudi", "villageName": "Neikuppai (S)",
+                "govtPriEng": "Government", "govtPriTamil": "அரசு",
+            },
+            "ownership_detail": [{"Owner": "ஆறுமுகம்", "Relative": "-", "Relation": "-"}],
+        },
+    })
+    assert rec["poramboke_status"] is None
+    assert rec["govt_pri_raw"] == {"govtPriEng": "Government", "govtPriTamil": "அரசு"}
+    assert rec["govt_pri_mapping_status"] == "UNVERIFIED_MEANING_NOT_USED_FOR_ALERTS"
+    res = evaluate_classification_and_hazards(gate_status="CONFIRMED_EXACT", record=rec)
+    assert res["is_govt_or_restricted"] is False
+
+
+def test_auth_artifacts_are_refused_by_cache_and_never_persisted(tmp_path):
+    import pytest as _pt
+    from engines.engine_r.revenue_cache_and_budget import (
+        AUTH_ARTIFACTS_NEVER_PERSISTED, AuthArtifactLeakError, RevenueCacheAndBudget,
+    )
+    assert AUTH_ARTIFACTS_NEVER_PERSISTED is True
+    c = RevenueCacheAndBudget(cache_dir=str(tmp_path))
+    c.put_cached("ok", {"data": {"land_detail": {"surveyNo": "1"}}})
+    for bad in ({"access_token": "x"}, {"headers": {"X-CSRF-Token": "x"}}, {"a": [{"sessionKey": "k"}]}):
+        with _pt.raises(AuthArtifactLeakError):
+            c.put_cached("bad", bad)
+    assert not (tmp_path / "records" / "bad.json").exists()

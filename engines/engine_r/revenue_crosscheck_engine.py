@@ -169,6 +169,18 @@ _RESTRICTED_TENURE_RE = re.compile(
     re.I,
 )
 
+# Narrow patterns for PERSON/ENTITY names in the pattadar column. The broad land-feature
+# patterns above (e.g. "ஆறு" river) would false-fire on common personal names such as
+# ஆறுமுகம் (Arumugam), so names are only matched against institutional-holder wording.
+_GOVT_ENTITY_NAME_RE = re.compile(
+    r"(?:government\s+of|govt\.?\s+of|state\s+government|central\s+government|tahsildar|tehsildar|"
+    r"collector|\bpwd\b|\bhr\s*&?\s*ce\b|hindu\s+religious|wakf\s+board|waqf\s+board|"
+    r"panchayat\s+union|municipality|corporation\s+of|"
+    r"தமிழ்நாடு\s*அரசு|இந்திய\s*அரசு|அரசு\s*புறம்போக்கு|சர்க்கார்|வட்டாட்சியர்|ஆட்சியர்|"
+    r"இந்து\s*சமய\s*அறநிலைய|வக்பு\s*வாரியம்|வக்ஃப்\s*வாரியம்|ஊராட்சி\s*ஒன்றியம்|நகராட்சி|மாநகராட்சி)",
+    re.I,
+)
+
 _PRIVATE_NATHAM_RE = re.compile(r"(?:natham|நத்தம்)", re.I)
 _PRIVATE_RYOTWARI_RE = re.compile(
     r"(?:ryotwari|rayatwari|patta\s*land|private|punja|punjai|nanja|nanjai|manavari|dry\b|wet\b|"
@@ -709,12 +721,13 @@ def evaluate_classification_and_hazards(
     poramboke = str(record.get("poramboke_status") or "")
     remarks = str(record.get("remarks") or "")
     pattadar_blob = " ; ".join(record.get("pattadars") or [])
-    combined = " | ".join(x for x in (land_class, poramboke, remarks, pattadar_blob) if x)
+    combined = " | ".join(x for x in (land_class, poramboke, remarks) if x)
+    has_entity_pattadar = bool(_GOVT_ENTITY_NAME_RE.search(pattadar_blob))
 
     hazard_flags: List[str] = []
     # Note: "Grama Natham" alone (without waterbody/road/govt poramboke) is a valid residential house-site tenure;
     # "Natham Poramboke" / "Sarkar Poramboke" / "Waterbody" / "Road" IS flagged.
-    is_govt_poramboke = bool(_GOVT_PORAMBOKE_RE.search(combined))
+    is_govt_poramboke = bool(_GOVT_PORAMBOKE_RE.search(combined)) or has_entity_pattadar
     if re.search(r"(?:poramboke|government|govt)", poramboke, re.I) and not re.search(r"\bprivate\b|தனியார்", poramboke, re.I):
         is_govt_poramboke = True
     is_restricted = bool(_RESTRICTED_TENURE_RE.search(combined))
@@ -795,7 +808,7 @@ def evaluate_pattadar_match(
     has_govt_pattadar = False
 
     for p_name in pattadars:
-        if _GOVT_PORAMBOKE_RE.search(p_name) or _RESTRICTED_TENURE_RE.search(p_name):
+        if _GOVT_ENTITY_NAME_RE.search(p_name) or _RESTRICTED_TENURE_RE.search(p_name):
             has_govt_pattadar = True
             breakdown.append({
                 "pattadar_name": p_name,

@@ -9,6 +9,14 @@ Standing governance & honesty rules encoded explicitly here:
     this is UNVERIFIED on our own account until empirically measured in Phase 2.)
   - TNGIS_SAFE_HOURLY_PLACEHOLDER_CAP = 15 (conservative placeholder cap pending
     Phase 2 measurement).
+  - AUTH_ARTIFACTS_NEVER_PERSISTED = True
+    (Access/refresh tokens, session key, session id, CSRF token, cookies, password,
+    OTP, MFA token and captcha hash must NEVER appear in any cache file, fixture,
+    log or commit. Only the sanitized response body (owner name and patta number
+    already redacted) may be saved. Enforced by ``assert_no_auth_artifacts``,
+    which ``put_cached`` calls before writing.)
+  - Login (captcha + password + mobile OTP) is always completed by the human account
+    owner on their own phone; no script or agent ever performs it.
   - Cache root defaults under the repo on D: (never C: user profile).
   - Zero network calls in this module; pure local filesystem persistence.
 """
@@ -31,6 +39,45 @@ TNGIS_SAFE_HOURLY_PLACEHOLDER_CAP = 15
 TNGIS_SAFE_DAILY_PLACEHOLDER_CAP = 120
 
 DEFAULT_CACHE_TTL_SECONDS = 30 * 24 * 3600  # 30 days for cached official extracts
+
+AUTH_ARTIFACTS_NEVER_PERSISTED = True
+_AUTH_ARTIFACT_KEYS = frozenset(
+    k.lower().replace("-", "").replace("_", "")
+    for k in (
+        "access_token", "refresh_token", "accessToken", "refreshToken", "token", "bearer",
+        "sessionKey", "session_key", "sessionId", "session_id", "X-Session-ID",
+        "csrfToken", "csrf_token", "X-CSRF-Token", "X-XSRF-TOKEN",
+        "Authorization", "Cookie", "Set-Cookie", "tngis_user_info",
+        "password", "otp", "mfaToken", "captchaHash", "captchaId",
+    )
+)
+
+
+class AuthArtifactLeakError(ValueError):
+    """Raised when a payload about to be persisted contains a login/session artifact."""
+
+
+def _walk_auth_artifacts(obj: Any, path: str = "$") -> List[str]:
+    hits: List[str] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            norm = str(k).lower().replace("-", "").replace("_", "")
+            if norm in _AUTH_ARTIFACT_KEYS:
+                hits.append(f"{path}.{k}")
+            hits.extend(_walk_auth_artifacts(v, f"{path}.{k}"))
+    elif isinstance(obj, (list, tuple)):
+        for i, v in enumerate(obj):
+            hits.extend(_walk_auth_artifacts(v, f"{path}[{i}]"))
+    return hits
+
+
+def assert_no_auth_artifacts(obj: Any) -> None:
+    """Refuse to persist any structure carrying tokens, session keys, cookies, OTP or password."""
+    hits = _walk_auth_artifacts(obj)
+    if hits:
+        raise AuthArtifactLeakError(
+            "Refusing to persist login/session artifacts (field names only shown): " + ", ".join(hits[:10])
+        )
 
 
 def default_cache_dir() -> str:
@@ -109,6 +156,8 @@ class RevenueCacheAndBudget:
 
     def put_cached(self, key: str, payload: Dict[str, Any], *, metadata: Optional[Dict[str, Any]] = None,
                    now: Optional[float] = None) -> str:
+        assert_no_auth_artifacts(payload)
+        assert_no_auth_artifacts(metadata or {})
         self._ensure_dirs()
         cur = time.time() if now is None else float(now)
         wrapper = {
