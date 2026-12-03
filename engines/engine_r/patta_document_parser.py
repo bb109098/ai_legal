@@ -127,7 +127,14 @@ def compute_extent_sqft_and_precision(
         m_lab_cent = re.search(r"(\d+(?:\.\d+)?)\s*(?:cents?|சென்ட்)", raw, re.I)
         m_lab_acre = re.search(r"(\d+(?:\.\d+)?)\s*(?:acres?|ஏக்கர்)", raw, re.I)
 
-        if m_lab_ha or m_lab_ar or m_lab_sqm:
+        m_pair_ac_ct = re.search(
+            r"(\d+)\s*[-.]\s*(\d{1,2}(?:\.\d+)?)\s*(?:ஏக்கர்\s*[-/]\s*சென்ட்|acres?\s*[-/]\s*cents?|ac\.?\s*[-/]\s*cts?\.?)",
+            raw,
+            re.I,
+        )
+        if m_pair_ac_ct:
+            sqft = float(m_pair_ac_ct.group(1)) * ACRE_TO_SQFT + float(m_pair_ac_ct.group(2)) * CENT_TO_SQFT
+        elif m_lab_ha or m_lab_ar or m_lab_sqm:
             ha = float(m_lab_ha.group(1)) if m_lab_ha else 0.0
             ar = float(m_lab_ar.group(1)) if m_lab_ar else 0.0
             sqm = float(m_lab_sqm.group(1)) if m_lab_sqm else None

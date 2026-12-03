@@ -848,3 +848,36 @@ def test_auth_artifacts_are_refused_by_cache_and_never_persisted(tmp_path):
         with _pt.raises(AuthArtifactLeakError):
             c.put_cached("bad", bad)
     assert not (tmp_path / "records" / "bad.json").exists()
+
+
+def test_acre_cent_extents_big_joint_layout_patta_and_govt_spellings():
+    from engines.engine_r.patta_document_parser import compute_extent_sqft_and_precision
+    from engines.engine_r.revenue_crosscheck_engine import evaluate_classification_and_hazards
+
+    assert compute_extent_sqft_and_precision(extent_raw="2 acres 50 cents")["extent_sqft"] == 108900.0
+    assert compute_extent_sqft_and_precision(extent_raw="2-50 ஏக்கர்-சென்ட்")["extent_sqft"] == 108900.0
+    assert compute_extent_sqft_and_precision(extent_raw="45 cents")["extent_sqft"] == 19602.0
+
+    rec = normalize_revenue_record({
+        "record_type": RecordType.PATTA_CHITTA, "extent_raw": "2 acres 50 cents",
+        "pattadars": ["Ravi S/o Kumar", "Murugan"] + [f"Person{i} S/o X" for i in range(38)] + ["ஆறுமுகம்"],
+        "fixture_provenance": PROVISIONAL,
+    })
+    ext = RevenueCrosscheckEngine.evaluate_extent(
+        gate_status=IdentityGateStatus.CONFIRMED_PARENT_SURVEY,
+        parcel_scope=ParcelScopeExpectation.LAYOUT_PLOT_PARENT_SURVEY,
+        deed_extent_sqft=1200.0, deed_extent_kind="LAND", record=rec,
+    )
+    assert ext["status"] == ExtentCheckStatus.CONTAINED_IN_PARENT_SURVEY
+    cl = evaluate_classification_and_hazards(gate_status=IdentityGateStatus.CONFIRMED_PARENT_SURVEY, record=rec)
+    assert cl["is_govt_or_restricted"] is False
+    pm = RevenueCrosscheckEngine.evaluate_pattadar(
+        gate_status=IdentityGateStatus.CONFIRMED_PARENT_SURVEY, record=rec, classification_result=cl,
+        current_owner_names=["Ravi S/o Kumar"], prior_chain_parties=[{"name": "Murugan", "role": "SELLER"}],
+    )
+    assert pm["status"] == "MATCHES_CURRENT_OWNER_JOINT"
+
+    for term in ("அரசு புறம்போக்கு", "Sarkar Poramboke", "Anadheenam", "Anaadheenam", "Anadhinam", "அனாதீனம்"):
+        r = normalize_revenue_record({"record_type": RecordType.PATTA_CHITTA, "land_classification": term})
+        out = evaluate_classification_and_hazards(gate_status=IdentityGateStatus.CONFIRMED_EXACT, record=r)
+        assert out["is_govt_or_restricted"] is True, term

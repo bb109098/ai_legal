@@ -149,7 +149,7 @@ VERDICT_SEVERITY_RANK: Dict[str, int] = {
 # Tamil + English Government, Poramboke, Waterbody, Road/OSR, HR&CE, Wakf, Panchami/DC patterns
 _GOVT_PORAMBOKE_RE = re.compile(
     r"(?:poramboke|sarkar|sircar|government\s*(?:land|poramboke|dry|wet|manai)?|govt\.?\s*(?:land|poramboke)?|"
-    r"anadeenam|anaadheenam|assessed\s*waste|unassessed\s*waste|"
+    r"anaa?dh?(?:ee|ii?)nam|assessed\s*waste|unassessed\s*waste|"
     r"water\s*body|watercourse|eri\b|kulam\b|odai\b|vaikkal|river\b|tank\b|canal\b|lake\b|bund\b|"
     r"cart\s*track|pathway|public\s*road|highway|national\s*highway|state\s*highway|\bosr\b|open\s*space\s*reservation|park\s*site|"
     r"reserve\s*forest|forest\s*land|burial\s*ground|cremation|grazing\s*ground|meikkal|kalam\b|"
