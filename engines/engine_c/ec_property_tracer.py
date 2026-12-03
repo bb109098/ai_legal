@@ -42,13 +42,13 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 # Order matters: the first matching rule wins ("Reconveyance of mortgaged property" is a
 # discharge, not a mortgage; "Cancellation of sale" is a cancellation, not a sale).
 NATURE_RULES: List[Tuple[str, str]] = [
-    ("COURT_ORDER", r'attach|lis\s*pendens|injunction|decree|court|jappthi|ஜப்தி|நீதிமன்ற|தடை\s*உத்தரவு|சொத்து\s*முடக்க|prohibitory'),
+    ("COURT_ORDER", r'attach|lis\s*pendens|injunction|decree|court|jappthi|ஜப்தி|நீதிமன்ற|தடை\s*உத்தரவு|சொத்து\s*முடக்க|prohibitory|வில்லங்கக்'),
     ("CANCELLATION", r'cancel|ரத்து'),
     ("RECTIFICATION", r'rectif|பிழைத்திருத்த|பிைழத்திருத்த'),
-    ("MORTGAGE_DISCHARGE", r'reconvey|discharge|receipt|ரசீது|மீட்பு|redemption'),
+    ("MORTGAGE_DISCHARGE", r'reconvey|discharge|receipt|satisfaction|ரசீது|மீட்பு|redemption'),
     ("RELEASE", r'release|விடுதலை'),
-    ("MORTGAGE", r'mortgage|deposit\s*of\s*title|\bmodt\b|hypothec|அடமான|அடைமான|ஈடு|ஒத்தி'),
-    ("POWER_OF_ATTORNEY", r'power\s*of\s*attorney|\bpoa\b|அதிகார\s*(?:ஆவணம்|பத்திரம்)|பவர்'),
+    ("MORTGAGE", r'mortgage|deposit\s*of\s*title|\bmodt\b|\bmodtd\b|hypothec|அடமான|அடைமான|ஈடு|ஒத்தி|ஒப்படைப்பு'),
+    ("POWER_OF_ATTORNEY", r'power\s*of\s*attorney|\bpoa\b|அதிகார\s*(?:ஆவணம்|பத்திரம்)|பொது\s*அதிகார|பவர்'),
     ("LEASE", r'\blease|குத்தகை|வாடகை'),
     ("WILL", r'\bwill\b|உயில்|testament'),
     ("PARTITION", r'partition|பாகப்பிரிவினை|பாகப்பிரிவிைன'),
@@ -57,7 +57,7 @@ NATURE_RULES: List[Tuple[str, str]] = [
     ("EXCHANGE", r'exchange|பரிவர்த்தனை'),
     ("CONSTRUCTION", r'construction|கட்டுமான'),
     ("AGREEMENT", r'agreement|ஒப்பந்த'),
-    ("SALE", r'sale|conveyance|கிரய|விற்பனை|sale\s*deed'),
+    ("SALE", r'sale|conveyance|கிரய|கிரைய|விற்பனை|sale\s*deed'),
 ]
 CONVEYANCE_CATEGORIES = {"SALE", "GIFT", "SETTLEMENT", "PARTITION", "EXCHANGE", "WILL"}
 ENCUMBRANCE_CATEGORIES = {"MORTGAGE", "LEASE", "COURT_ORDER"}
@@ -361,14 +361,65 @@ def property_class(sched: Dict[str, Any]) -> str:
     return "UNSPECIFIED"
 
 
-_UNIT_SQFT = [(r'hectare|ஹெக்டேர்', 107639.0), (r'acre|ஏக்கர்|ஏக்', 43560.0), (r'cent|சென்ட்|செண்ட்', 435.6),
-              (r'kuzhi|குழி', 144.0), (r'ground|கிரவுண்ட்', 2400.0), (r'sq\.?\s*m|square\s*met|சதுர\s*மீ|மீட்டர்', 10.7639),
-              (r'sq\.?\s*f|square\s*f|சதுர\s*அடி|சதுரடி|sft', 1.0)]
+# Real-world land area constants aligned with ai_patta / TN Land Lens:
+# 1 acre = 4046.8564224 m^2 = 43560 sq.ft; 1 hectare = 2.4710538 acres.
+SQM_PER_ACRE = 4046.8564224
+SQFT_PER_ACRE = 43560.0
+ACRES_PER_HECTARE = 2.4710538
+SQFT_PER_HECTARE = SQFT_PER_ACRE * ACRES_PER_HECTARE          # 107639.103528
+SQFT_PER_ARE = SQFT_PER_HECTARE / 100.0                       # 1076.39103528
+SQFT_PER_CENT = SQFT_PER_ACRE / 100.0                         # 435.6
+SQFT_PER_SQM = SQFT_PER_ACRE / SQM_PER_ACRE                   # 10.7639104167...
+SQFT_PER_GROUND = 2400.0
+SQFT_PER_KUZHI = 144.0
+
+_UNIT_SQFT = [
+    (r'\bhectares?\b|ஹெக்டேர்', SQFT_PER_HECTARE),
+    (r'\bacres?\b|ஏக்கர்|ஏக்(?![\u0B80-\u0BFF])', SQFT_PER_ACRE),
+    (r'\bares?\b|ஏர்ஸ்|ஏர்(?![\u0B80-\u0BFF])', SQFT_PER_ARE),
+    (r'\bcents?\b|சென்ட்|செண்ட்', SQFT_PER_CENT),
+    (r'\bgrounds?\b|கிரவுண்ட்', SQFT_PER_GROUND),
+    (r'\bkuzhis?\b|குழி', SQFT_PER_KUZHI),
+    (r'\bsq\.?\s*m(?:eters?|etres?|tr?s?)?\b|\bsquare\s*met(?:er|re)s?\b|சதுர\s*மீ(?:ட்டர்)?|ச\.?\s*மீ|மீட்டர்', SQFT_PER_SQM),
+    (r'\bsq\.?\s*f(?:eet|t)?\.?\b|\bsquare\s*f(?:eet|t)\b|சதுர\s*அடி|சதுரடி|ச\.?\s*அடி|சஅடி|\bsft\b', 1.0),
+]
+
+_COMPOSITE_EXTENT_RE = re.compile(
+    r'(?<![0-9/])([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:/\s*)?'
+    r'(' + '|'.join(rx for rx, _ in _UNIT_SQFT) + r')',
+    re.I,
+)
+
+
+def _parse_extent_text_sqft(raw: str) -> float:
+    """Sum all explicit '<number> <unit>' terms in raw text (e.g. '1 Acre 20 Cents')."""
+    if not raw:
+        return 0.0
+    text = normalize_text(str(raw))
+    matches = list(_COMPOSITE_EXTENT_RE.finditer(text))
+    if not matches:
+        return 0.0
+    total = 0.0
+    for m in matches:
+        try:
+            num = float(m.group(1).replace(",", ""))
+        except ValueError:
+            continue
+        unit_tok = m.group(2).strip()
+        for rx, factor in _UNIT_SQFT:
+            if re.fullmatch(rx, unit_tok, re.I):
+                total += num * factor
+                break
+    return round(total, 2)
 
 
 def extent_sqft(ext: Any) -> float:
-    """Extent in sqft (structured value first, else the raw text with its unit). Values
-    below 50 sqft are implausible for a parcel (unit lost in extraction) -> treated as missing."""
+    """Extent in sqft using shared real-world constants.
+
+    Supports composite multi-unit phrases ('1 Acre 20 Cents', '2 Ground 400 Sq.ft',
+    '0 Hectare 45 Are') and comma-formatted numbers ('3,205 Sq.ft'). Values below
+    50 sqft are implausible for a parcel (unit lost in extraction) -> treated as missing (0.0).
+    """
     v = 0.0
     raw = ""
     if isinstance(ext, dict):
@@ -379,13 +430,16 @@ def extent_sqft(ext: Any) -> float:
         raw = str(ext.get("raw") or "")
     elif ext:
         raw = str(ext)
-    if v <= 1.0 and raw:
-        m = re.search(r'([0-9]+(?:\.[0-9]+)?)', raw)
-        if m:
-            for rx, f in _UNIT_SQFT:
-                if re.search(rx, raw, re.I):
-                    v = float(m.group(1)) * f
-                    break
+
+    if raw:
+        parsed_raw = _parse_extent_text_sqft(raw)
+        if parsed_raw >= 50.0:
+            # Prefer parsed raw when composite terms or higher-precision unit conversion exist
+            # (e.g. legacy extractor grabbed only '1 Acre' from '1 Acre 20 Cents' or broke on commas).
+            if v <= 1.0 or len(list(_COMPOSITE_EXTENT_RE.finditer(normalize_text(raw)))) > 1 or "," in raw:
+                v = parsed_raw
+            elif parsed_raw > 0 and abs(parsed_raw - v) / max(parsed_raw, 1.0) > 0.05:
+                v = parsed_raw
     return round(v, 2) if v >= 50.0 else 0.0
 
 

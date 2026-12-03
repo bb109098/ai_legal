@@ -57,11 +57,14 @@ class TitleScrutinyEngine:
     Executes a 5-phase deterministic algorithmic scrutiny pipeline over Engine A & B outputs.
     """
 
-    # Conversion constants to standard Square Feet
-    ACRE_TO_SQFT = 43560.0
-    CENT_TO_SQFT = 435.6
-    SQM_TO_SQFT = 10.7639
-    KUZHI_TO_SQFT = 144.0
+    # Conversion constants to standard Square Feet (single source of truth from ec_property_tracer)
+    ACRE_TO_SQFT = T.SQFT_PER_ACRE
+    CENT_TO_SQFT = T.SQFT_PER_CENT
+    SQM_TO_SQFT = T.SQFT_PER_SQM
+    KUZHI_TO_SQFT = T.SQFT_PER_KUZHI
+    GROUND_TO_SQFT = T.SQFT_PER_GROUND
+    HECTARE_TO_SQFT = T.SQFT_PER_HECTARE
+    ARE_TO_SQFT = T.SQFT_PER_ARE
 
     # General bilingual institution vocabulary only. Personal names are NEVER aliased here:
     # person identity is resolved by ec_property_tracer.parties_match (exact core name with
@@ -1003,36 +1006,12 @@ class TitleScrutinyEngine:
 
     @classmethod
     def normalize_extent_to_sqft(cls, extent_obj: Any) -> float:
-        """Converts extent from various units (Acre, Cent, Sq.m, Sq.ft) to standard float sqft."""
-        if not extent_obj:
-            return 0.0
-        if isinstance(extent_obj, dict):
-            if extent_obj.get("sqft") and float(extent_obj["sqft"]) > 1.0:
-                return float(extent_obj["sqft"])
-            raw = extent_obj.get("raw", "")
-        else:
-            raw = str(extent_obj)
+        """Converts extent (including composite units like '1 Acre 20 Cents') to standard float sqft.
 
-        if not raw:
-            return 0.0
-
-        raw_l = raw.lower()
-        num_m = re.search(r'([0-9]+(?:\.[0-9]+)?)', raw)
-        if not num_m:
-            return 0.0
-        num = float(num_m.group(1))
-
-        if "acre" in raw_l or "ஏக்கர்" in raw_l:
-            return round(num * cls.ACRE_TO_SQFT, 2)
-        elif "cent" in raw_l or "சென்ட்" in raw_l:
-            return round(num * cls.CENT_TO_SQFT, 2)
-        elif "sq.m" in raw_l or "sq. meter" in raw_l or "சதுர மீட்டர்" in raw_l or "மீட்டர்" in raw_l:
-            return round(num * cls.SQM_TO_SQFT, 2)
-        elif "kuzhi" in raw_l or "குழி" in raw_l:
-            return round(num * cls.KUZHI_TO_SQFT, 2)
-        elif "sq.ft" in raw_l or "square feet" in raw_l or "சதுர அடி" in raw_l or "சதுரடி" in raw_l:
-            return num
-        return num
+        Delegates to ``ec_property_tracer.extent_sqft`` so Engine C uses one shared parser
+        and one set of TN Land Lens / ai_patta unit constants. Missing extent returns 0.0.
+        """
+        return T.extent_sqft(extent_obj)
 
     @classmethod
     def _parse_date(cls, date_str: str) -> Optional[datetime]:

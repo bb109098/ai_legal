@@ -252,35 +252,73 @@ class PDFDeterministicExtractor:
         clean_ext = PDFDeterministicExtractor._clean_extent_raw(ext_str)
         if not clean_ext:
             return {"raw": "", "sqft": 0.0, "sq_meters": 0.0}
-        # Prefer the number that directly precedes an explicit area unit, so a survey token
-        # in front ("173/2 - 2520.0 SQUARE FEET", "13, 173/2H - 2340.0 SQUARE FEET") is never
-        # taken as the area.
-        unit_m = PDFDeterministicExtractor.EXTENT_UNIT_RE.search(clean_ext)
-        if unit_m:
-            val = float(unit_m.group(1))
-            unit_txt = unit_m.group(2).lower()
+        # Real-world constants aligned with ai_patta / TN Land Lens & ec_property_tracer.
+        sqm_per_acre = 4046.8564224
+        sqft_per_acre = 43560.0
+        sqft_per_hectare = sqft_per_acre * 2.4710538
+        sqft_per_are = sqft_per_hectare / 100.0
+        sqft_per_cent = sqft_per_acre / 100.0
+        sqft_per_sqm = sqft_per_acre / sqm_per_acre
+        sqft_per_ground = 2400.0
+        sqft_per_kuzhi = 144.0
+
+        # Prefer numbers that directly precede an explicit area unit, summing composite
+        # multi-unit phrases ('1 Acre 20 Cents', '2 Ground 400 Sq.ft') while never
+        # mistaking a leading survey token ('173/2 - 2520.0 SQUARE FEET') for area.
+        matches = list(PDFDeterministicExtractor.EXTENT_UNIT_RE.finditer(clean_ext))
+        if matches:
+            sqft = 0.0
+            for m in matches:
+                val = float(m.group(1).replace(",", ""))
+                unit_txt = m.group(2).lower()
+                if any(k in unit_txt for k in ["hectare", "ஹெக்டேர்"]):
+                    sqft += val * sqft_per_hectare
+                elif any(k in unit_txt for k in ["acre", "ஏக்கர்"]):
+                    sqft += val * sqft_per_acre
+                elif unit_txt in ("are", "ares", "ஏர்", "ஏர்ஸ்") or "ஏர்" in unit_txt:
+                    sqft += val * sqft_per_are
+                elif any(k in unit_txt for k in ["cent", "சென்ட்", "செண்ட்"]):
+                    sqft += val * sqft_per_cent
+                elif any(k in unit_txt for k in ["ground", "கிரவுண்ட்"]):
+                    sqft += val * sqft_per_ground
+                elif any(k in unit_txt for k in ["kuzhi", "குழி"]):
+                    sqft += val * sqft_per_kuzhi
+                elif any(k in unit_txt for k in ["sq.m", "sqm", "sq m", "square meter", "square metre", "சதுர மீ", "ச.மீ"]):
+                    sqft += val * sqft_per_sqm
+                else:
+                    sqft += val
+            sqft = round(sqft, 2)
         else:
-            nums = re.findall(r'[0-9]+(?:\.[0-9]+)?', clean_ext)
-            val = float(nums[0]) if nums else 0.0
+            nums = re.findall(r'[0-9][0-9,]*(?:\.[0-9]+)?', clean_ext)
+            val = float(nums[0].replace(",", "")) if nums else 0.0
             unit_txt = clean_ext.lower()
-        if any(k in unit_txt for k in ["acre", "ஏக்கர்"]):
-            sqft = round(val * 43560.0, 2)
-        elif any(k in unit_txt for k in ["cent", "சென்ட்"]):
-            sqft = round(val * 435.6, 2)
-        elif any(k in unit_txt for k in ["sq.m", "sqm", "சதுர மீட்டர்", "ச.மீ"]):
-            sqft = round(val / 0.092903, 2)
-        else:
-            sqft = val
+            if any(k in unit_txt for k in ["hectare", "ஹெக்டேர்"]):
+                sqft = round(val * sqft_per_hectare, 2)
+            elif any(k in unit_txt for k in ["acre", "ஏக்கர்"]):
+                sqft = round(val * sqft_per_acre, 2)
+            elif any(k in unit_txt for k in ["cent", "சென்ட்", "செண்ட்"]):
+                sqft = round(val * sqft_per_cent, 2)
+            elif any(k in unit_txt for k in ["ground", "கிரவுண்ட்"]):
+                sqft = round(val * sqft_per_ground, 2)
+            elif any(k in unit_txt for k in ["kuzhi", "குழி"]):
+                sqft = round(val * sqft_per_kuzhi, 2)
+            elif any(k in unit_txt for k in ["sq.m", "sqm", "சதுர மீட்டர்", "ச.மீ"]):
+                sqft = round(val * sqft_per_sqm, 2)
+            else:
+                sqft = round(val, 2)
         return {
             "raw": clean_ext,
             "sqft": sqft,
-            "sq_meters": round(sqft * 0.092903, 2)
+            "sq_meters": round(sqft / sqft_per_sqm, 2)
         }
 
-    # Number immediately followed by an explicit area unit.
+    # Number immediately followed by an explicit area unit (supports commas & composite phrases).
     EXTENT_UNIT_RE = re.compile(
-        r'([0-9]+(?:\.[0-9]+)?)\s*(square\s*feet|sq\.?\s*ft\.?|sqft|சதுரடி|சதுர\s*அடி|ச\.?\s*அடி|சஅடி|'
-        r'acres?|ஏக்கர்|cents?|சென்ட்|sq\.?\s*m(?:eters?|tr?s?)?\b|sqm|சதுர\s*மீட்டர்|ச\.மீ)',
+        r'(?<![0-9/])([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:/\s*)?'
+        r'(square\s*feet|sq\.?\s*ft\.?|sqft|sft\b|சதுரடி|சதுர\s*அடி|ச\.?\s*அடி|சஅடி|'
+        r'hectares?|ஹெக்டேர்|acres?|ஏக்கர்|ares?\b|ஏர்ஸ்|ஏர்(?![\u0B80-\u0BFF])|'
+        r'cents?|சென்ட்|செண்ட்|grounds?|கிரவுண்ட்|kuzhis?|குழி|'
+        r'sq\.?\s*m(?:eters?|etres?|tr?s?)?\b|sqm|square\s*met(?:er|re)s?|சதுர\s*மீ(?:ட்டர்)?|ச\.?\s*மீ)',
         re.I
     )
     # Combined "Survey No-Extent/புல எண்-விஸ்தீர்ணம்: <survey> - <extent>" cell (legacy glyph order tolerated).

@@ -137,9 +137,12 @@ def _list_certified_pdfs(run_dir: str) -> List[str]:
         if not os.path.isdir(downloads):
             continue
         for f in sorted(os.listdir(downloads)):
-            if not f.lower().endswith(".pdf"):
+            low = f.lower()
+            if not low.endswith(".pdf"):
                 continue
             if f.startswith("Master_"):
+                continue
+            if low.endswith("_fullwidth.pdf"):
                 continue
             if _is_deed_copy_name(f):
                 continue
@@ -309,6 +312,26 @@ def _json_count_for_window(ledger: Dict[str, Any], pdf_saved: str, date_start: s
     return n
 
 
+def _load_merged_plan(run_dir: str) -> Dict[str, Any]:
+    """Load ec_query_plan.json and merge REST/matrix metadata from 01_ec_search_matrix_plan.json."""
+    from ec_run_layout import trace_dir as _trace_dir
+    plan = _load_json(os.path.join(run_dir, PLAN_FILENAME)) or {}
+    candidates = [
+        os.path.join(_trace_dir(run_dir), "01_ec_search_matrix_plan.json"),
+        os.path.join(run_dir, "ec_engine_full_trace", "01_ec_search_matrix_plan.json"),
+        os.path.join(run_dir, "trace", "01_ec_search_matrix_plan.json"),
+    ]
+    for path in candidates:
+        matrix = _load_json(path)
+        if not matrix:
+            continue
+        for k in ("rest_ec", "harvested_envelope", "as_on_date", "ec_route", "union_queries"):
+            if k not in plan and k in matrix:
+                plan[k] = matrix[k]
+        break
+    return plan
+
+
 def _collect_windows(plan: Optional[Dict[str, Any]], ledger: Dict[str, Any]) -> List[Dict[str, Any]]:
     rows: List[Dict[str, Any]] = []
     queries = []
@@ -316,6 +339,83 @@ def _collect_windows(plan: Optional[Dict[str, Any]], ledger: Dict[str, Any]) -> 
         queries = list(plan["queries"].values())
     elif plan and isinstance(plan.get("queries"), list):
         queries = plan["queries"]
+
+    rest_ec = (plan or {}).get("rest_ec") if isinstance((plan or {}).get("rest_ec"), dict) else None
+    rest_queries = list((rest_ec or {}).get("queries") or [])
+    rest_status = str((rest_ec or {}).get("status") or "").upper()
+    use_rest = bool(rest_queries) and (not queries or rest_status in ("OK", "PARTIAL"))
+
+    if use_rest:
+        for q in rest_queries:
+            qid = q.get("query_id") or ""
+            sro = q.get("sro_name") or q.get("sro") or ""
+            skipped_v = list(q.get("skipped_villages") or [])
+            windows = q.get("windows") or []
+            if not windows:
+                q_st = str(q.get("status") or PENDING).upper()
+                norm_st = FAILED if q_st == "FAILED" else (PORTAL_DAILY_LIMIT if q_st == "DAILY_LIMIT" else PENDING)
+                rows.append({
+                    "query_id": qid,
+                    "route": "rest",
+                    "date_start": q.get("date_start") or "",
+                    "date_end": q.get("date_end") or "",
+                    "sro": sro,
+                    "sro_id": q.get("sro_id") or "",
+                    "villages": list(q.get("villages") or []),
+                    "skipped_villages": skipped_v,
+                    "surveys": list(q.get("surveys") or []),
+                    "portal_countNoRecords": None,
+                    "pdf_serial_count": 0,
+                    "json_entry_count": 0,
+                    "status": norm_st,
+                    "raw_status": q.get("status") or PENDING,
+                    "reason": q.get("reason") or "REST query produced no windows.",
+                    "pdf_saved": "",
+                    "fullwidth_pdf": "",
+                })
+                continue
+            for w in windows:
+                pdf_saved = w.get("pdf_saved") or ""
+                fw_pdf = w.get("fullwidth_pdf") or ""
+                raw_w = str(w.get("status") or PENDING)
+                low_w = raw_w.strip().lower()
+                portal = w.get("count")
+                if portal is None:
+                    portal = w.get("portal_record_count")
+                if low_w == "nil":
+                    mapped_raw = NIL_VERIFIED
+                    pdf_count: Optional[int] = 0
+                elif low_w in ("ok", "certified"):
+                    mapped_raw = CERTIFIED
+                    pdf_count = w.get("pdf_record_count")
+                    if pdf_count is None and pdf_saved and os.path.isfile(pdf_saved):
+                        pdf_count = _count_pdf_serials(pdf_saved)
+                else:
+                    mapped_raw = raw_w
+                    pdf_count = w.get("pdf_record_count")
+                    if pdf_count is None and pdf_saved and os.path.isfile(pdf_saved):
+                        pdf_count = _count_pdf_serials(pdf_saved)
+                json_count = _json_count_for_window(ledger, pdf_saved, w.get("date_start") or "", w.get("date_end") or "")
+                rows.append({
+                    "query_id": qid,
+                    "route": "rest",
+                    "date_start": w.get("date_start") or "",
+                    "date_end": w.get("date_end") or "",
+                    "sro": sro,
+                    "sro_id": q.get("sro_id") or "",
+                    "villages": list(w.get("villages") or q.get("villages") or []),
+                    "skipped_villages": skipped_v,
+                    "surveys": list(w.get("surveys") or q.get("surveys") or []),
+                    "portal_countNoRecords": portal,
+                    "pdf_serial_count": pdf_count if pdf_count is not None else (0 if not pdf_saved else None),
+                    "json_entry_count": json_count,
+                    "status": _normalize_status(mapped_raw, portal, pdf_count, json_count),
+                    "raw_status": raw_w,
+                    "reason": w.get("reason") or q.get("reason") or "",
+                    "pdf_saved": os.path.basename(pdf_saved) if pdf_saved else "",
+                    "fullwidth_pdf": os.path.basename(fw_pdf) if fw_pdf else "",
+                })
+        return rows
 
     for q in queries:
         windows = q.get("windows") or []
@@ -616,7 +716,7 @@ def write_final_output(
             except OSError:
                 pass
 
-    plan = _load_json(os.path.join(run_dir, PLAN_FILENAME)) or {}
+    plan = _load_merged_plan(run_dir)
     portal = _load_json(os.path.join(run_dir, "01_portal_summary.json")) or {}
     label = _run_label(run_dir, portal)
 
@@ -702,10 +802,34 @@ def write_final_output(
         "master_ec_written": bool(master_path),
         "coverage": coverage,
     }
+    rest_ec_block = (plan or {}).get("rest_ec") if isinstance((plan or {}).get("rest_ec"), dict) else None
+    rest_ec_summary = None
+    if rest_ec_block:
+        fw_pdfs = [
+            os.path.basename(p)
+            for p in (rest_ec_block.get("fullwidth_paths") or [])
+            if p
+        ]
+        if not fw_pdfs:
+            fw_pdfs = [w["fullwidth_pdf"] for w in windows if w.get("fullwidth_pdf")]
+        rest_ec_summary = {
+            "status": rest_ec_block.get("status") or "",
+            "reason": rest_ec_block.get("reason") or "",
+            "skipped_villages": list(rest_ec_block.get("skipped_villages") or []),
+            "fullwidth_pdfs": fw_pdfs,
+        }
+    ec_route_used = (
+        "rest"
+        if any(w.get("route") == "rest" for w in windows)
+        else ("website" if windows else (plan.get("ec_route") or "unknown"))
+    )
+
     rec = {
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "run_dir": run_dir,
         "label": label,
+        "ec_route": ec_route_used,
+        "rest_ec_summary": rest_ec_summary,
         "coverage": coverage,
         "verdict": "NOT_CLEAR" if coverage in ("CONTRADICTED_NIL", "KNOWN_DEED_MISSING") else coverage,
         "windows": windows,

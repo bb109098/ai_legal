@@ -33,6 +33,7 @@ if _ENGINES_DIR not in sys.path:
     sys.path.insert(0, _ENGINES_DIR)
 from identity_utils import parse_remarks_identity, normalize_unit  # noqa: E402
 from sro_availability import is_multi_office_header, persist_sro_periods  # noqa: E402
+from engine_c.ec_property_tracer import CONVEYANCE_CATEGORIES, classify_nature  # noqa: E402
 
 
 class AdverseRiskLevel:
@@ -206,6 +207,9 @@ class ECMasterMerger:
         existing["provenance_tags"] = tags
         from_deed = "from_deed" in tags or bool(existing.get("recorded_directly_on_subject_survey")) or bool(incoming.get("recorded_directly_on_subject_survey"))
         existing["recorded_directly_on_subject_survey"] = bool(from_deed)
+        for prov_key in ("ec_serial", "source_page", "source_page_end"):
+            if existing.get(prov_key) is None and incoming.get(prov_key) is not None:
+                existing[prov_key] = incoming.get(prov_key)
 
 
     @classmethod
@@ -256,14 +260,22 @@ class ECMasterMerger:
         Applies 2-Tier Relevance Filter to isolate Target Property from harmless Layout History.
         """
         log = log_callback or print
-        trace_dir = os.path.join(run_dir, "ec_engine_full_trace")
-        ec_downloads_dir = os.path.join(trace_dir, "downloaded_ec_pdfs")
-        os.makedirs(ec_downloads_dir, exist_ok=True)
+        from ec_run_layout import downloads_dir as _new_dl_dir, trace_dir as _new_trace_dir
+
+        new_trace = _new_trace_dir(run_dir)
+        legacy_trace = os.path.join(run_dir, "ec_engine_full_trace")
+        trace_dir = new_trace if os.path.isdir(os.path.dirname(new_trace)) else legacy_trace
+        os.makedirs(trace_dir, exist_ok=True)
+
+        candidate_dl_dirs = [
+            _new_dl_dir(run_dir),
+            os.path.join(legacy_trace, "downloaded_ec_pdfs"),
+        ]
 
         # 1. Harvest PR lineage deeds from Engine A
         pr_lineage_deeds = []
         for root, dirs, files in os.walk(run_dir):
-            if "ec_engine_full_trace" in root:
+            if "ec_engine_full_trace" in root or "_debug" in root:
                 continue
             for f in files:
                 if f == "02_pdf_detailed_extraction.json":
@@ -279,25 +291,36 @@ class ECMasterMerger:
         if not target_plot:
             target_plot = cls._harvest_target_unit(pr_lineage_deeds)
 
-        # 2. Check for Master Property EC PDF first
-        master_pdf_path = os.path.join(ec_downloads_dir, "Master_Property_EC_1975_2026.pdf")
-        
+        # 2. Check for Master Property EC PDF first across modern (_debug/) and legacy download folders
         target_pdfs = []
-        if os.path.exists(master_pdf_path) and os.path.getsize(master_pdf_path) > 1000:
-            target_pdfs = [master_pdf_path]
-        else:
-            # Fallback to survey EC PDFs only — never a relabelled Engine A deed copy.
-            for f in sorted(os.listdir(ec_downloads_dir) if os.path.isdir(ec_downloads_dir) else []):
-                low = f.lower()
-                if not f.endswith(".pdf"):
+        for dl_dir in candidate_dl_dirs:
+            master_pdf_path = os.path.join(dl_dir, "Master_Property_EC_1975_2026.pdf")
+            if os.path.exists(master_pdf_path) and os.path.getsize(master_pdf_path) > 1000:
+                target_pdfs = [master_pdf_path]
+                break
+
+        if not target_pdfs:
+            # Fallback to survey EC PDFs only — never a relabelled Engine A deed copy or _fullwidth derivative.
+            seen_names: Set[str] = set()
+            for dl_dir in candidate_dl_dirs:
+                if not os.path.isdir(dl_dir):
                     continue
-                if "deed_document_copy" in low or "not_an_ec" in low:
-                    continue
-                if f.startswith("Master_"):
-                    continue
-                path = os.path.join(ec_downloads_dir, f)
-                if os.path.getsize(path) > 1000:
-                    target_pdfs.append(path)
+                for f in sorted(os.listdir(dl_dir)):
+                    low = f.lower()
+                    if not low.endswith(".pdf"):
+                        continue
+                    if "deed_document_copy" in low or "not_an_ec" in low:
+                        continue
+                    if low.endswith("_fullwidth.pdf"):
+                        continue
+                    if f.startswith("Master_"):
+                        continue
+                    if f in seen_names:
+                        continue
+                    path = os.path.join(dl_dir, f)
+                    if os.path.getsize(path) > 1000:
+                        seen_names.add(f)
+                        target_pdfs.append(path)
 
         if not target_pdfs:
             log("  [!] No valid EC PDF found in current run downloads. Writing an empty ledger for FINAL_OUTPUT.")
@@ -600,19 +623,22 @@ class ECMasterMerger:
         for idx, entry in enumerate(deduped_entries, 1):
             reg = entry.get("registration_particulars", {})
             doc_id = reg.get("document_id") or f"{reg.get('document_number')}/{reg.get('registration_year')}"
-            nature = reg.get("nature_of_deed", "").lower()
-            
+            nature_category = classify_nature(
+                reg.get("nature_of_deed", ""),
+                entry.get("document_remarks", ""),
+            )
+
             is_in_lineage = doc_id in pr_doc_ids
             risk_level = AdverseRiskLevel.CLEAR
             risk_reasons = []
 
-            # Check nature
-            is_mortgage = any(k in nature for k in ["mortgage", "அடமானம்", "deposit of title", "modtd", "ஒப்படைப்பு"])
-            is_discharge = any(k in nature for k in ["receipt", "ரசீது", "discharge", "விடுதலை", "satisfaction"])
-            is_attachment = any(k in nature for k in ["attachment", "ஜப்தி", "injunction", "court", "வில்லங்கக்"])
-            is_agreement = any(k in nature for k in ["agreement", "ஒப்பந்தம்"])
-            is_poa = any(k in nature for k in ["power of attorney", "பொது அதிகார"])
-            is_sale = any(k in nature for k in ["sale", "கிரையம்", "conveyance"])
+            is_mortgage = nature_category == "MORTGAGE"
+            is_discharge = nature_category in ("MORTGAGE_DISCHARGE", "RELEASE")
+            is_attachment = nature_category == "COURT_ORDER"
+            is_cancellation = nature_category == "CANCELLATION"
+            is_agreement = nature_category == "AGREEMENT"
+            is_poa = nature_category == "POWER_OF_ATTORNEY"
+            is_sale = nature_category in CONVEYANCE_CATEGORIES
 
             entry_plot = extract_entry_plot(entry)
             exec_names = [
@@ -641,6 +667,10 @@ class ECMasterMerger:
                         disposition = "ADVERSE_COURT_ATTACHMENT"
                         risk_level = AdverseRiskLevel.HIGH_ALERT
                         risk_reasons.append(f"Active court attachment or legal injunction identified on Target Property (Plot {target_plot}).")
+                    elif is_cancellation:
+                        disposition = "ADVERSE_CANCELLATION"
+                        risk_level = AdverseRiskLevel.HIGH_ALERT
+                        risk_reasons.append(f"Deed cancellation registered on Target Property (Plot {target_plot}).")
                     elif is_mortgage:
                         disposition = "ENCUMBRANCE_MORTGAGE"
                         mortgage_tracker[doc_id] = entry
@@ -681,10 +711,18 @@ class ECMasterMerger:
             elif "hierarchy_expansion" in (entry.get("provenance_tags") or []):
                 risk_reasons.append("Found only on a broader parent-survey search; not recorded directly on the subject survey.")
 
+            ec_serial = entry.get("ec_serial") if entry.get("ec_serial") is not None else entry.get("entry_index")
+            source_page = entry.get("source_page")
+            source_page_end = entry.get("source_page_end") if entry.get("source_page_end") is not None else source_page
+
             classified_entries.append({
                 "timeline_seq": idx,
                 "ledger_index": idx,
                 "document_id": doc_id,
+                "ec_serial": ec_serial,
+                "source_page": source_page,
+                "source_page_end": source_page_end,
+                "nature_category": nature_category,
                 "tier": tier,
                 "tier_label": tier_label,
                 "entry_plot": entry_plot or "-",
