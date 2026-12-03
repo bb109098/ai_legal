@@ -36,6 +36,15 @@ import unicodedata
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+try:
+    from engines.identity_utils import normalize_ward as _normalize_ward
+except ImportError:
+    try:
+        from identity_utils import normalize_ward as _normalize_ward
+    except ImportError:
+        def _normalize_ward(raw: str) -> str:
+            return re.sub(r"\s+", " ", str(raw or "")).strip(" ,.-").upper()
+
 # ----------------------------------------------------------------------------------------
 # 1. Deed nature taxonomy
 # ----------------------------------------------------------------------------------------
@@ -431,9 +440,14 @@ def _remarks_fields(text: str) -> Dict[str, str]:
     m = re.search(r'(?:டி\s*\.?\s*எஸ்|T\.?\s*S\.?|town\s*survey|நகர\s*அளவை)[^0-9]{0,25}?([0-9]+(?:/[0-9A-Za-z]+)?)', t, re.I)
     if m:
         out["town_survey"] = m.group(1)
-    m = re.search(r'(?:வார்டு|ward)\s*(?:எண்|no\.?)?[\s\.:\-]*([A-Za-z\u0B80-\u0BFF]{1,4}|[0-9]{1,3})\b', t, re.I)
+    m = re.search(
+        r'(?:வார்டு|ward)\s*(?:எண்|no\.?)?[\s\.:\-]*'
+        r'([A-Za-z]{1,4}|[0-9]{1,4}|[\u0B80-\u0BFF]{1,8}(?:\.[\u0B80-\u0BFF]{1,4})*)',
+        t,
+        re.I,
+    )
     if m:
-        out["ward"] = phonetic_key(m.group(1)) or m.group(1)
+        out["ward"] = _normalize_ward(m.group(1))
     m = re.search(r'(?:பிளாக்|block)\s*(?:எண்|no\.?)?[\s\.:\-]*([0-9]{1,5})', t, re.I)
     if m:
         out["block"] = m.group(1).lstrip("0") or "0"
@@ -551,6 +565,12 @@ def fingerprint(tx: Dict[str, Any], sched_idx: int = 0) -> Dict[str, Any]:
     b = s.get("boundaries") or {}
     survey_obj = s.get("survey_number") or {}
     survey_value, survey_status = clean_survey_raw(survey_obj.get("raw", ""))
+    village_norm = normalize_text(str(s.get("village") or ""))
+    village_ward = ""
+    vm = re.search(r'\bward\s*[\-:\.]?\s*([A-Za-z0-9]{1,4})\b', village_norm, re.I)
+    if vm:
+        village_ward = _normalize_ward(vm.group(1))
+    ward_val = _normalize_ward(strip_field_label(s.get("ward_no"))) or village_ward or rf.get("ward", "")
     return {
         "plot": plot,
         "surveys": parse_surveys(survey_obj) if survey_status != SURVEY_LABEL_REJECTED else [],
@@ -561,12 +581,12 @@ def fingerprint(tx: Dict[str, Any], sched_idx: int = 0) -> Dict[str, Any]:
         "flat": str(s.get("flat_no") or "").strip() if str(s.get("flat_no") or "").strip() not in ("-", "0") else "",
         "floor": strip_field_label(s.get("floor_no")),
         "block": strip_field_label(s.get("block_no")) or rf.get("block", ""),
-        "ward": strip_field_label(s.get("ward_no")) or rf.get("ward", ""),
+        "ward": ward_val,
         "town_survey": rf.get("town_survey", ""),
         "property_class": pclass,
         "extent_sqft": ext,
         "extent_kind": ext_kind,
-        "village": normalize_text(str(s.get("village") or "")),
+        "village": village_norm,
         "boundaries": {k: normalize_text(str(b.get(k) or "")) for k in ("north", "south", "east", "west")},
         "boundary_family": b.get("layout_family", ""),
         "boundary_raw": normalize_text(str(b.get("raw") or "")),

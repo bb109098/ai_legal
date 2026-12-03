@@ -152,6 +152,7 @@ CUSTOMER_FORBIDDEN_PATTERNS = [
     r"\.pdf\b",
     r"Provenance",
     r"Trichy Joint 1",
+    r"\bWard\s+esa\b",
     r"வடுீ",
     r"வட்ீ",
     r"விஸ்தர்ீ",
@@ -253,3 +254,38 @@ def test_customer_report_is_narrative_clean_and_contains_zero_internal_or_audit_
     assert "Master_Property_EC_1975_2026.pdf" in audit_html
     assert "கதவு எண் 40 உள்ள வீடு" in audit_html
     assert "வடுீ" not in audit_html
+
+
+def test_ward_tamil_initialism_never_becomes_esa_and_not_duplicated_in_address(tmp_path):
+    """Regression: Tamil 'வார்டு ஏஜி' must decode to ward 'AG' (never phonetic 'esa'),
+    and when village already says 'Ward -AG (K.Abishekapuram)', customer address must not
+    repeat 'Ward AG' or emit 'Ward esa'."""
+    from engines.engine_c import ec_property_tracer as T
+
+    parent, target = _base_chain()
+    target = copy.deepcopy(target)
+    target["schedules"][0].update({
+        "village": "Ward -AG (K.Abishekapuram)",
+        "street": "INDIAN BANK COLONY (INCLUDING DAVID COLONY)",
+        "district": "Trichy",
+        "ward_no": "",
+        "block_no": "14",
+        "schedule_remarks_full": "திருச்சி மாநகராட்சி வார்டு ஏஜி பிளாக் 14 டி.எஸ்.எண் 13 மனை எண் 26",
+    })
+
+    fp = T.fingerprint(target)
+    assert fp["ward"] == "AG"
+    assert fp["ward"].lower() != "esa"
+
+    # Also verify remarks-only Tamil ward without village prefix
+    target_remarks_only = copy.deepcopy(target)
+    target_remarks_only["schedules"][0]["village"] = "K.Abishekapuram"
+    assert T.fingerprint(target_remarks_only)["ward"] == "AG"
+
+    run = _write_run(tmp_path, [target, parent], [parent, target])
+    TitleScrutinyEngine.scrutinize_run(run, target_plot="26", log_callback=lambda *_: None)
+    customer_html = (Path(run) / "06_title_scrutiny_dossier.html").read_text(encoding="utf-8")
+    assert "Ward esa" not in customer_html
+    assert "Ward -AG (K.Abishekapuram), Block 14" in customer_html
+    assert "Ward -AG (K.Abishekapuram), Ward AG" not in customer_html
+

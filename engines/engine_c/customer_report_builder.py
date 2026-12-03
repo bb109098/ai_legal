@@ -926,13 +926,17 @@ def render_customer_scrutiny_report_html(
     # Section 2: Property description & boundaries
     # Only include door number in address if it is a clean door-number code (not boundary prose)
     clean_door = door if (door and re.match(r"^[A-Za-z0-9/\-.,\s]+$", door) and len(door) <= 24) else None
+    # Avoid repeating "Ward AG" if village already states "Ward -AG (...)"
+    ward_already_in_village = bool(
+        ward and village and re.search(rf"\bward\s*[\-:\.]?\s*{re.escape(ward)}\b", village, re.I)
+    )
     addr_bits = [b for b in (
         f"Door No. {clean_door}" if clean_door else None,
         f"Flat No. {flat}" if flat else None,
         f"Floor {floor}" if floor else None,
         street,
         village,
-        f"Ward {ward}" if ward else None,
+        f"Ward {ward}" if (ward and not ward_already_in_village) else None,
         f"Block {block}" if block else None,
         f"{taluk} Taluk" if taluk else None,
         f"{district} District" if district else None,
