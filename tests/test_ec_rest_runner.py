@@ -108,13 +108,16 @@ def test_empty_200_date_splits_and_saves_official_pdfs(tmp_path):
         assert Path(path).read_bytes().startswith(b"%PDF")
         assert path.endswith(".pdf")
         assert "_fullwidth" not in Path(path).name  # official files stay official
-    # Combined 4-bean body, never MailEC, end date capped at yesterday.
-    first_full = transport.calls[0]["body"]
-    assert first_full["sroId"] == "20445"
-    assert first_full["ecPeriodStartDate"] == "01-Jan-1975"
-    assert first_full["ecPeriodEndDate"] == "01-Dec-2026"
-    assert len(first_full["frmECSurveyBeans"]) == 4
-    villages = {b["villageName"] for b in first_full["frmECSurveyBeans"]}
+    # The full 1975–yesterday range is not sent. The first call is a short slice
+    # that is already under the record limit. Never MailEC.
+    first = transport.calls[0]["body"]
+    assert first["sroId"] == "20445"
+    assert first["ecPeriodStartDate"] == "01-Jan-1975"
+    assert first["ecPeriodEndDate"] != "01-Dec-2026"
+    assert len(first["frmECSurveyBeans"]) == 4
+    assert all(c["body"]["ecPeriodEndDate"] != "01-Dec-2026" or c["body"]["ecPeriodStartDate"] != "01-Jan-1975"
+               for c in transport.calls)
+    villages = {b["villageName"] for b in first["frmECSurveyBeans"]}
     assert villages == {"K-Abishekapuram", "Ward -AG (K.Abishekapuram)"}
     assert "K.Abishekapuram" not in villages
     assert all("MailEC" not in (c["url"] + json.dumps(c["body"])) for c in transport.calls)
@@ -178,8 +181,11 @@ def test_office_name_resolves_from_the_official_list_and_villages_load_before_se
     )
     assert summary["status"] == STATUS_OK
     assert calls[0][0].endswith("loadVillage") and calls[0][1]["sroId"] == "20445"
-    assert calls[1][1]["ecPeriodEndDate"] == "03-Dec-2026"
-    assert calls[1][1]["sroId"] == "20445"
+    search = calls[1][1]
+    assert search["sroId"] == "20445"
+    assert search["ecPeriodEndDate"] != "04-Dec-2026"
+    assert search["ecPeriodStartDate"] == "01-Jan-1975"
+    assert all(c[1].get("ecPeriodEndDate") != "04-Dec-2026" for c in calls[1:])
 
 
 def test_unknown_office_name_does_not_call_the_portal(tmp_path):

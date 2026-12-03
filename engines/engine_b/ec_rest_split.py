@@ -60,6 +60,7 @@ from ec_constants import (
     rest_min_span_days,
     rest_overflow_threshold,
     rest_split_target_records,
+    rest_sure_span_days,
 )
 from ec_date_splitter import ECDateSplitter
 
@@ -215,6 +216,84 @@ def plan_windows(
             )
         )
     return planned
+
+
+def plan_sure_windows(
+    count_fn: CountFn,
+    date_start: str,
+    date_end: str,
+    *,
+    max_keep: Optional[int] = None,
+    split_target: Optional[int] = None,
+    min_span_days: Optional[int] = None,
+    first_span_days: Optional[int] = None,
+) -> List[PlannedWindow]:
+    """Walk the period in date slices. Keep a slice only when its count is under the cap.
+
+    The full period is not sent first. A reply at or above the record limit, or an
+    overflow with no count, is not a result: that slice is shortened and checked
+    again. Only a slice already under the limit is returned. MailEC is not used.
+    """
+    cap = rest_max_download_records() if max_keep is None else int(max_keep)
+    target = rest_split_target_records() if split_target is None else int(split_target)
+    min_span = rest_min_span_days() if min_span_days is None else int(min_span_days)
+    first_span = rest_sure_span_days() if first_span_days is None else int(first_span_days)
+    if first_span < min_span:
+        first_span = min_span
+
+    start_dt = ECDateSplitter.parse_date(date_start)
+    end_dt = ECDateSplitter.parse_date(date_end)
+    cursor = start_dt
+    span = min(first_span, _span_days(date_start, date_end))
+    windows: List[PlannedWindow] = []
+    steps = 0
+    while cursor <= end_dt:
+        steps += 1
+        if steps > 400:
+            raise RestSplitError(
+                "BISECTION_DEPTH_CAP",
+                "date walk did not finish %s to %s without exceeding 400 checks" % (date_start, date_end),
+                date_start=date_start,
+                date_end=date_end,
+            )
+        remaining = (end_dt - cursor).days + 1
+        span = max(min_span, min(int(span), remaining))
+        piece_end = cursor + timedelta(days=span - 1)
+        start_s = ECDateSplitter.format_date(cursor)
+        end_s = ECDateSplitter.format_date(piece_end)
+        result = count_fn(start_s, end_s)
+        if result.must_split(cap):
+            if span <= min_span:
+                raise RestSplitError(
+                    "HARD_OVERFLOW",
+                    "window %s to %s is one day and still over the record limit; that reply was not used. MailEC is not used"
+                    % (start_s, end_s),
+                    date_start=start_s,
+                    date_end=end_s,
+                    count=result.count,
+                    kind=result.kind,
+                )
+            span = max(min_span, span // 2)
+            continue
+        count = 0 if result.kind == KIND_NIL else int(result.count or 0)
+        windows.append(PlannedWindow(start_s, end_s, count, 0, "nil" if count == 0 else "ok"))
+        cursor = piece_end + timedelta(days=1)
+        if cursor > end_dt:
+            break
+        if count <= max(1, target // 2) and span > 0:
+            grown = min(span * 2, remaining)
+            if count * grown <= cap * span:
+                span = grown
+        elif count > target:
+            span = max(min_span, span // 2)
+    if not coverage_has_no_gaps(windows, date_start, date_end):
+        raise RestSplitError(
+            "COVERAGE_GAP",
+            "date slices do not cover %s to %s without a gap" % (date_start, date_end),
+            date_start=date_start,
+            date_end=date_end,
+        )
+    return windows
 
 
 def coverage_has_no_gaps(windows: Sequence[PlannedWindow], date_start: str, date_end: str) -> bool:

@@ -149,6 +149,9 @@ EC_REST_MAX_DOWNLOAD_RECORDS = 179
 EC_REST_SPLIT_TARGET_RECORDS = 160
 EC_REST_MIN_SPAN_DAYS = 1
 EC_REST_MAX_BISECTION_DEPTH = 10
+# First slice is 5 years. A quiet slice may grow, but never to a length whose
+# expected count would reach the record cap. An over-cap reply is not a result.
+EC_REST_SURE_SPAN_DAYS = 5 * 365
 
 
 def rest_overflow_threshold() -> int:
@@ -171,6 +174,11 @@ def rest_min_span_days() -> int:
 
 def rest_max_bisection_depth() -> int:
     return _env_int("AI_LEGAL_EC_REST_MAX_BISECTION_DEPTH", EC_REST_MAX_BISECTION_DEPTH)
+
+
+def rest_sure_span_days() -> int:
+    """Longest first date slice sent to REST before a count is known."""
+    return _env_int("AI_LEGAL_EC_REST_SURE_SPAN_DAYS", EC_REST_SURE_SPAN_DAYS)
 
 # ---------------------------------------------------------------------------
 # Engine B route: official-app REST is the default; website+captcha is fallback

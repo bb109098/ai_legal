@@ -18,6 +18,7 @@ from ec_rest_split import (
     certify_merged_count,
     coverage_has_no_gaps,
     merge_entries,
+    plan_sure_windows,
     plan_windows,
 )
 
@@ -164,3 +165,53 @@ def test_nil_window_is_kept_and_not_split():
     assert len(windows) == 1
     assert windows[0].status == "nil"
     assert windows[0].count == 0
+
+
+def _span(window) -> int:
+    a = ECDateSplitter.parse_date(window.date_start)
+    b = ECDateSplitter.parse_date(window.date_end)
+    return (b - a).days + 1
+
+
+def test_sure_walk_does_not_keep_an_over_limit_reply():
+    calls = []
+
+    def count_fn(start, end):
+        calls.append((start, end))
+        if _span_of(start, end) > 400:
+            return CountResult.overflow()
+        return CountResult.of(10)
+
+    windows = plan_sure_windows(count_fn, "01-Jan-2010", "31-Dec-2014", first_span_days=1000)
+    assert windows
+    assert all(w.count == 10 and w.count <= 179 for w in windows)
+    assert all(_span(w) <= 400 for w in windows)
+    assert coverage_has_no_gaps(windows, "01-Jan-2010", "31-Dec-2014")
+    assert any(_span_of(*c) > 400 for c in calls)  # the too-wide reply happened
+    assert all(_span(w) <= 400 for w in windows)   # and was not kept
+
+
+def _span_of(start, end) -> int:
+    a = ECDateSplitter.parse_date(start)
+    b = ECDateSplitter.parse_date(end)
+    return (b - a).days + 1
+
+
+def test_sure_walk_shortens_when_the_pdf_count_is_over_the_limit():
+    def count_fn(start, end):
+        if _span_of(start, end) > 100:
+            return CountResult.of(200)
+        return CountResult.of(20)
+
+    windows = plan_sure_windows(count_fn, "01-Jan-2020", "31-Dec-2021", first_span_days=400)
+    assert windows and all(w.count == 20 for w in windows)
+    assert coverage_has_no_gaps(windows, "01-Jan-2020", "31-Dec-2021")
+
+
+def test_one_day_over_the_limit_is_not_returned_as_a_result():
+    def count_fn(start, end):
+        return CountResult.overflow()
+
+    with pytest.raises(RestSplitError, match="not used") as caught:
+        plan_sure_windows(count_fn, "01-Jan-2020", "01-Jan-2020", first_span_days=1)
+    assert caught.value.code == "HARD_OVERFLOW"

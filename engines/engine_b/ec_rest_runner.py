@@ -21,6 +21,7 @@ import os
 import re
 from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from engines.engine_b.ec_constants import rest_max_download_records
 from engines.engine_b.ec_rest_footer import FooterCountError, parse_entry_count_from_pdf
 from engines.engine_b.ec_rest_http import (
     KIND_DAILY_LIMIT,
@@ -47,7 +48,7 @@ from engines.engine_b.ec_rest_split import (
     KIND_OVERFLOW_NO_COUNT,
     CountResult,
     RestSplitError,
-    plan_windows,
+    plan_sure_windows,
 )
 
 STATUS_OK = "ok"
@@ -431,6 +432,18 @@ def _run_one_union(
                 count = parse_entry_count_from_pdf(resp.pdf_bytes or b"")
             except FooterCountError as exc:
                 raise RestSplitError("FOOTER_COUNT", str(exc), date_start=start, date_end=end)
+            if int(count) > rest_max_download_records():
+                _safe_log(
+                    log,
+                    "      [i] %s to %s has %s records, over the %s limit. Dates will be shortened. This reply is not used."
+                    % (start, end, count, rest_max_download_records() + 1),
+                )
+            else:
+                _safe_log(
+                    log,
+                    "      [REST] %s to %s is under the record limit (%s). Keeping this call."
+                    % (start, end, count),
+                )
             return CountResult.of(count)
         if resp.kind == KIND_NIL:
             error_streak_holder["n"] = 0
@@ -444,6 +457,11 @@ def _run_one_union(
                         REASON_EMPTY_200_UNPROVEN,
                         "narrower date windows also returned empty HTTP 200 before any PDF; not burning the daily budget",
                     )
+            _safe_log(
+                log,
+                "      [i] %s to %s is over the record limit. Dates will be shortened. This reply is not used."
+                % (start, end),
+            )
             return CountResult.overflow()
         if resp.kind == KIND_DAILY_LIMIT:
             raise RestDailyLimit("official REST daily search limit")
@@ -455,7 +473,7 @@ def _run_one_union(
             raise RestFallback(REASON_REPEATED_ERROR, resp.message or "repeated REST errors")
         raise RestFallback(REASON_REPEATED_ERROR, resp.message or "unexpected REST response")
 
-    windows = plan_windows(count_fn, date_start, date_end)
+    windows = plan_sure_windows(count_fn, date_start, date_end)
     rec["pdf_seen"] = pdf_seen["n"] > 0
 
     for window in windows:
