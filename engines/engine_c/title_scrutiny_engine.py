@@ -493,9 +493,15 @@ class TitleScrutinyEngine:
         return ChainContinuityStatus.BROKEN, []
 
     @classmethod
-    def scrutinize_run(cls, run_dir: str, target_plot: Optional[str] = None, log_callback=None) -> Dict[str, Any]:
+    def scrutinize_run(cls, run_dir: str, target_plot: Optional[str] = None, log_callback=None,
+                       target_flat: Optional[str] = None, target_door: Optional[str] = None) -> Dict[str, Any]:
         """
         Executes full legal scrutiny on a completed run directory.
+
+        ``target_plot`` / ``target_flat`` / ``target_door`` are user-supplied unit identity that
+        replaces what is harvested from the target deed. Every override is recorded in the report
+        (``target_property.unit_identity``) next to the deed's own value, and an override that
+        contradicts the deed is raised as a qualification, never applied silently.
         Reads Engine A deed extractions, the Engine B master EC ledger and Engine B's search
         coverage audit. Generates 06_title_scrutiny_report.json and 06_title_scrutiny_dossier.html.
         """
@@ -571,6 +577,10 @@ class TitleScrutinyEngine:
         target_fp["plot"] = harvested_plot
         if not target_fp["extent_sqft"]:
             target_fp["extent_sqft"] = target_extent_sqft
+        unit_identity = cls._apply_unit_overrides(
+            target_fp, target_flat=target_flat, target_door=target_door)
+        if unit_identity["overrides_contradicting_deed"]:
+            log("  [!] " + "; ".join(unit_identity["overrides_contradicting_deed"]))
 
         log(f"  + Target Deed: {target_doc_id} | Plot: {harvested_plot or 'NOT_ON_RECORD'} | SF {target_survey_raw} | "
             f"Extent {target_extent_sqft:,.2f} sqft ({target_fp['extent_kind']}) | Class {target_fp['property_class']}")
@@ -722,6 +732,8 @@ class TitleScrutinyEngine:
         high_risk_reasons: List[str] = []
         conditions: List[str] = []
         requisitions: List[str] = []
+        for _c in unit_identity["overrides_contradicting_deed"]:
+            conditions.append(_c + "; confirm which unit is being scrutinised.")
         chain_continuity_steps = []
         step_rank = {"INTACT": 0, "INTACT_WITH_RELEASE": 0, "UNVERIFIED_LINK": 1,
                      ChainContinuityStatus.BRIDGED_WITH_POA: 2, ChainContinuityStatus.BRIDGED_WITH_LEGAL_HEIR: 2,
@@ -1609,6 +1621,7 @@ class TitleScrutinyEngine:
                 "target_property": {
                     "document_id": target_doc_id,
                     "canonical_plot": harvested_plot or "NOT_ON_RECORD",
+                    "unit_identity": unit_identity,
                     "survey_number": target_survey_raw,
                     "extent_sqft": target_extent_sqft,
                     "extent_kind": target_fp["extent_kind"],
@@ -1720,6 +1733,41 @@ class TitleScrutinyEngine:
     # ---------------------------------------------------------------------------------
     # HELPER ALGORITHMS
     # ---------------------------------------------------------------------------------
+
+    @classmethod
+    def _apply_unit_overrides(cls, target_fp: Dict[str, Any], *, target_flat: Optional[str],
+                              target_door: Optional[str]) -> Dict[str, Any]:
+        """Apply user-supplied flat / door identity to the target fingerprint (in place) and return
+        an audit block: value used, the deed's own value, and where each came from."""
+        deed_flat = str(target_fp.get("flat") or "")
+        deed_doors = list(target_fp.get("doors") or [])
+        flat_in = str(target_flat).strip() if target_flat not in (None, "") else ""
+        doors_in = sorted({d.strip() for d in re.split(r"[,;]", str(target_door or "")) if d.strip()})
+        contradictions: List[str] = []
+
+        if flat_in:
+            if deed_flat and deed_flat.upper() != flat_in.upper():
+                contradictions.append(
+                    f"User-supplied flat '{flat_in}' contradicts flat '{deed_flat}' on the target deed")
+            target_fp["flat"] = flat_in
+        if doors_in:
+            if deed_doors and not (set(d.upper() for d in deed_doors) & set(d.upper() for d in doors_in)):
+                contradictions.append(
+                    f"User-supplied door number(s) {doors_in} do not match door number(s) {deed_doors} on the target deed")
+            target_fp["doors"] = doors_in
+
+        def _src(used: Any, from_deed: Any, overridden: bool) -> str:
+            if overridden:
+                return "USER_OVERRIDE"
+            return "TARGET_DEED" if used else "NOT_ON_RECORD"
+
+        return {
+            "flat": {"used": target_fp.get("flat") or None, "from_deed": deed_flat or None,
+                     "source": _src(target_fp.get("flat"), deed_flat, bool(flat_in))},
+            "doors": {"used": list(target_fp.get("doors") or []), "from_deed": deed_doors,
+                      "source": _src(target_fp.get("doors"), deed_doors, bool(doors_in))},
+            "overrides_contradicting_deed": contradictions,
+        }
 
     @classmethod
     def _surface_display_anchors(cls, audit: Dict[str, Any], anchor_docs: List[str]) -> None:

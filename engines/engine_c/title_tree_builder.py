@@ -762,6 +762,77 @@ def _prov_text(p: Dict[str, Any]) -> str:
     return f"{p['source_pdf']}{pages}{serial}"
 
 
+_FLAG_LABELS = {
+    "CITED_NOT_ON_RECORD": "Cited, but the document is not in the evidence",
+    "DATE_NOT_ON_RECORD": "Date not on record",
+    "DATE_UNPARSEABLE": "Date could not be read (shown as written)",
+    "DATE_BEFORE_PREDECESSOR": "Dated before its predecessor (not corrected)",
+    "PARTIES_NOT_ON_RECORD": "Parties not on record",
+    "EXTENT_NOT_ON_RECORD": "Extent not on record",
+    "PROVENANCE_NOT_ON_RECORD": "Source page not on record",
+    "DISCHARGE_DOCUMENT_NOT_IN_EVIDENCE": "Discharge document not in the evidence",
+    FLAG_NO_DETERMINED_CHAIN_BASIS: "Shown without a determined chain basis",
+}
+
+
+_EXTENT_LABELS = {
+    "parent_deed": "Oldest parent deed",
+    "parent_extent_sqft": "Parent extent (sq.ft)",
+    "parent_extent_status": "Parent extent status",
+    "total_conveyed_sqft": "Total conveyed out of the parent (sq.ft)",
+    "remaining_sqft": "Remaining with the parent owner (sq.ft)",
+    "extent_relation_code": "Extent relation (whole chain)",
+    "ledger_status": "Extent ledger status",
+    "target_extent_relation_code": "Extent relation (target deed)",
+    "conveyance_documents": "Conveyance documents counted",
+}
+
+
+def _extent_value(v: Any) -> str:
+    if isinstance(v, list):
+        return ", ".join(_extent_value(x) for x in v)
+    if isinstance(v, bool):
+        return "yes" if v else "no"
+    if isinstance(v, float):
+        return f"{v:,.2f}"
+    s = str(v)
+    return s.replace("_", " ").lower() if s.isupper() and "_" in s else s
+
+
+def _human(code: Any) -> str:
+    return str(code or "").replace("_", " ").strip().lower()
+
+
+def _finding_sentence(f: Dict[str, Any]) -> str:
+    """One plain-language sentence for a node finding; every fact comes from the finding itself."""
+    kind = f.get("kind")
+    if kind == "ENCUMBRANCE_STATUS":
+        text = f"{_human(f.get('encumbrance_type') or 'encumbrance').capitalize()}: {_human(f.get('status'))}"
+        if f.get("lender"):
+            text += f". Lender: {', '.join(map(str, f['lender']))}"
+        if f.get("discharge_document_id"):
+            text += f". Discharged by {f['discharge_document_id']}"
+        return text
+    if kind == "ALTERATION":
+        return f"Change to the property recorded: {_human(f.get('type'))}"
+    if kind in ("CANCELLATION", "RECTIFICATION"):
+        verb = "Cancels" if kind == "CANCELLATION" else "Rectifies"
+        text = f"{verb} chain document(s): {', '.join(map(str, f.get('chain_documents') or [])) or 'none identified'}"
+        if f.get("referenced_documents"):
+            text += f" (refers to {', '.join(map(str, f['referenced_documents']))})"
+        return text
+    if kind == "POST_TARGET_EVENT":
+        text = f"Registered after the target deed: {_human(f.get('event_type'))}"
+        if f.get("scope"):
+            text += f" ({_human(f['scope'])})"
+        if f.get("executed_by_target_owner") is not None:
+            text += f". Executed by the target owner: {'yes' if f['executed_by_target_owner'] else 'no'}"
+        return text
+    bits = [f"{_human(k)}: {', '.join(map(str, v)) if isinstance(v, list) else v}"
+            for k, v in f.items() if v not in (None, "", [])]
+    return "; ".join(bits)
+
+
 def _render_node(n: Dict[str, Any]) -> str:
     cls = _ROLE_CLASS.get(n["role"], "neutral")
     date_txt = n["registration_date_raw"] if n["date_status"] != DATE_NOT_ON_RECORD else "Date not on record"
@@ -783,10 +854,10 @@ def _render_node(n: Dict[str, Any]) -> str:
     ])
     finds = []
     for f in n["findings"]:
-        bits = [f"{k.replace('_', ' ')}: {', '.join(map(str, v)) if isinstance(v, list) else v}"
-                for k, v in f.items() if v not in (None, "", [])]
-        finds.append(f"<span class='badge {'risk' if f.get('severity') in ('HIGH_RISK_DEFECT', 'HIGH') else 'warn'}'>{_E('; '.join(bits))}</span>")
-    flags = "".join(f"<span class='badge neutral'>{_E(fl.replace('_', ' ').title())}</span>" for fl in n["flags"])
+        finds.append(f"<span class='badge {'risk' if f.get('severity') in ('HIGH_RISK_DEFECT', 'HIGH') else 'warn'}'>"
+                     f"{_E(_finding_sentence(f))}</span>")
+    flags = "".join(f"<span class='badge neutral'>{_E(_FLAG_LABELS.get(fl, fl.replace('_', ' ').capitalize()))}</span>"
+                    for fl in n["flags"])
     extras = f"<div class='flags'>{''.join(finds)}{flags}</div>" if (finds or flags) else ""
     return f"<div class='card {cls}'>{head}{meta}<dl class='kv'>{rows}</dl>{extras}</div>"
 
@@ -845,7 +916,7 @@ def render_title_tree_html(tree: Dict[str, Any]) -> str:
     ext = tree.get("extent_context")
     ext_html = ""
     if ext:
-        rows = "".join(f"<tr><th>{_E(k.replace('_', ' '))}</th><td>{_E(', '.join(map(str, v)) if isinstance(v, list) else str(v))}</td></tr>"
+        rows = "".join(f"<tr><th>{_E(_EXTENT_LABELS.get(k, k.replace('_', ' ').capitalize()))}</th><td>{_E(_extent_value(v))}</td></tr>"
                        for k, v in ext.items() if v not in (None, "", []))
         ext_html = f"<div class='panel'><h2>Land area check against the oldest parent deed</h2><table>{rows}</table></div>"
 

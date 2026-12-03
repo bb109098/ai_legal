@@ -770,6 +770,10 @@ def write_final_output(
 
     windows = _collect_windows(plan, ledger)
     remains = _what_remains(windows)
+    if not windows:
+        remains.append(
+            "No EC search windows are recorded in this run's query plan, so per-window coverage could not be "
+            "reconciled; coverage cannot be shown COMPLETE from this folder.")
     complete = _coverage_complete(windows)
     coverage = "COMPLETE" if complete else "INCOMPLETE"
     recall = _known_deed_recall(run_dir, plan, ledger, windows)

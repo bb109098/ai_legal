@@ -73,6 +73,64 @@ from pdf_deterministic_extractor import PDFDeterministicExtractor
 from ec_portal_client import ECPortalClient
 from ec_engine_orchestrator import ECEngineOrchestrator
 from title_scrutiny_engine import TitleScrutinyEngine, TitleRiskStatus, MortgageStatus
+from scrutiny_bundle import publish_scrutiny_bundle
+from analyze_only import run_analyze_only, parse_ec_window
+
+
+def _print_bundle_status(bundle):
+    """One block telling the user whether the base-tier bundle is complete, and where it is."""
+    manifest = bundle.get("manifest") or {}
+    print("\n" + "-" * 80)
+    print(f"Base-tier bundle: {'COMPLETE' if manifest.get('complete') else 'INCOMPLETE'}  ->  {bundle.get('output_dir')}")
+    print(f"  Title tree self-check : {'PASSED' if manifest.get('title_tree_verification_passed') else 'NOT PASSED'}")
+    anchors = manifest.get("records_displayed_without_chain_basis") or {}
+    print(f"  Records shown without a determined chain basis: {anchors.get('count', 'n/a')}")
+    for m in manifest.get("missing_files") or []:
+        print(f"  missing: {m}")
+    for p in manifest.get("problems") or []:
+        print(f"  problem: {p}")
+    print("-" * 80)
+
+
+def _print_summary_and_launch(scrutiny_report, run_folder, no_browser):
+    """Terminal executive summary and optional browser launch of the dossier."""
+    audit = scrutiny_report["title_scrutiny_audit"]
+    target_info = audit["target_property"]
+    overall_opinion = audit["overall_title_risk"]
+    active_mortgages = audit.get("active_encumbrances", [])
+    reconciled = audit.get("reconciliation_summary", {})
+
+    print("\n" + "=" * 80)
+    print("LEGAL TITLE SCRUTINY EXECUTIVE SUMMARY")
+    print("=" * 80)
+    print(f"Target Property : Doc {target_info['document_id']} | Plot No. {target_info['canonical_plot']} | SF {target_info['survey_number']} ({target_info['extent_sqft']} sqft)")
+    print(f"Ownership Chain : {audit['chain_continuity_status']}")
+    print(f"EC Coverage     : {audit.get('coverage_assessment', {}).get('coverage_verdict', 'UNKNOWN')} (Engine B: {audit.get('coverage_assessment', {}).get('engine_b_audit_status', 'NOT_REPORTED')})")
+    print(f"Final Title Risk: {overall_opinion}")
+    print(f"Title Opinion   : {audit['legal_opinion_summary']}")
+    print("-" * 80)
+    print(f"Active Mortgages: {len(active_mortgages)}")
+    for m in active_mortgages:
+        print(f"  🚨 Doc {m['mortgage_document_id']} ({', '.join(m.get('lender', []))}) -> {m['status']}")
+        for req in m.get("mandatory_requisitions", []):
+            print(f"     - {req}")
+    print("-" * 80)
+    print(f"Audit Ledger    : {reconciled.get('total_transactions_scanned')} Total Scanned Transactions")
+    print(f"  + Tier 1 (Target Property Ledger) : {reconciled.get('tier1_target_transactions_count')} Deeds")
+    print(f"  + Tier 2 (Layout / Neighbor)      : {reconciled.get('tier2_layout_neighbor_count')} Records (0 False Alarms)")
+    print("-" * 80)
+    print(f"Report JSON     : {os.path.join(run_folder, '06_title_scrutiny_report.json')}")
+    dossier_html = os.path.join(run_folder, "06_title_scrutiny_dossier.html")
+    print(f"HTML Dossier    : {dossier_html}")
+    print("=" * 80)
+
+    # Auto-launch interactive HTML dossier in default browser
+    if not no_browser and os.path.exists(dossier_html):
+        print("\n[*] Launching Interactive Title Scrutiny Dossier in browser...")
+        try:
+            webbrowser.open(f"file:///{os.path.abspath(dossier_html)}")
+        except Exception as e_br:
+            print(f"[!] Notice launching browser: {e_br}")
 
 
 def main():
@@ -122,8 +180,20 @@ Example:
                         help="Existing run folder to resume: reuses Engine A output and EC windows already verified in ec_query_plan.json")
     parser.add_argument("--final-output-only", action="store_true",
                         help="Offline only: write <run>/FINAL_OUTPUT/ from existing files (requires --resume_run). No portal calls.")
+    parser.add_argument("--analyze-only", "--analyze_only", dest="analyze_only", action="store_true",
+                        help="Offline only: skip Engines A and B, run Engine C on an existing run folder (requires --resume_run) "
+                             "and write the base-tier bundle to <run>/FINAL_OUTPUT/. Network access is blocked for the whole call.")
+    parser.add_argument("--flat", default=None,
+                        help="Target flat / apartment number. Overrides the value harvested from the target deed; "
+                             "an override that contradicts the deed is recorded as a condition in the report.")
+    parser.add_argument("--door", default=None,
+                        help="Target door number(s), comma separated. Overrides the value harvested from the target deed; "
+                             "an override that contradicts the deed is recorded as a condition in the report.")
+    parser.add_argument("--ec-window", dest="ec_windows", action="append", default=[],
+                        help="With --analyze-only: ingest an already-downloaded EC PDF first, as "
+                             "'path|DD-Mon-YYYY|DD-Mon-YYYY|PORTAL_COUNT' (repeatable). No portal calls.")
 
-    if "--final-output-only" in sys.argv:
+    if "--final-output-only" in sys.argv or "--analyze-only" in sys.argv or "--analyze_only" in sys.argv:
         for action in parser._actions:
             if action.dest in ("doc", "year", "sro"):
                 action.required = False
@@ -134,6 +204,10 @@ Example:
     if getattr(args, "doc_route", None):
         os.environ["AI_LEGAL_DOC_ROUTE"] = args.doc_route
 
+
+    if getattr(args, "final_output_only", False) and getattr(args, "analyze_only", False):
+        print("[!] --analyze-only and --final-output-only cannot be combined.")
+        sys.exit(2)
 
     if getattr(args, "final_output_only", False):
         if not args.resume_run:
@@ -148,6 +222,45 @@ Example:
         result = write_final_output(run_folder, log_callback=print)
         print(f"[✓] {result.get('headline', '')}")
         sys.exit(0 if result.get("success") else 1)
+
+    if getattr(args, "analyze_only", False):
+        if not args.resume_run:
+            print("[!] --analyze-only requires --resume_run <existing run folder>. No portal calls.")
+            sys.exit(2)
+        try:
+            ec_windows = [parse_ec_window(w) for w in args.ec_windows]
+        except ValueError as e_win:
+            print(f"[!] --ec-window: {e_win}")
+            sys.exit(2)
+        run_folder = os.path.abspath(args.resume_run)
+        if not os.path.isdir(run_folder):
+            print(f"[!] --resume_run folder not found: {run_folder}")
+            sys.exit(1)
+        print("[OFFLINE] Analysing existing run (Engine C + bundle). Network access is blocked.")
+        try:
+            outcome = run_analyze_only(
+                run_folder,
+                plot=str(args.plot).strip() if args.plot else None,
+                flat=args.flat,
+                door=args.door,
+                ec_windows=ec_windows,
+                sro_name=str(args.sro or "").strip(),
+                log_callback=print,
+            )
+        except FileNotFoundError as e_fnf:
+            print(f"[!] Cannot analyse this run: {e_fnf}")
+            sys.exit(1)
+        _print_summary_and_launch(outcome["report"], run_folder, args.no_browser)
+        _print_bundle_status(outcome["bundle"])
+        if outcome["network_attempts_blocked"]:
+            print(f"[!] {len(outcome['network_attempts_blocked'])} network attempt(s) were blocked during analysis: "
+                  f"{sorted(set(outcome['network_attempts_blocked']))}")
+            sys.exit(3)
+        sys.exit(0 if outcome["bundle"].get("success") else 1)
+
+    if args.ec_windows:
+        print("[!] --ec-window is only valid with --analyze-only.")
+        sys.exit(2)
 
 
     doc_no = str(args.doc).strip()
@@ -325,49 +438,17 @@ Example:
     scrutiny_report = TitleScrutinyEngine.scrutinize_run(
         run_dir=run_folder,
         target_plot=plot_no,
-        log_callback=print
+        log_callback=print,
+        target_flat=args.flat,
+        target_door=args.door,
     )
 
     # =========================================================================
-    # STEP 4: TERMINAL SUMMARY & AUTO-LAUNCH
+    # STEP 4: BASE-TIER BUNDLE, TERMINAL SUMMARY & AUTO-LAUNCH
     # =========================================================================
-    audit = scrutiny_report["title_scrutiny_audit"]
-    target_info = audit["target_property"]
-    overall_opinion = audit["overall_title_risk"]
-    active_mortgages = audit.get("active_encumbrances", [])
-    reconciled = audit.get("reconciliation_summary", {})
-
-    print("\n" + "=" * 80)
-    print("LEGAL TITLE SCRUTINY EXECUTIVE SUMMARY")
-    print("=" * 80)
-    print(f"Target Property : Doc {target_info['document_id']} | Plot No. {target_info['canonical_plot']} | SF {target_info['survey_number']} ({target_info['extent_sqft']} sqft)")
-    print(f"Ownership Chain : {audit['chain_continuity_status']}")
-    print(f"EC Coverage     : {audit.get('coverage_assessment', {}).get('coverage_verdict', 'UNKNOWN')} (Engine B: {audit.get('coverage_assessment', {}).get('engine_b_audit_status', 'NOT_REPORTED')})")
-    print(f"Final Title Risk: {overall_opinion}")
-    print(f"Title Opinion   : {audit['legal_opinion_summary']}")
-    print("-" * 80)
-    print(f"Active Mortgages: {len(active_mortgages)}")
-    for m in active_mortgages:
-        print(f"  🚨 Doc {m['mortgage_document_id']} ({', '.join(m.get('lender', []))}) -> {m['status']}")
-        for req in m.get("mandatory_requisitions", []):
-            print(f"     - {req}")
-    print("-" * 80)
-    print(f"Audit Ledger    : {reconciled.get('total_transactions_scanned')} Total Scanned Transactions")
-    print(f"  + Tier 1 (Target Property Ledger) : {reconciled.get('tier1_target_transactions_count')} Deeds")
-    print(f"  + Tier 2 (Layout / Neighbor)      : {reconciled.get('tier2_layout_neighbor_count')} Records (0 False Alarms)")
-    print("-" * 80)
-    print(f"Report JSON     : {os.path.join(run_folder, '06_title_scrutiny_report.json')}")
-    dossier_html = os.path.join(run_folder, "06_title_scrutiny_dossier.html")
-    print(f"HTML Dossier    : {dossier_html}")
-    print("=" * 80)
-
-    # Auto-launch interactive HTML dossier in default browser
-    if not args.no_browser and os.path.exists(dossier_html):
-        print("\n[*] Launching Interactive Title Scrutiny Dossier in browser...")
-        try:
-            webbrowser.open(f"file:///{os.path.abspath(dossier_html)}")
-        except Exception as e_br:
-            print(f"[!] Notice launching browser: {e_br}")
+    bundle = publish_scrutiny_bundle(run_folder, log_callback=print)
+    _print_summary_and_launch(scrutiny_report, run_folder, args.no_browser)
+    _print_bundle_status(bundle)
 
     print("\n>>> [SUCCESS] UNIFIED LEGAL TITLE SCRUTINY PIPELINE COMPLETED SUCCESSFULLY <<<")
 
