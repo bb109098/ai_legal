@@ -32,6 +32,7 @@ The pipeline runs with `AI_LEGAL_CAPTCHA_MODE=manual` and `AI_LEGAL_CAPTCHA_RELA
 ## Limits of this version
 
 - Engine A route: `--doc-route rest` is the default (Book 1 only; website fallback only when REST is unreachable or erroring, never on daily limit 1015). Force the old route with `AI_LEGAL_DOC_ROUTE=website`.
+- Engine B uses the office number from the official SRO list when the search plan has only the office name, then loads that office's village list over REST before searching. The search end date is checked first and is never today or a future day (the portal stops at yesterday). A period already under the record limit is one combined search; per-survey website searches happen only when that count is over the limit. `AI_LEGAL_EC_ROWS_FIRST=1` restores one search per survey.
 - Uploaded files are stored with the case (type and size checked) but are **not read or used** in the report yet.
 - The Patta / revenue-records engine is on hold and is not part of this report.
 - Daily portal budget is shown; the app stops a run when the portal's own daily limit is hit and says so in plain words.

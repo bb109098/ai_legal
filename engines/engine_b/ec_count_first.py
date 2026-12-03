@@ -616,6 +616,35 @@ class ECCountFirstRunner:
         """
         sig = query_signature(query.get("sro_name", ""), query.get("villages") or [], query.get("surveys") or [])
         qid = query.get("query_id") or f"UQ_{sig}"
+        try:
+            legal_start, legal_end, date_note = ECDateSplitter.clamp_search_period(
+                query.get("date_start") or "", query.get("date_end") or "")
+        except ValueError as exc:
+            self.user_log(f"DATE_CHECK  {qid}  {exc}. No portal search was made.")
+            self.log(f"      [!] {qid}: {exc}. No portal search was made.")
+            rec = {
+                "query_id": qid, "signature": sig, "sro_name": query.get("sro_name", ""),
+                "villages": list(query.get("villages") or []),
+                "surveys": [list(p) for p in (query.get("surveys") or [])],
+                "date_start": query.get("date_start") or "", "date_end": query.get("date_end") or "",
+                "threshold": self.threshold, "windows": [], "split_tree": [],
+                "warnings": [{"type": "DATE_OUT_OF_RANGE", "reason": str(exc)}],
+                "status": "INCOMPLETE", "stats": {"searches_used_total": self.searches_used, "final_windows": 0},
+            }
+            rec["windows"].append({
+                "date_start": query.get("date_start") or "", "date_end": query.get("date_end") or "",
+                "status": FAILED, "reason": str(exc), "search_count": None,
+            })
+            self.plan["queries"][sig] = rec
+            self._save()
+            return rec
+        if date_note:
+            self.user_log(
+                f"DATE_CHECK  {qid}  {date_note}. Searching {legal_start} .. {legal_end} "
+                f"(the illegal date was not sent to the portal)."
+            )
+            self.log(f"      [i] {qid}: {date_note}. Searching {legal_start} .. {legal_end}.")
+            query = dict(query, date_start=legal_start, date_end=legal_end)
         prev = self.plan["queries"].get(sig) or {}
         prev_sk = self._surveys_key(prev.get("surveys"))
         done = {(w["date_start"], w["date_end"],

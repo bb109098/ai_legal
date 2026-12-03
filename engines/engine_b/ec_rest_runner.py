@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 from engines.engine_b.ec_rest_footer import FooterCountError, parse_entry_count_from_pdf
 from engines.engine_b.ec_rest_http import (
     KIND_DAILY_LIMIT,
+    KIND_DOC_LIST,
     KIND_EMPTY_200,
     KIND_ERROR,
     KIND_NIL,
@@ -97,13 +98,34 @@ def cap_end_date(date_end: str, *, today: Optional[date] = None) -> str:
 
 
 def sro_id_from_plan(union: Mapping[str, Any], envelope: Optional[Mapping[str, Any]] = None) -> str:
+    """Office number for a union query.
+
+    The planner often stores only the office name. The number is taken from the
+    query, the harvested envelope, or the official SRO master (exact name).
+    A name that is not on that list stays blank; it is never guessed.
+    """
     for key in ("sro_id", "sroId"):
         if union.get(key):
             return split_sro_id(str(union[key]))
+    for meta in union.get("sro_meta") or []:
+        if isinstance(meta, dict) and meta.get("sro_id"):
+            return split_sro_id(str(meta["sro_id"]))
     envelope = envelope or {}
     search = envelope.get("search_sro") or {}
     if search.get("sro_id"):
         return split_sro_id(str(search["sro_id"]))
+    wanted = str(union.get("sro_name") or search.get("sro_name") or "").strip().lower()
+    for era in envelope.get("sros_by_era") or []:
+        if not isinstance(era, dict) or not era.get("sro_id"):
+            continue
+        if not wanted or str(era.get("sro_name") or "").strip().lower() == wanted:
+            return split_sro_id(str(era["sro_id"]))
+    name = str(union.get("sro_name") or search.get("sro_name") or "").strip()
+    if name:
+        from sro_availability import official_sro_id
+        found = official_sro_id(name)
+        if found:
+            return split_sro_id(found)
     return ""
 
 
@@ -294,6 +316,24 @@ def run_rest_union_queries(
         return summary
 
 
+def _load_village_ids(client: RestEcClient, sro_id: str, log: Optional[LogFn]) -> Dict[str, str]:
+    """Official village list for one office. One REST call, no captcha."""
+    _safe_log(log, "      [*] REST loadVillage for office %s, before the encumbrance search" % sro_id)
+    resp = client.load_village({"sroId": split_sro_id(sro_id), "langId": 1})
+    if resp.kind == KIND_DAILY_LIMIT:
+        raise RestDailyLimit("official REST daily search limit during loadVillage")
+    if resp.kind != KIND_DOC_LIST:
+        raise RestFallback(REASON_UNREACHABLE, resp.message or "loadVillage did not return the village list")
+    ids: Dict[str, str] = {}
+    for item in resp.doc_list or ():
+        text = str(item.get("optionText") or item.get("villageName") or "").strip()
+        value = str(item.get("optionValue") or item.get("surVillageId") or "").strip()
+        if text and value and text not in ids:
+            ids[text] = value
+    _safe_log(log, "      [+] REST loadVillage returned %s village(s)" % len(ids))
+    return ids
+
+
 def _run_one_union(
     union: Mapping[str, Any],
     *,
@@ -310,8 +350,16 @@ def _run_one_union(
     sro_id = sro_id_from_plan(union, envelope)
     if not sro_id:
         raise RestFallback(REASON_REPEATED_ERROR, "union query %s has no sro_id" % qid)
+    if not (union.get("sro_id") or union.get("sroId")):
+        _safe_log(log, "      [i] %s: office number %s for '%s' (the search plan had the name only)"
+                  % (qid, sro_id, sro_name))
 
-    units, skipped = official_village_units(union, village_ids)
+    ids = dict(village_ids or {})
+    units, skipped = official_village_units(union, ids)
+    if not units:
+        loaded = _load_village_ids(client, sro_id, log)
+        ids.update(loaded)
+        units, skipped = official_village_units(union, ids)
     rec: Dict[str, Any] = {
         "query_id": qid,
         "sro_name": sro_name,
@@ -327,13 +375,27 @@ def _run_one_union(
     if skipped:
         _safe_log(log, "      [i] %s: skipped village spellings not in REST loadVillage: %s" % (qid, ", ".join(skipped)))
     if not units:
-        rec["status"] = STATUS_FAILED
-        rec["reason"] = REASON_NO_UNITS
-        _safe_log(log, "      [!] %s: no official REST village IDs resolved; not inventing labels" % qid)
-        return rec
+        raise RestFallback(
+            REASON_NO_UNITS,
+            "%s: no official REST village matched %s; not inventing a village"
+            % (qid, ", ".join(skipped) or "(none)"),
+        )
 
-    date_start = str(union.get("date_start") or "01-Jan-1975")
-    date_end = cap_end_date(str(union.get("date_end") or format_rest_date(yesterday_ist(today))), today=today)
+    from ec_date_splitter import ECDateSplitter
+    try:
+        date_start, date_end, date_note = ECDateSplitter.clamp_search_period(
+            str(union.get("date_start") or "01-Jan-1975"),
+            str(union.get("date_end") or format_rest_date(yesterday_ist(today))),
+            today=today,
+        )
+    except ValueError as exc:
+        rec["status"] = STATUS_FAILED
+        rec["reason"] = "DATE_OUT_OF_RANGE"
+        _safe_log(log, "      [!] %s: %s. No portal call was made." % (qid, exc))
+        return rec
+    if date_note:
+        _safe_log(log, "      [i] %s: date check before the portal call — %s. Searching %s to %s."
+                  % (qid, date_note, date_start, date_end))
     beans = iter_beans(units)
     _safe_log(
         log,

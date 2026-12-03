@@ -130,10 +130,12 @@ def print_scope() -> str:
 
 
 def rows_first() -> bool:
-    """With print_scope=full_period and >1 survey rows: count per row first, skip the
-    full-range (usually over-cap) count so the first search of the day is never an
-    over-cap search. Set AI_LEGAL_EC_ROWS_FIRST=0 to count the combined query first."""
-    return (os.environ.get("AI_LEGAL_EC_ROWS_FIRST") or "1").strip().lower() not in ("0", "false", "no", "off")
+    """Default off. One combined count is made first, so a period already within
+    the record limit is printed once instead of asking for a captcha per survey.
+    Per-survey searches happen only when that count is over the limit.
+    Set AI_LEGAL_EC_ROWS_FIRST=1 to count each survey row first and never make
+    an over-cap search."""
+    return (os.environ.get("AI_LEGAL_EC_ROWS_FIRST") or "0").strip().lower() in ("1", "true", "yes", "on")
 
 # REST EC path (official-app JSON under /portal/rest/). The website path keeps
 # EC_OVERFLOW_THRESHOLD = 190. These values do not change website behaviour

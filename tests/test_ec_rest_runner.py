@@ -14,6 +14,7 @@ from engines.engine_b.ec_constants import EC_ROUTE_REST, EC_ROUTE_WEBSITE, norma
 from engines.engine_b.ec_rest_http import RestEcClient
 from engines.engine_b.ec_rest_runner import (
     REASON_DAILY_LIMIT,
+    REASON_REPEATED_ERROR,
     REASON_UNREACHABLE,
     STATUS_FAILED,
     STATUS_FALLBACK,
@@ -21,6 +22,7 @@ from engines.engine_b.ec_rest_runner import (
     official_village_units,
     rest_stage_allowed,
     run_rest_union_queries,
+    sro_id_from_plan,
 )
 
 FIXTURE_PDF = Path(__file__).resolve().parent / "fixtures" / "ec_rest" / "footer_count_42.pdf"
@@ -147,6 +149,57 @@ def test_daily_limit_does_not_fallback(tmp_path):
     )
     assert summary["status"] == STATUS_FAILED
     assert summary["reason"] == REASON_DAILY_LIMIT
+
+
+def test_office_name_resolves_from_the_official_list_and_villages_load_before_search(tmp_path):
+    calls = []
+
+    def transport(url, body, headers):
+        calls.append((url, dict(body)))
+        if url.endswith("loadVillage"):
+            payload = [{"optionText": "K-Abishekapuram", "optionValue": "17908"}]
+            return 200, {"Content-Type": "application/json"}, json.dumps(payload).encode()
+        return 200, {"Content-Type": "application/json"}, _pdf_json()
+
+    union = {
+        "query_id": "UQ_01_Trichy_Joint_1",
+        "sro_name": "Trichy Joint 1",
+        "deed_villages": ["K-Abishekapuram"],
+        "village_meta": [{"village": "K-Abishekapuram", "portal_option": "K-Abishekapuram"}],
+        "surveys": [["173", "2"]],
+        "date_start": "01-Jan-1975",
+        "date_end": "04-Dec-2026",
+    }
+    assert sro_id_from_plan(union) == "20445"
+    client = RestEcClient(device_uuid="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", transport=transport)
+    summary = run_rest_union_queries(
+        [union], downloads_dir=str(tmp_path), client=client, village_ids={},
+        log=lambda m: None, today=date(2026, 12, 4),
+    )
+    assert summary["status"] == STATUS_OK
+    assert calls[0][0].endswith("loadVillage") and calls[0][1]["sroId"] == "20445"
+    assert calls[1][1]["ecPeriodEndDate"] == "03-Dec-2026"
+    assert calls[1][1]["sroId"] == "20445"
+
+
+def test_unknown_office_name_does_not_call_the_portal(tmp_path):
+    calls = []
+
+    def transport(url, body, headers):
+        calls.append(url)
+        raise AssertionError("must not call the portal for an unknown office")
+
+    union = dict(UNION)
+    union.pop("sro_id")
+    union["sro_name"] = "Not A Real Office"
+    client = RestEcClient(device_uuid="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", transport=transport)
+    summary = run_rest_union_queries(
+        [union], downloads_dir=str(tmp_path), client=client, village_ids=VILLAGE_IDS,
+        today=date(2026, 12, 4),
+    )
+    assert summary["status"] == STATUS_FALLBACK
+    assert summary["reason"] == REASON_REPEATED_ERROR
+    assert calls == []
 
 
 def test_normalize_ec_route_defaults_to_rest(monkeypatch):

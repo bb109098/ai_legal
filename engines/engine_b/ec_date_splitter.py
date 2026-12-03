@@ -36,6 +36,45 @@ class ECDateSplitter:
         return dt.strftime(cls.DATE_FORMAT)
 
     @classmethod
+    def clamp_search_period(cls, start_date_str: str, end_date_str: str, today=None):
+        """Check a search period before any portal call.
+
+        The encumbrance search cannot end today or in the future: the last
+        allowed day is yesterday in Asia/Calcutta. The start cannot be before
+        01-Jan-1975. Returns ``(start, end, note)``. ``note`` is empty when the
+        dates were already legal. Raises ``ValueError`` when the range is empty
+        after the check, so the caller does not spend a request on it.
+        """
+        start = cls.parse_date(start_date_str)
+        end = cls.parse_date(end_date_str)
+        floor = cls.parse_date(cls.SYSTEM_START_DATE)
+        if today is None:
+            try:
+                from zoneinfo import ZoneInfo
+                today = datetime.now(ZoneInfo("Asia/Calcutta")).date()
+            except Exception:
+                today = datetime.now().date()
+        if isinstance(today, datetime):
+            today = today.date()
+        cap = datetime(today.year, today.month, today.day) - timedelta(days=1)
+        notes = []
+        if start < floor:
+            notes.append("start %s is before %s" % (cls.format_date(start), cls.SYSTEM_START_DATE))
+            start = floor
+        if end > cap:
+            notes.append(
+                "end %s is today or later; the portal encumbrance search stops at %s"
+                % (cls.format_date(end), cls.format_date(cap))
+            )
+            end = cap
+        if start > end:
+            raise ValueError(
+                "Search period %s .. %s is empty after the date check (portal end is %s)"
+                % (cls.format_date(start), cls.format_date(end), cls.format_date(cap))
+            )
+        return cls.format_date(start), cls.format_date(end), "; ".join(notes)
+
+    @classmethod
     def split_proportional(
         cls,
         start_date_str: str,

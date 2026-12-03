@@ -103,9 +103,35 @@ def test_default_scope_is_full_period_and_env_switch(monkeypatch):
     monkeypatch.setenv("AI_LEGAL_EC_PRINT_SCOPE", "window")
     assert K.print_scope() == K.PRINT_SCOPE_WINDOW
     monkeypatch.delenv("AI_LEGAL_EC_ROWS_FIRST", raising=False)
-    assert K.rows_first() is True
-    monkeypatch.setenv("AI_LEGAL_EC_ROWS_FIRST", "0")
     assert K.rows_first() is False
+    monkeypatch.setenv("AI_LEGAL_EC_ROWS_FIRST", "1")
+    assert K.rows_first() is True
+
+
+def test_search_end_date_is_checked_before_any_portal_call(tmp_path):
+    from datetime import datetime, timedelta
+    try:
+        from zoneinfo import ZoneInfo
+        today = datetime.now(ZoneInfo("Asia/Calcutta")).date()
+    except Exception:
+        today = datetime.now().date()
+    yesterday = (today - timedelta(days=1)).strftime("%d-%b-%Y")
+    illegal = today.strftime("%d-%b-%Y")
+    seen = []
+
+    def fn(start, end, out_pdf_path="", print_attempts=0, count_only=True, **kw):
+        seen.append((start, end))
+        return {"success": True, "count_only": True, "portal_record_count": 4, "count_field_present": True,
+                "pdf_status": "COUNT_ONLY"}
+
+    r = ECCountFirstRunner(search_fn=fn, threshold=190, plan_path=str(tmp_path / CF.PLAN_FILENAME),
+                           pdf_dir=str(tmp_path), log_callback=lambda m: None, user_log=lambda m: None,
+                           print_scope_mode=K.PRINT_SCOPE_FULL_PERIOD)
+    rec = r.run_query({"query_id": "UQ", "sro_name": "Trichy Joint 1", "villages": ["Ward"],
+                       "surveys": [list(ROW_A)], "date_start": "01-Jan-1975", "date_end": illegal})
+    assert seen and all(end == yesterday for _start, end in seen)
+    assert rec["date_end"] == yesterday
+    assert illegal not in [end for _start, end in seen]
 
 
 def test_cap_is_not_raised():
@@ -114,7 +140,7 @@ def test_cap_is_not_raised():
 
 def test_rows_first_never_makes_an_overcap_search_and_prints_each_row_full_period(tmp_path):
     portal = _portal()
-    rec = _runner(tmp_path, portal).run_query(Q([ROW_A, ROW_B]))
+    rec = _runner(tmp_path, portal, rows_first_mode=True).run_query(Q([ROW_A, ROW_B]))
     assert rec["status"] == "COMPLETE"
     # no search ever covered both rows, none was over the cap, none was a date sub-window
     assert all(len(c[2]) == 1 for c in portal.calls)
@@ -141,14 +167,14 @@ def test_combined_first_then_row_split_when_rows_first_off(tmp_path):
 
 def test_every_print_is_one_row_subset_in_its_own_download_call(tmp_path):
     portal = _portal()
-    _runner(tmp_path, portal).run_query(Q([ROW_A, ROW_B]))
+    _runner(tmp_path, portal, rows_first_mode=True).run_query(Q([ROW_A, ROW_B]))
     prints = list(portal.printed.values())
     assert len(prints) == 2 and {p[2] for p in prints} == {(tuple(ROW_A),), (tuple(ROW_B),)}
 
 
 def test_single_row_over_cap_is_a_visible_hole_not_a_date_split(tmp_path):
     portal = FullPeriodPortal({tuple(ROW_A): _dates(260), tuple(ROW_B): _dates(10)})
-    rec = _runner(tmp_path, portal).run_query(Q([ROW_A, ROW_B]))
+    rec = _runner(tmp_path, portal, rows_first_mode=True).run_query(Q([ROW_A, ROW_B]))
     holes = [w for w in rec["windows"] if w["status"] == CF.OVERFLOW_AT_MIN_SPAN]
     assert len(holes) == 1 and holes[0]["search_count"] == 260 and "full period" in holes[0]["reason"]
     assert all((c[0], c[1]) == (START, END) for c in portal.calls)   # no date probes were burned
@@ -187,7 +213,7 @@ def test_survey_kwarg_only_passed_for_a_strict_subset(tmp_path):
 
 def test_resume_keeps_each_row_leaf_separate(tmp_path):
     portal = _portal()
-    first = _runner(tmp_path, portal).run_query(Q([ROW_A, ROW_B]))
+    first = _runner(tmp_path, portal, rows_first_mode=True).run_query(Q([ROW_A, ROW_B]))
     assert first["status"] == "COMPLETE"
     # Second run: same plan. Row leaves share the same dates; neither may stand in for the other.
     portal2 = _portal()
@@ -195,7 +221,7 @@ def test_resume_keeps_each_row_leaf_separate(tmp_path):
     stored = next(iter(plan["queries"].values()))
     stored["windows"][-1]["status"] = CF.PORTAL_ERROR     # one row needs re-downloading
     json.dump(plan, open(tmp_path / CF.PLAN_FILENAME, "w", encoding="utf-8"))
-    second = _runner(tmp_path, portal2).run_query(Q([ROW_A, ROW_B]))
+    second = _runner(tmp_path, portal2, rows_first_mode=True).run_query(Q([ROW_A, ROW_B]))
     redone_rows = {c[2] for c in portal2.calls}
     assert len(redone_rows) == 1 and len(next(iter(redone_rows))) == 1
     assert len(second["windows"]) == 2
