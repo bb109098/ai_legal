@@ -92,6 +92,8 @@ def create_app(data_dir: Optional[Path] = None, saved_run_dirs: Optional[List[Pa
             return JSONResponse({"detail": "Missing UI header."}, status_code=403)
         resp = await call_next(request)
         resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        if request.url.path == "/" or request.url.path.startswith("/static/"):
+            resp.headers.setdefault("Cache-Control", "no-cache")
         resp.headers.setdefault("Referrer-Policy", "no-referrer")
         return resp
 
@@ -203,9 +205,12 @@ def create_app(data_dir: Optional[Path] = None, saved_run_dirs: Optional[List[Pa
         return Response(p.read_bytes(), media_type="image/png", headers=NO_STORE)
 
     @app.post("/api/jobs/{job_id}/captcha")
-    def captcha_submit(job_id: str, code: str = Form("")):
+    def captcha_submit(job_id: str, code: str = Form(""), captcha_id: str = Form("")):
         _job(job_id)
-        if not runner.submit_captcha(job_id, code):
+        outcome = runner.submit_captcha(job_id, code, captcha_id)
+        if outcome == "stale":
+            raise HTTPException(409, "The security code image just changed. Please type the new one shown now.")
+        if outcome != "ok":
             raise HTTPException(400, "Please type the 4 to 8 letters and digits shown in the image.")
         return {"ok": True}
 

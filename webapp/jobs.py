@@ -201,6 +201,13 @@ class JobStore:
     def captcha_pending(self, job_id: str) -> bool:
         return (self.dir(job_id) / "relay" / "captcha_request.png").is_file()
 
+    def captcha_id(self, job_id: str) -> str:
+        try:
+            meta = json.loads((self.dir(job_id) / "relay" / "captcha_request.json").read_text(encoding="utf-8"))
+            return str(meta.get("id") or "")
+        except (OSError, ValueError):
+            return ""
+
     def public(self, job: Dict[str, Any]) -> Dict[str, Any]:
         status = job["status"]
         if status == "running" and self.captcha_pending(job["id"]):
@@ -214,6 +221,7 @@ class JobStore:
             "report_ready": bool(self.report_path(job)),
             "bundle_complete": job.get("bundle_complete"),
             "uploads": job.get("uploads", []),
+            "captcha_id": self.captcha_id(job["id"]) if status == "waiting_captcha" else "",
         }
 
     def add_uploads(self, job_id: str, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -404,19 +412,25 @@ class JobRunner:
         except OSError:
             return ""
 
-    def submit_captcha(self, job_id: str, code: str) -> bool:
+    def submit_captcha(self, job_id: str, code: str, request_id: str = "") -> str:
+        """Returns 'ok', 'invalid' (not a usable code / nothing pending) or 'stale' (the image changed)."""
         _ensure_engine_b_on_path()
         from ec_captcha import sanitize_captcha_text  # noqa: WPS433
         relay = self.store.dir(job_id) / "relay"
         meta = relay / "captcha_request.json"
         clean = sanitize_captcha_text(code)
         if not clean or not meta.is_file():
-            return False
-        req = json.loads(meta.read_text(encoding="utf-8"))
+            return "invalid"
+        try:
+            req = json.loads(meta.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return "invalid"
+        if request_id and request_id != req.get("id"):
+            return "stale"
         tmp = relay / "captcha_answer.json.tmp"
         tmp.write_text(json.dumps({"id": req["id"], "code": clean}), encoding="utf-8")
         os.replace(tmp, relay / "captcha_answer.json")
-        return True
+        return "ok"
 
     def prepare_saved(self, job: Dict[str, Any], src: Path) -> Path:
         dest = self.store.dir(job["id"]) / "run" / src.name

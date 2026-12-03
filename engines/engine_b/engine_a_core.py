@@ -180,6 +180,29 @@ class EngineACore:
 
         return schedules, sorted(survey_set), sorted(village_set)
 
+    _LAST_REST_CALL = 0.0
+
+    @staticmethod
+    def _env_float(name: str, default: float) -> float:
+        try:
+            raw = os.environ.get(name, "").strip()
+            return max(0.0, float(raw)) if raw else default
+        except ValueError:
+            return default
+
+    @classmethod
+    def _rest_cooldown(cls, log) -> None:
+        """Space out consecutive official-app REST document calls so a long lineage walk is not a burst."""
+        import random
+
+        gap = cls._env_float("AI_LEGAL_DOC_REST_COOLDOWN_S", 4.0)
+        jitter = cls._env_float("AI_LEGAL_DOC_REST_JITTER_S", 2.0)
+        target = gap + (random.uniform(0.0, jitter) if jitter else 0.0)
+        wait = target - (time.time() - cls._LAST_REST_CALL)
+        if wait > 0.05:
+            log(f"[*] Cooling {wait:.1f}s before the next portal REST call...")
+            time.sleep(wait)
+
     @classmethod
     def fetch_portal_document_rest(
         cls,
@@ -278,7 +301,32 @@ class EngineACore:
                 device_uuid = load_or_create_device_uuid()
                 client = RestEcClient(device_uuid=device_uuid)
 
-            resp = client.get_document(body)
+            retries = int(cls._env_float("AI_LEGAL_DOC_REST_RETRIES", 1))
+            retry_wait = cls._env_float("AI_LEGAL_DOC_REST_RETRY_WAIT_S", 10.0)
+            attempt = 0
+            while True:
+                cls._rest_cooldown(_log)
+                try:
+                    resp = client.get_document(body)
+                finally:
+                    cls._LAST_REST_CALL = time.time()
+                if resp.kind != KIND_UNREACHABLE or attempt >= retries:
+                    break
+                attempt += 1
+                _log(
+                    f"[!] Portal REST was unreachable (status={resp.status_code}); cooling {retry_wait:.0f}s "
+                    f"then retrying ({attempt}/{retries}) before any website fallback."
+                )
+                time.sleep(retry_wait)
+                if request_ledger is not None:
+                    try:
+                        request_ledger.record("rest_docwise_retry", f"{doc_str}/{year_str}")
+                    except Exception as exc:
+                        cls.mark_daily_limit()
+                        _log(f"[!] PORTAL_DAILY_LIMIT: device daily budget reached ({exc}).")
+                        result["error"] = "PORTAL_DAILY_LIMIT"
+                        result["daily_limit"] = True
+                        return result
         except Exception as exc:
             _log(f"[!] REST document-wise call failed: {exc}")
             result["error"] = f"REST_EXCEPTION: {exc}"

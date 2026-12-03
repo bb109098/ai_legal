@@ -168,16 +168,21 @@
     });
   }
 
-  var lastCaptcha = 0;
-  function showCaptcha(on) {
-    $('captchaCard').hidden = !on;
-    if (on) {
-      if (Date.now() - lastCaptcha > 4000 || !$('captchaImg').src) {
-        $('captchaImg').src = '/api/jobs/' + state.jobId + '/captcha?t=' + Date.now();
-        lastCaptcha = Date.now();
-        $('captchaCode').value = ''; $('captchaCode').focus();
-      }
-    } else { $('captchaImg').removeAttribute('src'); }
+  // The image is loaded once per portal request (identified by id) and the typed text is never
+  // cleared while the same image is on screen.
+  var cap = { id: null, shown: false, answered: null, ignoreUntil: 0 };
+  function hideCaptcha() {
+    $('captchaCard').hidden = true; cap.shown = false; cap.id = null; $('captchaImg').removeAttribute('src');
+  }
+  function showCaptcha(on, id) {
+    if (!on || Date.now() < cap.ignoreUntil || (id && id === cap.answered)) { hideCaptcha(); return; }
+    $('captchaCard').hidden = false;
+    var isNew = id ? id !== cap.id : !cap.shown;
+    if (isNew) {
+      cap.id = id || 'unknown'; cap.shown = true;
+      $('captchaImg').src = '/api/jobs/' + state.jobId + '/captcha?t=' + Date.now();
+      $('captchaCode').value = ''; $('captchaCode').focus();
+    }
   }
 
   function loadDevLog(boxId, preId) {
@@ -197,7 +202,7 @@
       $('pTitle').textContent = titleOf(j); $('pSub').textContent = j.sro_name || '';
       renderStepper(j);
       $('pMessage').textContent = j.status === 'waiting_captcha' ? 'Waiting for the security code.' : (j.message || '');
-      showCaptcha(j.status === 'waiting_captcha');
+      showCaptcha(j.status === 'waiting_captcha', j.captcha_id || '');
       loadDevLog('devLogBox', 'devLog');
       state.timer = setTimeout(poll, 1500);
     }).catch(function (err) {
@@ -242,10 +247,11 @@
     };
     $('captchaForm').addEventListener('submit', function (e) {
       e.preventDefault();
-      var fd = new FormData(); fd.append('code', $('captchaCode').value);
+      var sentId = cap.id && cap.id !== 'unknown' ? cap.id : '';
+      var fd = new FormData(); fd.append('code', $('captchaCode').value); fd.append('captcha_id', sentId);
       $('captchaError').hidden = true;
       api('/api/jobs/' + state.jobId + '/captcha', { method: 'POST', body: fd })
-        .then(function () { $('captchaCard').hidden = true; $('captchaImg').removeAttribute('src'); lastCaptcha = Date.now(); })
+        .then(function () { cap.answered = sentId || null; cap.ignoreUntil = Date.now() + 2500; hideCaptcha(); })
         .catch(function (err) { $('captchaError').textContent = err.message; $('captchaError').hidden = false; });
     });
     $('printBtn').onclick = function () { var w = $('reportFrame').contentWindow; w.focus(); w.print(); };

@@ -6,6 +6,10 @@ import os
 os.environ.setdefault("AI_LEGAL_EC_PRINT_BACKOFF_S", "0")
 os.environ.setdefault("AI_LEGAL_EC_JITTER_S", "0")
 os.environ.setdefault("AI_LEGAL_EC_SKIP_HEALTH", "1")
+# Tests must never wait for the REST document cooldown / retry pause.
+os.environ.setdefault("AI_LEGAL_DOC_REST_COOLDOWN_S", "0")
+os.environ.setdefault("AI_LEGAL_DOC_REST_JITTER_S", "0")
+os.environ.setdefault("AI_LEGAL_DOC_REST_RETRY_WAIT_S", "0")
 # Device window cache must not leak across tests (same SRO/village/survey fixtures).
 os.environ.setdefault("AI_LEGAL_EC_WINDOW_CACHE", "0")
 import sys

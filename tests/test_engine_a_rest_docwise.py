@@ -360,3 +360,80 @@ def test_engine_a_and_engine_b_core_copies_stay_in_sync():
     a = (root / "engines" / "engine_a" / "engine_a_core.py").read_bytes()
     b = (root / "engines" / "engine_b" / "engine_a_core.py").read_bytes()
     assert a == b
+
+
+def _pdf_transport(sequence):
+    raw_pdf = FIXTURE_PDF.read_bytes()
+    calls = []
+
+    def fake_transport(url, body, headers):
+        calls.append(body)
+        status = sequence[min(len(calls) - 1, len(sequence) - 1)]
+        if status == 200:
+            payload = {"base64String": base64.b64encode(raw_pdf).decode("ascii")}
+            return 200, {"Content-Type": OFFICIAL_CTYPE}, json.dumps(payload).encode("utf-8")
+        return status, {"Content-Type": "text/html"}, b"<html>error</html>"
+
+    return fake_transport, calls
+
+
+def test_rest_docwise_retries_once_after_cooling_when_portal_is_unreachable(tmp_path):
+    transport, calls = _pdf_transport([500, 200])
+    res = EngineACore.fetch_portal_document(
+        sro_id="20445:1", sro_name="Trichy Joint 1", doc_no="1579", year="2021",
+        run_folder=str(tmp_path), log_callback=lambda m: None, doc_route="rest",
+        rest_client=RestEcClient(device_uuid=FAKE_UUID, transport=transport), fallback_to_website=False,
+        pdf_extractor=lambda path: _fake_extracted_1579(),
+    )
+    assert res["success"] is True and len(calls) == 2
+
+
+def test_rest_docwise_retry_is_counted_on_the_daily_ledger_and_stops_at_the_limit(tmp_path):
+    transport, calls = _pdf_transport([500, 200])
+
+    class Ledger:
+        def __init__(self):
+            self.n = 0
+
+        def record(self, kind, label):
+            self.n += 1
+            if self.n > 1:
+                raise RuntimeError("budget exhausted")
+
+    res = EngineACore.fetch_portal_document(
+        sro_id="20445:1", sro_name="Trichy Joint 1", doc_no="1579", year="2021",
+        run_folder=str(tmp_path), log_callback=lambda m: None, doc_route="rest",
+        rest_client=RestEcClient(device_uuid=FAKE_UUID, transport=transport), request_ledger=Ledger(),
+    )
+    assert res["error"] == "PORTAL_DAILY_LIMIT" and len(calls) == 1
+    EngineACore.DAILY_LIMIT_HIT = False
+
+
+def test_rest_docwise_retry_can_be_switched_off(monkeypatch, tmp_path):
+    monkeypatch.setenv("AI_LEGAL_DOC_REST_RETRIES", "0")
+    transport, calls = _pdf_transport([500, 200])
+    res = EngineACore.fetch_portal_document(
+        sro_id="20445:1", sro_name="Trichy Joint 1", doc_no="1579", year="2021",
+        run_folder=str(tmp_path), log_callback=lambda m: None, doc_route="rest",
+        rest_client=RestEcClient(device_uuid=FAKE_UUID, transport=transport), fallback_to_website=False,
+    )
+    assert res["error"] == "REST_UNREACHABLE" and len(calls) == 1
+
+
+def test_rest_docwise_spaces_consecutive_calls_with_a_cooldown(monkeypatch, tmp_path):
+    import time as _time
+
+    monkeypatch.setenv("AI_LEGAL_DOC_REST_COOLDOWN_S", "5")
+    monkeypatch.setenv("AI_LEGAL_DOC_REST_JITTER_S", "0")
+    slept = []
+    monkeypatch.setattr(_time, "sleep", lambda s: slept.append(s))
+    monkeypatch.setattr(EngineACore, "_LAST_REST_CALL", _time.time())
+    transport, calls = _pdf_transport([200])
+    res = EngineACore.fetch_portal_document(
+        sro_id="20445:1", sro_name="Trichy Joint 1", doc_no="1579", year="2021",
+        run_folder=str(tmp_path), log_callback=lambda m: None, doc_route="rest",
+        rest_client=RestEcClient(device_uuid=FAKE_UUID, transport=transport),
+        pdf_extractor=lambda path: _fake_extracted_1579(),
+    )
+    assert res["success"] is True
+    assert slept and 4.0 < slept[0] <= 5.0

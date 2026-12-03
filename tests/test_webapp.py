@@ -179,10 +179,14 @@ def test_captcha_is_relayed_through_the_browser_api(env):
     r = _post_live(env, doc="4242")
     jid = r.json()["id"]
     j = _wait(env, jid, want=("waiting_captcha", "done", "failed"))
-    assert j["status"] == "waiting_captcha"
+    assert j["status"] == "waiting_captcha" and len(j["captcha_id"]) == 32
     assert env.get(f"/api/jobs/{jid}/captcha").content == b"\x89PNG-fake-image"
     assert env.post(f"/api/jobs/{jid}/captcha", data={"code": "!!"}, headers=H).status_code == 400
-    assert env.post(f"/api/jobs/{jid}/captcha", data={"code": "abcd1"}, headers=H).status_code == 200
+    stale = env.post(f"/api/jobs/{jid}/captcha", data={"code": "abcd1", "captcha_id": "0" * 32}, headers=H)
+    assert stale.status_code == 409 and "changed" in stale.json()["detail"]
+    assert env.get(f"/api/jobs/{jid}").json()["status"] == "waiting_captcha", "a stale answer must not be consumed"
+    ok = env.post(f"/api/jobs/{jid}/captcha", data={"code": "abcd1", "captcha_id": j["captcha_id"]}, headers=H)
+    assert ok.status_code == 200
     j = _wait(env, jid)
     assert j["status"] == "done"
     assert "CODE-OK" in env.get(f"/api/jobs/{jid}/report").text
