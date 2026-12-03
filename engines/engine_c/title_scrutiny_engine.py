@@ -571,7 +571,8 @@ class TitleScrutinyEngine:
         root_schedules = root_entry.get("schedules", [])
         primary_schedule = root_schedules[0] if root_schedules else {}
         target_extent_sqft = cls.normalize_extent_to_sqft(primary_schedule.get("extent"))
-        target_survey_raw = primary_schedule.get("survey_number", {}).get("raw", "")
+        target_survey_raw, _target_survey_status = T.clean_survey_raw(
+            (primary_schedule.get("survey_number") or {}).get("raw", ""))
         target_boundaries = primary_schedule.get("boundaries", {})
         target_fp = T.fingerprint(root_entry)
         target_fp["plot"] = harvested_plot
@@ -734,6 +735,8 @@ class TitleScrutinyEngine:
         requisitions: List[str] = []
         for _c in unit_identity["overrides_contradicting_deed"]:
             conditions.append(_c + "; confirm which unit is being scrutinised.")
+        extraction_integrity = cls._survey_label_integrity(tx_lookup, target_fp, target_doc_id)
+        cls._apply_survey_label_integrity(extraction_integrity, conditions, requisitions)
         chain_continuity_steps = []
         step_rank = {"INTACT": 0, "INTACT_WITH_RELEASE": 0, "UNVERIFIED_LINK": 1,
                      ChainContinuityStatus.BRIDGED_WITH_POA: 2, ChainContinuityStatus.BRIDGED_WITH_LEGAL_HEIR: 2,
@@ -1622,13 +1625,15 @@ class TitleScrutinyEngine:
                     "document_id": target_doc_id,
                     "canonical_plot": harvested_plot or "NOT_ON_RECORD",
                     "unit_identity": unit_identity,
-                    "survey_number": target_survey_raw,
+                    "survey_number": target_survey_raw or "NOT_ON_RECORD",
+                    "survey_number_status": _target_survey_status,
                     "extent_sqft": target_extent_sqft,
                     "extent_kind": target_fp["extent_kind"],
                     "property_class": target_fp["property_class"],
                     "boundaries": target_boundaries,
                     "identity_fingerprint": {k: v for k, v in target_fp.items() if k not in ("boundary_raw",)},
                 },
+                "extraction_integrity": extraction_integrity,
                 "overall_title_risk": overall_title_risk,
                 "legal_opinion_summary": opinion_summary,
                 "opinion_basis": {"high_risk_findings": high_risk_reasons, "conditions": conditions,
@@ -1768,6 +1773,57 @@ class TitleScrutinyEngine:
                       "source": _src(target_fp.get("doors"), deed_doors, bool(doors_in))},
             "overrides_contradicting_deed": contradictions,
         }
+
+    @classmethod
+    def _survey_label_integrity(cls, tx_lookup: Dict[str, Dict[str, Any]], target_fp: Dict[str, Any],
+                                target_doc_id: str) -> Dict[str, Any]:
+        """Counts ledger records whose survey number is a captured field label, not a value.
+        Always returned (a visible 0 is evidence). Those records have no survey; they are matched on
+        the remaining identifiers or left unresolved, never on the label."""
+        docs: List[str] = []
+        values: set = set()
+        checked = 0
+        for doc_id in sorted(tx_lookup):
+            tx = tx_lookup[doc_id]
+            for idx in range(max(1, len(tx.get("schedules") or []))):
+                checked += 1
+                fp = T.fingerprint(tx, idx)
+                if fp["survey_status"] == T.SURVEY_LABEL_REJECTED:
+                    if doc_id not in docs:
+                        docs.append(doc_id)
+                    values.add(fp["survey_rejected_raw"])
+        target_hit = target_fp.get("survey_status") == T.SURVEY_LABEL_REJECTED
+        if target_hit and target_doc_id not in docs:
+            docs.append(target_doc_id)
+        return {
+            "survey_number_label_rejected": {
+                "count": len(docs),
+                "documents": docs,
+                "rejected_values": sorted(v for v in values if v),
+                "target_deed_affected": bool(target_hit),
+            },
+            "schedules_checked": checked,
+        }
+
+    @classmethod
+    def _apply_survey_label_integrity(cls, integrity: Dict[str, Any], conditions: List[str],
+                                      requisitions: List[str]) -> None:
+        info = integrity["survey_number_label_rejected"]
+        if not info["count"]:
+            return
+        shown = ", ".join(info["documents"][:12]) + (" ..." if info["count"] > 12 else "")
+        if info["target_deed_affected"]:
+            conditions.append(
+                "The survey number of the target deed could not be read: the extraction captured a field label "
+                f"({', '.join(info['rejected_values']) or 'no value'}) instead of a survey number, so it is shown as "
+                "NOT_ON_RECORD and survey-based matching of the target is unavailable.")
+            requisitions.append("Read the survey number of the target property from the certified deed copy and confirm it.")
+        conditions.append(
+            f"{info['count']} EC record(s) carry a field label where the survey number should be ({shown}); the label "
+            "was not used as a survey number, so those records were matched on the other identifiers or left "
+            "unresolved.")
+        requisitions.append(
+            "Re-extract the EC (current extractor) or verify against the certified EC the survey number of: " + shown + ".")
 
     @classmethod
     def _surface_display_anchors(cls, audit: Dict[str, Any], anchor_docs: List[str]) -> None:

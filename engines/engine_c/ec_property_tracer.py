@@ -334,6 +334,40 @@ def _norm_plot(v: Any) -> str:
     return ""
 
 
+SURVEY_OK = "ON_RECORD"
+SURVEY_NOT_ON_RECORD = "NOT_ON_RECORD"
+SURVEY_LABEL_REJECTED = "LABEL_REJECTED"
+
+_SURVEY_LABEL_WORDS_RE = re.compile(
+    r'புல|சர்வே|சர்ேவ|எண்|விஸ்|survey|s\.?\s*f\.?\s*no|sy\.?\s*no|\bno\b|extent|sub[\s\-]*div', re.I)
+_SURVEY_LABEL_PREFIX_RE = re.compile(
+    r'^\s*(?:survey\s*no\.?|s\.?\s*f\.?\s*no\.?|புல\s*எண்|சர்வே\s*எண்)\s*[:/\-]*\s*', re.I)
+_FIELD_LABEL_PREFIX_RE = re.compile(
+    r'^\s*(?:தள|வார்டு|பிளாக்|floor|ward|block)\s*(?:எண்|no\.?)?\s*:\s*', re.I)
+
+
+def clean_survey_raw(raw: Any) -> Tuple[str, str]:
+    """
+    Single gate for every survey-number value the engine displays or compares.
+    Returns (value, status). A field label captured in place of the value (for example the Tamil
+    "புல எண்" = "survey no.") is never a survey number: it becomes ("", LABEL_REJECTED). A blank or
+    placeholder becomes ("", NOT_ON_RECORD). Anything else needs at least one digit and no label
+    word left after an optional leading label is stripped.
+    """
+    s = str(raw or "").strip()
+    if not s or s in ("-", "/", "0", "NOT_ON_RECORD"):
+        return "", SURVEY_NOT_ON_RECORD
+    value = _SURVEY_LABEL_PREFIX_RE.sub("", s).strip(" ,:-/")
+    if not re.search(r'\d', value) or _SURVEY_LABEL_WORDS_RE.search(value):
+        return "", SURVEY_LABEL_REJECTED
+    return value, SURVEY_OK
+
+
+def strip_field_label(raw: Any) -> str:
+    """Drops a leaked leading 'தள எண்:' / 'வார்டு எண்:' style label from a floor / ward / block value."""
+    return _FIELD_LABEL_PREFIX_RE.sub("", str(raw or "")).strip()
+
+
 def parse_surveys(survey_obj: Dict[str, Any]) -> List[Tuple[str, str]]:
     out: List[Tuple[str, str]] = []
     if not survey_obj:
@@ -506,15 +540,19 @@ def fingerprint(tx: Dict[str, Any], sched_idx: int = 0) -> Dict[str, Any]:
     plot = _norm_plot(s.get("plot_no")) or (_norm_plot(tx.get("entry_plot")) if tx.get("entry_plot") not in (None, "-") else "")
     doors = {d for d in [str(s.get(k) or "").strip() for k in ("door_no", "new_door_no", "old_door_no")] if d and d not in ("-", "0")}
     b = s.get("boundaries") or {}
+    survey_obj = s.get("survey_number") or {}
+    survey_value, survey_status = clean_survey_raw(survey_obj.get("raw", ""))
     return {
         "plot": plot,
-        "surveys": parse_surveys(s.get("survey_number") or {}),
-        "survey_raw": (s.get("survey_number") or {}).get("raw", ""),
+        "surveys": parse_surveys(survey_obj) if survey_status != SURVEY_LABEL_REJECTED else [],
+        "survey_raw": survey_value,
+        "survey_status": survey_status,
+        "survey_rejected_raw": str(survey_obj.get("raw") or "").strip() if survey_status == SURVEY_LABEL_REJECTED else "",
         "doors": sorted(doors),
         "flat": str(s.get("flat_no") or "").strip() if str(s.get("flat_no") or "").strip() not in ("-", "0") else "",
-        "floor": str(s.get("floor_no") or "").strip(),
-        "block": str(s.get("block_no") or "").strip() or rf.get("block", ""),
-        "ward": str(s.get("ward_no") or "").strip() or rf.get("ward", ""),
+        "floor": strip_field_label(s.get("floor_no")),
+        "block": strip_field_label(s.get("block_no")) or rf.get("block", ""),
+        "ward": strip_field_label(s.get("ward_no")) or rf.get("ward", ""),
         "town_survey": rf.get("town_survey", ""),
         "property_class": pclass,
         "extent_sqft": ext,

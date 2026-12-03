@@ -238,8 +238,8 @@ def _record_node(doc_id: str, tx: Dict[str, Any], *, role: str, category: str,
         if not plot:
             tp = str(target_property.get("canonical_plot") or "").strip()
             plot = tp if tp and tp != "NOT_ON_RECORD" else None
-        if not survey:
-            survey = str(target_property.get("survey_number") or "").strip() or None
+        if not survey and fp.get("survey_status") != T.SURVEY_LABEL_REJECTED:
+            survey = T.clean_survey_raw(target_property.get("survey_number"))[0] or None
         if extent <= 0.0:
             extent = float(target_property.get("extent_sqft") or 0.0)
     execs = _party_list(tx, "executants")
@@ -255,6 +255,8 @@ def _record_node(doc_id: str, tx: Dict[str, Any], *, role: str, category: str,
         flags.append("EXTENT_NOT_ON_RECORD")
     if not prov["source_pdf"]:
         flags.append("PROVENANCE_NOT_ON_RECORD")
+    if fp.get("survey_status") == T.SURVEY_LABEL_REJECTED:
+        flags.append("SURVEY_LABEL_REJECTED")
     timing = TIMING_TARGET if role == NodeRole.TARGET_DEED else _timing_vs_target(date_f["date_iso"], target_iso)
     return {
         "document_id": doc_id,
@@ -669,6 +671,11 @@ def verify_title_tree(tree: Dict[str, Any]) -> Dict[str, Any]:
            and summary.get("display_anchor_count") == len(anchor_edges),
            "records displayed without a determined chain basis must be flagged, listed and counted consistently")
 
+    bad_survey = [str(n.get("document_id")) for n in nodes
+                  if n.get("survey_number") and T.clean_survey_raw(n["survey_number"])[1] != T.SURVEY_OK]
+    _check("SURVEY_NUMBER_IS_A_VALUE", not bad_survey,
+           f"survey number shown is a field label or not a survey code: {bad_survey}")
+
     attached = {e["from"] for e in edges if e.get("edge_type") in (EdgeType.ATTACHED_TO, EdgeType.DISCHARGES)}
     orphans = [n["document_id"] for n in nodes if n.get("chain_position") is None and n["document_id"] not in attached]
     _check("NO_ORPHAN_NODES", not orphans, f"non-chain nodes not attached to the tree: {orphans}")
@@ -770,6 +777,7 @@ _FLAG_LABELS = {
     "PARTIES_NOT_ON_RECORD": "Parties not on record",
     "EXTENT_NOT_ON_RECORD": "Extent not on record",
     "PROVENANCE_NOT_ON_RECORD": "Source page not on record",
+    "SURVEY_LABEL_REJECTED": "Survey number not read (a field label was captured instead)",
     "DISCHARGE_DOCUMENT_NOT_IN_EVIDENCE": "Discharge document not in the evidence",
     FLAG_NO_DETERMINED_CHAIN_BASIS: "Shown without a determined chain basis",
 }

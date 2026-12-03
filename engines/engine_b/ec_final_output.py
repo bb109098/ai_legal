@@ -697,6 +697,29 @@ def _known_deed_recall(run_dir: str, plan: Dict[str, Any], ledger: Dict[str, Any
     return check_known_deed_recall(known, entries, windows)
 
 
+def _prior_audit_state(run_dir: str) -> Tuple[str, List[Dict[str, Any]]]:
+    """Audit status and blockers already recorded on the run's saved ledgers (union of the trace and
+    root copies). A recompile must carry them forward: ``compile_from_run_directory`` otherwise
+    stamps VERIFIED_EXHAUSTIVE with no blockers, which would silently erase an open coverage gap."""
+    status = "VERIFIED_EXHAUSTIVE"
+    blockers: List[Dict[str, Any]] = []
+    seen = set()
+    for path in (os.path.join(run_dir, "ec_engine_full_trace", "unified_master_property_ledger_1975_2026.json"),
+                 os.path.join(run_dir, "04_unified_master_property_ledger_1975_2026.json")):
+        saved = _load_json(path)
+        if not isinstance(saved, dict):
+            continue
+        st = saved.get("audit_status")
+        if st and st not in ("VERIFIED_EXHAUSTIVE", "INCOMPLETE_UNRESOLVED_PARCEL") and status == "VERIFIED_EXHAUSTIVE":
+            status = st
+        for b in saved.get("audit_blockers") or []:
+            key = json.dumps(b, sort_keys=True, ensure_ascii=False)
+            if key not in seen:
+                seen.add(key)
+                blockers.append(b)
+    return status, blockers
+
+
 def write_final_output(
     run_dir: str,
     ledger: Optional[Dict[str, Any]] = None,
@@ -724,7 +747,9 @@ def write_final_output(
         # Prefer a freshly compiled ledger (picks up doc-less keep + flags). Fall back to saved.
         try:
             from ec_master_merger import ECMasterMerger
-            compiled = ECMasterMerger.compile_from_run_directory(run_dir, log_callback=log)
+            prior_status, prior_blockers = _prior_audit_state(run_dir)
+            compiled = ECMasterMerger.compile_from_run_directory(
+                run_dir, audit_status=prior_status, audit_blockers=prior_blockers, log_callback=log)
             if compiled:
                 ledger = compiled
         except Exception as e:
