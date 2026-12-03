@@ -195,6 +195,115 @@ def _timing_vs_target(date_iso: Optional[str], target_iso: Optional[str]) -> str
     return TIMING_SAME_DATE
 
 
+_EMPTY_SENTINELS = {"", "-", "--", "nil", "n/a", "na", "none", "null", "not_on_record"}
+
+
+def _clean_val(raw: Any) -> Optional[str]:
+    s = str(raw or "").strip()
+    if not s or s.lower() in _EMPTY_SENTINELS:
+        return None
+    return s
+
+
+def _clean_num(raw: Any) -> Optional[float]:
+    try:
+        v = float(raw)
+        return round(v, 2) if v > 0.0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_boundaries(tx: Dict[str, Any], target_property: Optional[Dict[str, Any]] = None) -> Dict[str, Optional[str]]:
+    out: Dict[str, Optional[str]] = {"north": None, "south": None, "east": None, "west": None}
+    for sch in (tx.get("schedules") or []):
+        b = sch.get("boundaries") or {}
+        if not isinstance(b, dict):
+            continue
+        for side in ("north", "south", "east", "west"):
+            if out[side] is None:
+                out[side] = _clean_val(b.get(side))
+        if any(out.values()):
+            break
+    if target_property and not any(out.values()):
+        tb = target_property.get("boundaries") or {}
+        if isinstance(tb, dict):
+            for side in ("north", "south", "east", "west"):
+                out[side] = _clean_val(tb.get(side))
+    return out
+
+
+def _extract_financials(tx: Dict[str, Any]) -> Dict[str, Any]:
+    fin = tx.get("financials") or {}
+    con_raw = _clean_val(fin.get("consideration_value_raw"))
+    con_num = _clean_num(fin.get("consideration_value_num"))
+    if con_raw and not any(ch.isdigit() for ch in con_raw):
+        con_raw = None
+    if con_raw is None and con_num is not None:
+        con_raw = f"Rs. {con_num:,.0f}/-"
+    mkt_raw = _clean_val(fin.get("market_value_raw"))
+    mkt_num = _clean_num(fin.get("market_value_num"))
+    if mkt_raw and not any(ch.isdigit() for ch in mkt_raw):
+        mkt_raw = None
+    if mkt_raw is None and mkt_num is not None:
+        mkt_raw = f"Rs. {mkt_num:,.0f}/-"
+    currency = _clean_val(fin.get("currency")) if (con_raw or mkt_raw) else None
+    return {
+        "consideration_value_raw": con_raw,
+        "consideration_value_num": con_num,
+        "market_value_raw": mkt_raw,
+        "market_value_num": mkt_num,
+        "currency": currency,
+    }
+
+
+def _mortgage_amount_text(fin: Optional[Dict[str, Any]], *, short: bool = False) -> Optional[str]:
+    """Return human-readable mortgage/loan amount from financials, or None if not stated."""
+    if not fin:
+        return None
+    if fin.get("consideration_value_raw"):
+        return str(fin["consideration_value_raw"])
+    if fin.get("market_value_raw"):
+        return str(fin["market_value_raw"]) if short else f"{fin['market_value_raw']} (recorded under market value on EC)"
+    return None
+
+
+def _extract_location(tx: Dict[str, Any], fp: Dict[str, Any],
+                      target_property: Optional[Dict[str, Any]] = None) -> Dict[str, Optional[str]]:
+    schedules = tx.get("schedules") or []
+    sch = schedules[0] if schedules else {}
+    rp = tx.get("registration_particulars") or {}
+    tp = target_property or {}
+    doors = [str(d).strip() for d in (fp.get("doors") or []) if str(d).strip()]
+    return {
+        "village": _clean_val(sch.get("village")),
+        "street": _clean_val(sch.get("street")),
+        "taluk": _clean_val(sch.get("taluk") or tx.get("taluk") or rp.get("taluk") or tp.get("taluk")),
+        "district": _clean_val(sch.get("district") or tx.get("district") or rp.get("district") or tp.get("district")),
+        "property_type": _clean_val(sch.get("property_type")),
+        "ward": _clean_val(fp.get("ward")),
+        "block": _clean_val(fp.get("block")),
+        "door": ", ".join(doors) if doors else None,
+        "flat": _clean_val(fp.get("flat")),
+        "floor": _clean_val(fp.get("floor")),
+    }
+
+
+def _extract_registration(tx: Dict[str, Any],
+                          target_property: Optional[Dict[str, Any]] = None) -> Dict[str, Optional[str]]:
+    rp = tx.get("registration_particulars") or {}
+    dates = rp.get("dates") or {}
+    tp = target_property or {}
+    return {
+        "sro_name": _clean_val(rp.get("sro_name") or tp.get("sro_name")),
+        "book_no": _clean_val(rp.get("book_no")),
+        "volume_no": _clean_val(rp.get("volume_no")),
+        "page_no": _clean_val(rp.get("page_no")),
+        "execution_date": _clean_val(dates.get("execution_date")),
+        "presentation_date": _clean_val(dates.get("presentation_date")),
+        "registration_date": _clean_val(dates.get("registration_date")),
+    }
+
+
 # ----------------------------------------------------------------------------------------
 # node construction
 # ----------------------------------------------------------------------------------------
@@ -214,8 +323,14 @@ def _placeholder_node(doc_id: str, chain_position: Optional[int],
         "claimants": [],
         "plot": None,
         "survey_number": None,
+        "survey_number_status": NOT_ON_RECORD,
         "extent_sqft": None,
         "extent_status": NOT_ON_RECORD,
+        "boundaries": None,
+        "financials": None,
+        "location": None,
+        "registration": None,
+        "schedule_remarks": None,
         "pr_cited": [],
         "unfollowed_citations": [],
         "provenance": {"ec_serial": None, "source_pdf": None, "source_page": None, "source_page_end": None},
@@ -233,19 +348,28 @@ def _record_node(doc_id: str, tx: Dict[str, Any], *, role: str, category: str,
     fp = T.fingerprint(tx)
     plot = str(fp.get("plot") or "").strip() or None
     survey = str(fp.get("survey_raw") or "").strip() or None
+    survey_status = fp.get("survey_status") or (T.SURVEY_OK if survey else T.SURVEY_NOT_ON_RECORD)
     extent = float(fp.get("extent_sqft") or 0.0)
     if target_property is not None:
         if not plot:
             tp = str(target_property.get("canonical_plot") or "").strip()
             plot = tp if tp and tp != "NOT_ON_RECORD" else None
-        if not survey and fp.get("survey_status") != T.SURVEY_LABEL_REJECTED:
+        if not survey and survey_status != T.SURVEY_LABEL_REJECTED:
             survey = T.clean_survey_raw(target_property.get("survey_number"))[0] or None
+            if survey:
+                survey_status = T.SURVEY_OK
         if extent <= 0.0:
             extent = float(target_property.get("extent_sqft") or 0.0)
     execs = _party_list(tx, "executants")
     claims = _party_list(tx, "claimants")
     prov = _provenance(tx)
     date_f = _date_fields(tx)
+    boundaries = _extract_boundaries(tx, target_property=target_property)
+    financials = _extract_financials(tx)
+    location = _extract_location(tx, fp, target_property=target_property)
+    registration = _extract_registration(tx, target_property=target_property)
+    schedules = tx.get("schedules") or []
+    schedule_remarks = _clean_val((schedules[0] if schedules else {}).get("schedule_remarks_full"))
     flags: List[str] = []
     if date_f["date_status"] != DATE_ON_RECORD:
         flags.append("DATE_" + date_f["date_status"])
@@ -255,7 +379,9 @@ def _record_node(doc_id: str, tx: Dict[str, Any], *, role: str, category: str,
         flags.append("EXTENT_NOT_ON_RECORD")
     if not prov["source_pdf"]:
         flags.append("PROVENANCE_NOT_ON_RECORD")
-    if fp.get("survey_status") == T.SURVEY_LABEL_REJECTED:
+    elif prov["source_page"] is None and prov["ec_serial"] is None:
+        flags.append("PROVENANCE_PAGE_NOT_ON_RECORD")
+    if survey_status == T.SURVEY_LABEL_REJECTED:
         flags.append("SURVEY_LABEL_REJECTED")
     timing = TIMING_TARGET if role == NodeRole.TARGET_DEED else _timing_vs_target(date_f["date_iso"], target_iso)
     return {
@@ -270,8 +396,14 @@ def _record_node(doc_id: str, tx: Dict[str, Any], *, role: str, category: str,
         "claimants": claims,
         "plot": plot,
         "survey_number": survey,
+        "survey_number_status": survey_status,
         "extent_sqft": round(extent, 2) if extent > 0.0 else None,
         "extent_status": EVIDENCE_ON_RECORD if extent > 0.0 else NOT_ON_RECORD,
+        "boundaries": boundaries,
+        "financials": financials,
+        "location": location,
+        "registration": registration,
+        "schedule_remarks": schedule_remarks,
         "pr_cited": sorted(set(cited_ids)),
         "unfollowed_citations": [],
         "provenance": prov,
@@ -459,6 +591,7 @@ def build_title_tree(
             node["findings"].append({
                 "kind": "ENCUMBRANCE_STATUS", "status": ei["status"],
                 "encumbrance_type": ei["encumbrance_type"], "lender": ei["lender"],
+                "amount": _mortgage_amount_text(node.get("financials")),
                 "discharge_document_id": ei["discharge_document_id"],
             })
             if ei["discharge_document_id"] and ei["discharge_document_id"] not in tx_lookup:
@@ -638,6 +771,8 @@ def verify_title_tree(tree: Dict[str, Any]) -> Dict[str, Any]:
         if n.get("evidence_status") == EVIDENCE_CITED_NOT_ON_RECORD and (
             n.get("date_iso") or n.get("registration_date_raw") or n.get("executants") or n.get("claimants")
             or n.get("extent_sqft") or n.get("nature") or n.get("plot") or n.get("survey_number")
+            or n.get("boundaries") or n.get("financials") or n.get("location")
+            or n.get("registration") or n.get("schedule_remarks")
             or any(v is not None for v in (n.get("provenance") or {}).values())
             or n.get("role") != NodeRole.CITED_PARENT_NOT_ON_RECORD)
     ]
@@ -729,7 +864,7 @@ _CSS = """
 :root{--ink:#1d2433;--mute:#667085;--line:#d0d5dd;--bg:#f6f7fb;--card:#fff;--ok:#067647;--okbg:#ecfdf3;
 --warn:#b54708;--warnbg:#fffaeb;--risk:#b42318;--riskbg:#fef3f2;--target:#175cd3;--targetbg:#eff8ff;--neutral:#475467;}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 "Segoe UI",system-ui,sans-serif}
-.wrap{max-width:980px;margin:0 auto;padding:28px 18px 60px}h1{margin:0 0 4px;font-size:24px}
+.wrap{max-width:1080px;margin:0 auto;padding:28px 18px 60px}h1{margin:0 0 4px;font-size:24px}
 .sub{color:var(--mute);margin-bottom:18px}.badges{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0 18px}
 .badge{display:inline-block;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;border:1px solid var(--line);background:#fff}
 .badge.ok{color:var(--ok);background:var(--okbg);border-color:#abefc6}.badge.warn{color:var(--warn);background:var(--warnbg);border-color:#fedf89}
@@ -737,18 +872,45 @@ _CSS = """
 .badge.missing{color:var(--neutral);background:#f2f4f7;border-style:dashed}.badge.neutral{color:var(--neutral)}
 .notice{border-left:4px solid var(--warn);background:var(--warnbg);padding:10px 14px;border-radius:6px;margin:0 0 18px}
 .notice.ok{border-color:var(--ok);background:var(--okbg)}.notice.risk{border-color:var(--risk);background:var(--riskbg)}
-.card{background:var(--card);border:1px solid var(--line);border-left:5px solid var(--neutral);border-radius:8px;padding:12px 16px;margin:0}
+.section-title{margin:24px 0 10px;font-size:17px;color:var(--ink)}
+.flow-panel{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin:0 0 22px}
+.flow-panel h2{margin:0 0 4px;font-size:17px}.flow-sub{color:var(--mute);font-size:13px;margin:0 0 10px}
+.flow-legend{display:flex;flex-wrap:wrap;gap:12px;margin:0 0 10px;font-size:12px;color:var(--mute)}
+.flow-legend span{display:inline-flex;align-items:center;gap:5px}
+.swatch{display:inline-block;width:11px;height:11px;border-radius:3px;border:1px solid rgba(0,0,0,.15)}
+.flow-wrap{overflow-x:auto;border:1px solid #eaecf0;border-radius:8px;background:#fcfcfd;padding:8px}
+.flow-wrap svg{display:block;max-width:100%;height:auto}
+.flow-wrap a{text-decoration:none}
+.card{background:var(--card);border:1px solid var(--line);border-left:5px solid var(--neutral);border-radius:8px;padding:14px 16px;margin:0}
 .card.target{border-left-color:var(--target)}.card.chain{border-left-color:#344054}.card.missing{border-style:dashed;border-left-color:#98a2b3;background:#fcfcfd}
 .card.risk{border-left-color:var(--risk)}.card.warn{border-left-color:var(--warn)}.card.ok{border-left-color:var(--ok)}
-.card h3{margin:0 0 2px;font-size:17px}.meta{color:var(--mute);font-size:13px}.kv{display:grid;grid-template-columns:150px 1fr;gap:2px 12px;margin-top:8px;font-size:14px}
-.kv dt{color:var(--mute)}.kv dd{margin:0;word-break:break-word}
-.link{display:flex;align-items:center;gap:10px;margin:0 0 0 28px;padding:6px 0 6px 18px;border-left:2px solid var(--line);color:var(--mute);font-size:13px}
-.attached{margin:8px 0 0 30px;padding-left:16px;border-left:2px dashed var(--line);display:grid;gap:8px}
-.attached .card{padding:8px 12px}.attached h3{font-size:15px}.flags{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px}
+.card-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:8px}
+.card h3{margin:0 0 2px;font-size:17px}.meta{color:var(--mute);font-size:13px;display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-bottom:6px}
+.kv{display:grid;grid-template-columns:168px 1fr;gap:4px 12px;margin:8px 0 0;font-size:14px}
+.kv dt{color:var(--mute);font-weight:500}.kv dd{margin:0;word-break:break-word}
+.muted{color:var(--mute);font-style:italic}
+.bounds-box{margin-top:10px;padding:8px 10px;background:#f9fafb;border:1px solid #eaecf0;border-radius:6px}
+.bounds-title{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.03em;color:var(--mute);margin-bottom:4px}
+.bounds-grid{display:grid;grid-template-columns:80px 1fr;gap:3px 10px;margin:0;font-size:13.5px}
+.bounds-grid dt{color:var(--mute);font-weight:600}.bounds-grid dd{margin:0;word-break:break-word}
+.party-list{margin:0;padding-left:18px}.party-list li{margin:0}
+details.more{margin-top:10px;border-top:1px solid #eaecf0;padding-top:8px}
+details.more summary{cursor:pointer;font-size:13px;font-weight:600;color:var(--target);user-select:none}
+details.more .kv{margin-top:8px;font-size:13.5px}
+.link{display:flex;align-items:center;gap:10px;margin:0 0 0 28px;padding:8px 0 8px 18px;border-left:2px solid var(--line);color:var(--mute);font-size:13px}
+.attached{margin:8px 0 0 30px;padding-left:16px;border-left:2px dashed var(--line);display:grid;gap:10px}
+.attached .card{padding:12px 14px}.attached h3{font-size:15.5px}.flags{margin-top:10px;display:flex;flex-wrap:wrap;gap:6px}
 .panel{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px 16px;margin-top:22px}.panel h2{margin:0 0 6px;font-size:16px}
 .disc{margin-top:26px;color:var(--mute);font-size:12.5px}table{border-collapse:collapse;width:100%;font-size:13px}td,th{border-bottom:1px solid var(--line);padding:5px 6px;text-align:left}
-@media print{body{background:#fff}.wrap{padding:0}}
+@media print{body{background:#fff}.wrap{padding:0}details.more{display:block}}
 """
+
+_NOT_STATED = "Not stated in deed"
+
+
+def _doc_anchor_id(doc_id: str) -> str:
+    safe = "".join(ch if ch.isalnum() else "-" for ch in str(doc_id))
+    return f"doc-{safe}"
 
 
 def _kv(label: str, value: Any) -> str:
@@ -759,6 +921,21 @@ def _kv(label: str, value: Any) -> str:
     return f"<dt>{_E(label)}</dt><dd>{_E(str(value))}</dd>"
 
 
+def _kv_or_missing(label: str, value: Optional[str], missing_text: str = _NOT_STATED) -> str:
+    if value:
+        return f"<dt>{_E(label)}</dt><dd>{_E(str(value))}</dd>"
+    return f"<dt>{_E(label)}</dt><dd><span class='muted'>{_E(missing_text)}</span></dd>"
+
+
+def _kv_parties(label: str, names: Sequence[str]) -> str:
+    if not names:
+        return f"<dt>{_E(label)}</dt><dd><span class='muted'>{_E(_NOT_STATED)}</span></dd>"
+    if len(names) == 1:
+        return f"<dt>{_E(label)}</dt><dd>{_E(names[0])}</dd>"
+    items = "".join(f"<li>{_E(nm)}</li>" for nm in names)
+    return f"<dt>{_E(label)} ({len(names)})</dt><dd><ol class='party-list'>{items}</ol></dd>"
+
+
 def _prov_text(p: Dict[str, Any]) -> str:
     if not p or not p.get("source_pdf"):
         return ""
@@ -766,6 +943,8 @@ def _prov_text(p: Dict[str, Any]) -> str:
     end = p.get("source_page_end")
     pages = "" if page is None else (f", page {page}" if end in (None, page) else f", pages {page}-{end}")
     serial = "" if p.get("ec_serial") is None else f", EC serial {p['ec_serial']}"
+    if not pages and not serial:
+        return f"{p['source_pdf']} (page and EC serial not on record)"
     return f"{p['source_pdf']}{pages}{serial}"
 
 
@@ -776,7 +955,8 @@ _FLAG_LABELS = {
     "DATE_BEFORE_PREDECESSOR": "Dated before its predecessor (not corrected)",
     "PARTIES_NOT_ON_RECORD": "Parties not on record",
     "EXTENT_NOT_ON_RECORD": "Extent not on record",
-    "PROVENANCE_NOT_ON_RECORD": "Source page not on record",
+    "PROVENANCE_NOT_ON_RECORD": "Source PDF and page not on record",
+    "PROVENANCE_PAGE_NOT_ON_RECORD": "Source PDF recorded; page and EC serial not on record",
     "SURVEY_LABEL_REJECTED": "Survey number not read (a field label was captured instead)",
     "DISCHARGE_DOCUMENT_NOT_IN_EVIDENCE": "Discharge document not in the evidence",
     FLAG_NO_DETERMINED_CHAIN_BASIS: "Shown without a determined chain basis",
@@ -793,6 +973,58 @@ _EXTENT_LABELS = {
     "ledger_status": "Extent ledger status",
     "target_extent_relation_code": "Extent relation (target deed)",
     "conveyance_documents": "Conveyance documents counted",
+}
+
+_ENCUMBRANCE_STATUS_LABELS = {
+    "NO_DISCHARGE_ON_RECORD (ACTIVE_HIGH_ALERT)": "Active — no discharge on record",
+    "NO_DISCHARGE_ON_RECORD": "Active — no discharge on record",
+    "DISCHARGED_ON_RECORD": "Discharged on record",
+    "DISCHARGED": "Discharged on record",
+    "UNVERIFIED_NO_EC_SEARCH": "Unverified (EC not searched)",
+    "SUBSISTING_ON_RECORD": "Subsisting on record",
+    "COURT_RELEASE_RECORD": "Court order released",
+}
+
+_ALTERATION_LABELS = {
+    "BUILDING_CONSTRUCTED": "Building constructed on the parcel",
+    "EXTENT_CHANGE": "Land area changed from the parent deed",
+    "PLOT_FORMATION_FROM_PARENT_LAND": "Plot formed from parent land",
+    "SURVEY_SUBDIVISION": "Survey number sub-divided",
+    "LAND_USE_CONVERSION": "Land use converted",
+    "AMALGAMATION": "Plots amalgamated",
+}
+
+_POST_EVENT_LABELS = {
+    "POST_TARGET_MORTGAGE_ACTIVE": "Active mortgage registered after the target deed",
+    "POST_TARGET_MORTGAGE_DISCHARGED": "Discharged mortgage registered after the target deed",
+    "POST_TARGET_SALE": "Sale registered after the target deed",
+    "POST_TARGET_GIFT": "Gift or settlement registered after the target deed",
+    "POST_TARGET_CONVEYANCE": "Conveyance registered after the target deed",
+    "POST_TARGET_CANCELLATION": "Cancellation deed registered after the target deed",
+    "POST_TARGET_RECTIFICATION": "Rectification deed registered after the target deed",
+    "POST_TARGET_COURT_ORDER": "Court order or attachment registered after the target deed",
+    "POST_TARGET_LEASE": "Lease registered after the target deed",
+}
+
+_EDGE_BASIS_LABELS = {
+    EdgeBasis.PR_CITATION: "PR citation",
+    EdgeBasis.CITES_CHAIN_DEED: "Cites chain deed",
+    EdgeBasis.SAME_PARCEL_IDENTITY_TRACE: "Same parcel trace",
+    EdgeBasis.POST_TARGET_SWEEP: "Post-target sweep",
+    EdgeBasis.VERIFIED_DISCHARGE_MATCH: "Verified discharge",
+    EdgeBasis.DISPLAY_ANCHOR_TARGET: "Display anchor only",
+}
+
+_CONTINUITY_LABELS = {
+    "INTACT": "Intact",
+    "INTACT_WITH_RELEASE": "Intact (with release)",
+    "UNVERIFIED_LINK": "Unverified link",
+    "BRIDGED_WITH_POA": "Bridged via POA",
+    "BRIDGED_WITH_LEGAL_HEIR": "Bridged via legal heir",
+    "BRIDGED_WITH_STATUTORY_AUCTION": "Bridged via auction",
+    "JOINT_OWNER_GAP": "Joint owner gap",
+    "BROKEN": "Broken",
+    "NOT_EVALUATED": "Not evaluated",
 }
 
 
@@ -812,62 +1044,425 @@ def _human(code: Any) -> str:
 
 
 def _finding_sentence(f: Dict[str, Any]) -> str:
-    """One plain-language sentence for a node finding; every fact comes from the finding itself."""
+    """One plain-language sentence for a node finding; never emits raw developer tokens."""
     kind = f.get("kind")
     if kind == "ENCUMBRANCE_STATUS":
-        text = f"{_human(f.get('encumbrance_type') or 'encumbrance').capitalize()}: {_human(f.get('status'))}"
+        enc_type = _human(f.get("encumbrance_type") or "encumbrance").capitalize()
+        raw_status = str(f.get("status") or "")
+        st_label = _ENCUMBRANCE_STATUS_LABELS.get(raw_status) or _human(raw_status).capitalize() or "Recorded"
+        text = f"{enc_type}: {st_label}"
+        if f.get("amount"):
+            text += f" · Amount: {f['amount']}"
+        else:
+            text += f" · Amount: {_NOT_STATED}"
         if f.get("lender"):
-            text += f". Lender: {', '.join(map(str, f['lender']))}"
+            text += f" · Lender: {', '.join(map(str, f['lender']))}"
         if f.get("discharge_document_id"):
-            text += f". Discharged by {f['discharge_document_id']}"
+            text += f" · Discharged by Doc {f['discharge_document_id']}"
         return text
     if kind == "ALTERATION":
-        return f"Change to the property recorded: {_human(f.get('type'))}"
+        alt_code = str(f.get("type") or "")
+        return _ALTERATION_LABELS.get(alt_code) or f"Property change recorded: {_human(alt_code)}"
     if kind in ("CANCELLATION", "RECTIFICATION"):
         verb = "Cancels" if kind == "CANCELLATION" else "Rectifies"
-        text = f"{verb} chain document(s): {', '.join(map(str, f.get('chain_documents') or [])) or 'none identified'}"
+        docs = ", ".join(map(str, f.get("chain_documents") or [])) or "none identified"
+        text = f"{verb} chain document(s): {docs}"
         if f.get("referenced_documents"):
             text += f" (refers to {', '.join(map(str, f['referenced_documents']))})"
         return text
     if kind == "POST_TARGET_EVENT":
-        text = f"Registered after the target deed: {_human(f.get('event_type'))}"
+        ev_code = str(f.get("event_type") or "")
+        text = _POST_EVENT_LABELS.get(ev_code) or f"Registered after the target deed ({_human(ev_code)})"
         if f.get("scope"):
-            text += f" ({_human(f['scope'])})"
+            text += f" — {_human(f['scope'])}"
         if f.get("executed_by_target_owner") is not None:
-            text += f". Executed by the target owner: {'yes' if f['executed_by_target_owner'] else 'no'}"
+            who = "executed by the target owner" if f["executed_by_target_owner"] else "not executed by the target owner"
+            text += f", {who}"
         return text
-    bits = [f"{_human(k)}: {', '.join(map(str, v)) if isinstance(v, list) else v}"
-            for k, v in f.items() if v not in (None, "", [])]
-    return "; ".join(bits)
+    # Fallback: never emit raw developer key tokens such as kind:/type:/status:/severity:/scope:
+    vals = []
+    for k, v in f.items():
+        if k in ("kind", "severity") or v in (None, "", []):
+            continue
+        if isinstance(v, list):
+            vals.append(", ".join(str(x) for x in v))
+        elif isinstance(v, bool):
+            vals.append("yes" if v else "no")
+        else:
+            vals.append(_human(v) if str(v).isupper() and "_" in str(v) else str(v))
+    return " · ".join(vals) or _human(kind).capitalize() or "Recorded finding"
+
+
+def _reg_summary(reg: Optional[Dict[str, Optional[str]]]) -> str:
+    reg = reg or {}
+    book = f"Book {reg['book_no']}" if reg.get("book_no") else "Book not stated"
+    vol = f"Vol {reg['volume_no']}" if reg.get("volume_no") else "Volume not stated"
+    page = f"Page {reg['page_no']}" if reg.get("page_no") else "Page not stated"
+    return f"{book} · {vol} · {page}"
+
+
+def _location_summary(loc: Optional[Dict[str, Optional[str]]]) -> str:
+    loc = loc or {}
+    parts = [
+        f"Village: {loc['village'] or _NOT_STATED}",
+        f"Taluk: {loc['taluk'] or _NOT_STATED}",
+        f"District: {loc['district'] or _NOT_STATED}",
+    ]
+    if loc.get("street"):
+        parts.append(f"Street: {loc['street']}")
+    return " · ".join(parts)
+
+
+def _trunc(text: str, limit: int) -> str:
+    s = str(text or "").strip()
+    return s if len(s) <= limit else s[: limit - 1].rstrip() + "…"
+
+
+# ----------------------------------------------------------------------------------------
+# Inline SVG Flow-Chart (pure Python, deterministic, self-contained, zero network/JS)
+# ----------------------------------------------------------------------------------------
+_SVG_COLORS = {
+    "target": ("#eff8ff", "#175cd3", "#175cd3"),
+    "chain": ("#ffffff", "#344054", "#344054"),
+    "missing": ("#f2f4f7", "#98a2b3", "#667085"),
+    "risk": ("#fef3f2", "#b42318", "#b42318"),
+    "ok": ("#ecfdf3", "#067647", "#067647"),
+    "warn": ("#fffaeb", "#b54708", "#b54708"),
+    "neutral": ("#ffffff", "#667085", "#475467"),
+}
+
+
+def _render_flowchart_svg(tree: Dict[str, Any]) -> str:
+    """Render an inline HTML5 SVG diagram directly from tree['chain'], tree['nodes'], tree['edges']."""
+    nodes_list: List[Dict[str, Any]] = tree.get("nodes") or []
+    edges: List[Dict[str, Any]] = tree.get("edges") or []
+    chain: List[str] = list(tree.get("chain") or [])
+    node_map = {n["document_id"]: n for n in nodes_list}
+    node_order = {n["document_id"]: idx for idx, n in enumerate(nodes_list)}
+
+    children: Dict[str, List[str]] = {}
+    for e in edges:
+        if e.get("edge_type") in (EdgeType.ATTACHED_TO, EdgeType.DISCHARGES):
+            parent_id, child_id = e.get("to"), e.get("from")
+            if parent_id in node_map and child_id in node_map and child_id != parent_id:
+                kids = children.setdefault(parent_id, [])
+                if child_id not in kids:
+                    kids.append(child_id)
+    for parent_id in children:
+        children[parent_id].sort(key=lambda d: node_order.get(d, 0))
+
+    BOX_W = 248
+    BOX_H = 88
+    COL_GAP = 172
+    ROW_GAP = 54
+    PAD_X = 24
+    PAD_Y = 24
+
+    placed: Dict[str, Tuple[int, int]] = {}  # doc_id -> (col, row_slot)
+
+    def _subtree_slots(doc_id: str, seen: Set[str]) -> int:
+        kids = [k for k in children.get(doc_id, []) if k not in seen]
+        if not kids:
+            return 1
+        total = 0
+        for k in kids:
+            total += _subtree_slots(k, seen | {k})
+        return max(1, total)
+
+    def _place_attached(parent_id: str, col: int, start_row: int, seen: Set[str]) -> int:
+        kids = [k for k in children.get(parent_id, []) if k not in seen]
+        cur = start_row
+        for k in kids:
+            placed[k] = (col, cur)
+            sub_used = _place_attached(k, col + 1, cur, seen | {k})
+            cur += max(1, sub_used)
+        return cur - start_row
+
+    cur_row = 0
+    visited: Set[str] = set(chain)
+    for c in chain:
+        if c not in node_map:
+            continue
+        placed[c] = (0, cur_row)
+        used = _place_attached(c, 1, cur_row, visited)
+        cur_row += max(1, used)
+
+    # Safety net: place any node not reached above so every JSON node appears in the diagram
+    for n in nodes_list:
+        did = n["document_id"]
+        if did not in placed:
+            placed[did] = (0, cur_row)
+            cur_row += 1
+
+    max_col = max((c for c, _ in placed.values()), default=0)
+    max_row = max((r for _, r in placed.values()), default=0)
+    coords: Dict[str, Tuple[int, int]] = {
+        did: (PAD_X + col * (BOX_W + COL_GAP), PAD_Y + row * (BOX_H + ROW_GAP))
+        for did, (col, row) in placed.items()
+    }
+    svg_w = PAD_X * 2 + (max_col + 1) * BOX_W + max_col * COL_GAP
+    svg_h = PAD_Y * 2 + (max_row + 1) * BOX_H + max_row * ROW_GAP
+
+    edge_svg: List[str] = []
+    for e in edges:
+        src, dst = e.get("from"), e.get("to")
+        if src not in coords or dst not in coords:
+            continue
+        sx, sy = coords[src]
+        dx, dy = coords[dst]
+        etype = e.get("edge_type")
+        basis = e.get("basis", "")
+        basis_txt = _EDGE_BASIS_LABELS.get(basis, _human(basis).capitalize())
+
+        if etype == EdgeType.OWNERSHIP_LINK:
+            x1, y1 = sx + BOX_W // 2, sy + BOX_H
+            x2, y2 = dx + BOX_W // 2, dy
+            cont = e.get("continuity", "NOT_EVALUATED")
+            cont_lbl = _CONTINUITY_LABELS.get(cont, _human(cont).capitalize())
+            c_cls = _CONTINUITY_CLASS.get(cont, "neutral")
+            stroke = "#067647" if c_cls == "ok" else ("#b42318" if c_cls == "risk" else "#b54708")
+            marker = "arr-ok" if c_cls == "ok" else ("arr-risk" if c_cls == "risk" else "arr-warn")
+            mid_y = (y1 + y2) // 2
+            lbl = f"{basis_txt} · {cont_lbl}"
+            pill_w = max(116, len(lbl) * 6 + 18)
+            edge_svg.append(
+                f"<g class='svg-edge' data-edge-type='{_E(etype)}' data-from='{_E(src)}' data-to='{_E(dst)}' data-basis='{_E(basis)}'>"
+                f"<path d='M {x1} {y1} L {x2} {y2 - 2}' fill='none' stroke='{stroke}' stroke-width='2.2' marker-end='url(#{marker})'/>"
+                f"<rect x='{x1 - pill_w // 2}' y='{mid_y - 11}' width='{pill_w}' height='22' rx='11' fill='#ffffff' stroke='{stroke}' stroke-width='1.1'/>"
+                f"<text x='{x1}' y='{mid_y + 4}' text-anchor='middle' font-size='11' font-weight='600' fill='{stroke}'>{_E(lbl)}</text>"
+                f"</g>"
+            )
+        else:
+            # ATTACHED_TO or DISCHARGES: src sits to the right of dst; arrow points src -> dst
+            x1, y1 = sx, sy + BOX_H // 2
+            x2, y2 = dx + BOX_W, dy + BOX_H // 2
+            is_dis = (etype == EdgeType.DISCHARGES)
+            stroke = "#067647" if is_dis else ("#b54708" if basis == EdgeBasis.DISPLAY_ANCHOR_TARGET else "#475467")
+            dash = " stroke-dasharray='5 4'" if (not is_dis and basis != EdgeBasis.CITES_CHAIN_DEED) else ""
+            marker = "arr-ok" if is_dis else ("arr-warn" if basis == EdgeBasis.DISPLAY_ANCHOR_TARGET else "arr-neutral")
+            trunk_x = x2 + 28
+            d_path = f"M {x1} {y1} L {trunk_x} {y1} L {trunk_x} {y2} L {x2 + 2} {y2}"
+            pill_w = max(92, len(basis_txt) * 6 + 16)
+            span_mid = (trunk_x + x1) // 2
+            pill_x = max(trunk_x + 8, min(x1 - pill_w - 8, span_mid - pill_w // 2))
+            pill_y = y1 - 10
+            edge_svg.append(
+                f"<g class='svg-edge' data-edge-type='{_E(etype)}' data-from='{_E(src)}' data-to='{_E(dst)}' data-basis='{_E(basis)}'>"
+                f"<path d='{d_path}' fill='none' stroke='{stroke}' stroke-width='1.8'{dash} marker-end='url(#{marker})'/>"
+                f"<rect x='{pill_x}' y='{pill_y}' width='{pill_w}' height='20' rx='10' fill='#ffffff' stroke='{stroke}' stroke-width='1'/>"
+                f"<text x='{pill_x + pill_w // 2}' y='{pill_y + 14}' text-anchor='middle' font-size='10.5' font-weight='600' fill='{stroke}'>{_E(basis_txt)}</text>"
+                f"</g>"
+            )
+
+    node_svg: List[str] = []
+    for n in nodes_list:
+        did = n["document_id"]
+        x, y = coords[did]
+        cls = _ROLE_CLASS.get(n["role"], "neutral")
+        fill, border, accent = _SVG_COLORS.get(cls, _SVG_COLORS["neutral"])
+        dash = " stroke-dasharray='5 4'" if cls == "missing" else ""
+        role_txt = _trunc(_ROLE_LABEL.get(n["role"], n["role"]), 24)
+        nat_txt = _trunc(n.get("nature") or ("Not in evidence" if cls == "missing" else "Deed"), 34)
+        date_txt = n["registration_date_raw"] if n["date_status"] != DATE_NOT_ON_RECORD else "Date not on record"
+        if n["role"] == NodeRole.ENCUMBRANCE or n.get("nature_category") == "MORTGAGE":
+            amt = _mortgage_amount_text(n.get("financials"), short=True) or "Amount not stated"
+            line3 = _trunc(f"{date_txt} · {amt}", 36)
+        elif cls == "missing":
+            line3 = "Cited parent — absent from record"
+        else:
+            fin = n.get("financials") or {}
+            con = fin.get("consideration_value_raw")
+            sub_bits = [date_txt]
+            if con:
+                sub_bits.append(con)
+            elif n.get("survey_number"):
+                sub_bits.append(f"SF {n['survey_number']}")
+            line3 = _trunc(" · ".join(sub_bits), 36)
+
+        anchor = _doc_anchor_id(did)
+        node_svg.append(
+            f"<g class='svg-node' data-doc-id='{_E(did)}' data-role='{_E(n['role'])}'>"
+            f"<a href='#{_E(anchor)}'>"
+            f"<rect x='{x}' y='{y}' width='{BOX_W}' height='{BOX_H}' rx='8' fill='{fill}' stroke='{border}' stroke-width='1.5'{dash}/>"
+            f"<rect x='{x}' y='{y}' width='6' height='{BOX_H}' rx='3' fill='{accent}'/>"
+            f"<text x='{x + 15}' y='{y + 23}' font-size='13.5' font-weight='700' fill='#1d2433'>Doc {_E(did)}</text>"
+            f"<text x='{x + BOX_W - 10}' y='{y + 22}' text-anchor='end' font-size='10' font-weight='600' fill='{accent}'>{_E(role_txt)}</text>"
+            f"<text x='{x + 15}' y='{y + 46}' font-size='12' fill='#344054'>{_E(nat_txt)}</text>"
+            f"<text x='{x + 15}' y='{y + 68}' font-size='11' fill='#667085'>{_E(line3)}</text>"
+            f"</a></g>"
+        )
+
+    defs = (
+        "<defs>"
+        "<marker id='arr-ok' viewBox='0 0 10 10' refX='8' refY='5' markerWidth='7' markerHeight='7' orient='auto-start-reverse'>"
+        "<path d='M 0 1 L 10 5 L 0 9 z' fill='#067647'/></marker>"
+        "<marker id='arr-warn' viewBox='0 0 10 10' refX='8' refY='5' markerWidth='7' markerHeight='7' orient='auto-start-reverse'>"
+        "<path d='M 0 1 L 10 5 L 0 9 z' fill='#b54708'/></marker>"
+        "<marker id='arr-risk' viewBox='0 0 10 10' refX='8' refY='5' markerWidth='7' markerHeight='7' orient='auto-start-reverse'>"
+        "<path d='M 0 1 L 10 5 L 0 9 z' fill='#b42318'/></marker>"
+        "<marker id='arr-neutral' viewBox='0 0 10 10' refX='8' refY='5' markerWidth='7' markerHeight='7' orient='auto-start-reverse'>"
+        "<path d='M 0 1 L 10 5 L 0 9 z' fill='#475467'/></marker>"
+        "</defs>"
+    )
+    svg = (
+        f"<svg viewBox='0 0 {svg_w} {svg_h}' width='{svg_w}' height='{svg_h}' role='img' "
+        f"aria-label='Title chain flow chart for document {_E(tree['target_document_id'])}'>"
+        f"{defs}{''.join(edge_svg)}{''.join(node_svg)}</svg>"
+    )
+    legend = (
+        "<div class='flow-legend'>"
+        "<span><i class='swatch' style='background:#ffffff;border-color:#344054'></i>Chain deed</span>"
+        "<span><i class='swatch' style='background:#eff8ff;border-color:#175cd3'></i>Target deed</span>"
+        "<span><i class='swatch' style='background:#fef3f2;border-color:#b42318'></i>Encumbrance / alteration</span>"
+        "<span><i class='swatch' style='background:#ecfdf3;border-color:#067647'></i>Discharge / release</span>"
+        "<span><i class='swatch' style='background:#fffaeb;border-color:#b54708'></i>Post-target / outside chain</span>"
+        "<span><i class='swatch' style='background:#f2f4f7;border-style:dashed;border-color:#98a2b3'></i>Cited, not on record</span>"
+        "</div>"
+    )
+    return (
+        "<div class='flow-panel'>"
+        "<h2>Title chain flow chart</h2>"
+        "<p class='flow-sub'>Generated directly from the verified graph in 07_title_tree.json. "
+        "Ownership flows top to bottom on the left; attached encumbrances, discharges and other records branch to the right with their recorded link basis. "
+        "Click any box to jump to its full card below.</p>"
+        f"{legend}<div class='flow-wrap'>{svg}</div></div>"
+    )
+
+
+def _render_boundaries_box(boundaries: Optional[Dict[str, Optional[str]]]) -> str:
+    b = boundaries or {}
+    rows = []
+    for key, label in (("north", "North"), ("south", "South"), ("east", "East"), ("west", "West")):
+        val = b.get(key)
+        if val:
+            rows.append(f"<dt>{label}</dt><dd>{_E(str(val))}</dd>")
+        else:
+            rows.append(f"<dt>{label}</dt><dd><span class='muted'>{_E(_NOT_STATED)}</span></dd>")
+    return (
+        "<div class='bounds-box'>"
+        "<div class='bounds-title'>Four boundaries (as stated in deed / EC)</div>"
+        f"<dl class='bounds-grid'>{''.join(rows)}</dl>"
+        "</div>"
+    )
 
 
 def _render_node(n: Dict[str, Any]) -> str:
     cls = _ROLE_CLASS.get(n["role"], "neutral")
+    anchor = _doc_anchor_id(n["document_id"])
     date_txt = n["registration_date_raw"] if n["date_status"] != DATE_NOT_ON_RECORD else "Date not on record"
-    head = f"<h3>{_E(n['document_id'])}"
+    head_title = f"<h3>Doc {_E(n['document_id'])}"
     if n.get("nature"):
-        head += f" &middot; {_E(n['nature'])}"
-    head += "</h3>"
-    meta = f"<div class='meta'><span class='badge {cls}'>{_E(_ROLE_LABEL.get(n['role'], n['role']))}</span> {_E(str(date_txt))}</div>"
-    rows = "".join([
-        _kv("From (executant)", n["executants"]),
-        _kv("To (claimant)", n["claimants"]),
-        _kv("Plot", n["plot"]),
-        _kv("Survey no.", n["survey_number"]),
-        _kv("Extent (sq.ft)", f"{n['extent_sqft']:,.2f}" if n["extent_sqft"] else None),
-        _kv("Cites", n["pr_cited"]),
-        _kv("Other citations not followed", n["unfollowed_citations"]),
-        _kv("Source", _prov_text(n["provenance"])),
-        _kv("Review items", n["handoff_candidate_ids"]),
-    ])
+        head_title += f" &middot; {_E(n['nature'])}"
+    head_title += "</h3>"
+
+    is_placeholder = n.get("evidence_status") == EVIDENCE_CITED_NOT_ON_RECORD
+    is_encumbrance = n["role"] == NodeRole.ENCUMBRANCE or n.get("nature_category") == "MORTGAGE"
+
+    # Prominent amount badge on encumbrance cards
+    amt_pill = ""
+    if not is_placeholder and is_encumbrance:
+        m_amt = _mortgage_amount_text(n.get("financials"), short=True)
+        if m_amt:
+            amt_pill = f"<span class='badge risk'>Amount: {_E(m_amt)}</span>"
+        else:
+            amt_pill = f"<span class='badge neutral'>Amount: {_E(_NOT_STATED)}</span>"
+
+    head = f"<div class='card-head'>{head_title}{amt_pill}</div>"
+    meta = f"<div class='meta'><span class='badge {cls}'>{_E(_ROLE_LABEL.get(n['role'], n['role']))}</span><span>{_E(str(date_txt))}</span></div>"
+
+    if is_placeholder:
+        rows = _kv("Unfollowed citations", n["unfollowed_citations"])
+        body_html = (
+            "<p class='muted' style='margin:6px 0 0;font-size:13.5px'>"
+            "This document is cited by its successor, but is not present in the deeds or EC records examined. "
+            "No date, parties, boundaries, amount or property details are shown.</p>"
+            + (f"<dl class='kv'>{rows}</dl>" if rows else "")
+        )
+        details_html = ""
+        bounds_html = ""
+    else:
+        fin = n.get("financials") or {}
+        loc = n.get("location") or {}
+        reg = n.get("registration") or {}
+
+        # Survey number row — never hide a rejected label
+        if n.get("survey_number_status") == T.SURVEY_LABEL_REJECTED or "SURVEY_LABEL_REJECTED" in (n.get("flags") or []):
+            survey_row = (
+                "<dt>Survey no.</dt>"
+                "<dd><span class='badge warn'>Not on record — source captured a field label instead of a survey code (confirm manually)</span></dd>"
+            )
+        else:
+            survey_row = _kv_or_missing("Survey no.", n.get("survey_number"))
+
+        # Amount row
+        if is_encumbrance:
+            amount_row = _kv_or_missing("Mortgage / loan amount", _mortgage_amount_text(fin))
+        else:
+            amount_row = _kv_or_missing("Consideration value", fin.get("consideration_value_raw"))
+
+        rows = "".join([
+            _kv_parties("From (executant)", n["executants"]),
+            _kv_parties("To (claimant)", n["claimants"]),
+            amount_row,
+            _kv_or_missing("SRO", reg.get("sro_name")),
+            _kv("Registration particulars", _reg_summary(reg)),
+            _kv("Location", _location_summary(loc)),
+            _kv_or_missing("Plot", n.get("plot")),
+            survey_row,
+            _kv_or_missing("Extent (sq.ft)", f"{n['extent_sqft']:,.2f}" if n.get("extent_sqft") else None),
+            _kv("Cites", n["pr_cited"]),
+            _kv("Other citations not followed", n["unfollowed_citations"]),
+            _kv("Source", _prov_text(n["provenance"]) or None),
+            _kv("Review items", n["handoff_candidate_ids"]),
+        ])
+        body_html = f"<dl class='kv'>{rows}</dl>"
+        bounds_html = _render_boundaries_box(n.get("boundaries"))
+
+        # Collapsible full details section (zero JS, native HTML5 <details>)
+        unit_bits = [
+            f"{lbl}: {loc[k]}"
+            for k, lbl in (("ward", "Ward"), ("block", "Block"), ("door", "Door"), ("flat", "Flat"), ("floor", "Floor"))
+            if loc.get(k)
+        ]
+        detail_rows = "".join([
+            _kv_or_missing("SRO name", reg.get("sro_name")),
+            _kv_or_missing("Book no.", reg.get("book_no")),
+            _kv_or_missing("Volume no.", reg.get("volume_no")),
+            _kv_or_missing("Page no.", reg.get("page_no")),
+            _kv_or_missing("Execution date", reg.get("execution_date")),
+            _kv_or_missing("Presentation date", reg.get("presentation_date")),
+            _kv_or_missing("Registration date", reg.get("registration_date") or n.get("registration_date_raw")),
+            _kv_or_missing("Village", loc.get("village")),
+            _kv_or_missing("Street", loc.get("street")),
+            _kv_or_missing("Taluk", loc.get("taluk")),
+            _kv_or_missing("District", loc.get("district")),
+            _kv_or_missing("Property type", loc.get("property_type")),
+            _kv("Unit / address details", " · ".join(unit_bits)) if unit_bits else "",
+            _kv_or_missing("Consideration value", fin.get("consideration_value_raw")),
+            _kv_or_missing("Market value", fin.get("market_value_raw")),
+            _kv_parties("All executants", n["executants"]),
+            _kv_parties("All claimants", n["claimants"]),
+            _kv_or_missing("Schedule remarks", n.get("schedule_remarks")),
+            _kv_or_missing("Source provenance", _prov_text(n["provenance"]) or None, missing_text="Not on record"),
+        ])
+        details_html = (
+            "<details class='more'>"
+            "<summary>Full registration &amp; property details</summary>"
+            f"<dl class='kv'>{detail_rows}</dl>"
+            "</details>"
+        )
+
     finds = []
     for f in n["findings"]:
-        finds.append(f"<span class='badge {'risk' if f.get('severity') in ('HIGH_RISK_DEFECT', 'HIGH') else 'warn'}'>"
-                     f"{_E(_finding_sentence(f))}</span>")
+        is_high = (
+            f.get("severity") in ("HIGH_RISK_DEFECT", "HIGH")
+            or (f.get("kind") == "ENCUMBRANCE_STATUS" and "NO_DISCHARGE" in str(f.get("status") or ""))
+        )
+        finds.append(f"<span class='badge {'risk' if is_high else 'warn'}'>{_E(_finding_sentence(f))}</span>")
     flags = "".join(f"<span class='badge neutral'>{_E(_FLAG_LABELS.get(fl, fl.replace('_', ' ').capitalize()))}</span>"
                     for fl in n["flags"])
     extras = f"<div class='flags'>{''.join(finds)}{flags}</div>" if (finds or flags) else ""
-    return f"<div class='card {cls}'>{head}{meta}<dl class='kv'>{rows}</dl>{extras}</div>"
+    return f"<div id='{_E(anchor)}' class='card {cls}'>{head}{meta}{body_html}{bounds_html}{extras}{details_html}</div>"
 
 
 def render_title_tree_html(tree: Dict[str, Any]) -> str:
@@ -890,8 +1485,9 @@ def render_title_tree_html(tree: Dict[str, Any]) -> str:
         for k in kids:
             basis = next((e["basis"] for e in tree["edges"]
                           if e["from"] == k and e["to"] == doc_id and e["edge_type"] != EdgeType.OWNERSHIP_LINK), "")
+            basis_lbl = _EDGE_BASIS_LABELS.get(basis, basis.replace("_", " ").lower())
             out.append(_render_node(nodes[k])
-                       + f"<div class='meta' style='margin:-4px 0 0 4px'>attached because: {_E(basis.replace('_', ' ').lower())}</div>"
+                       + f"<div class='meta' style='margin:-4px 0 0 4px'>Attached because: {_E(basis_lbl)}</div>"
                        + _attached(k, depth + 1))
         return f"<div class='attached'>{''.join(out)}</div>"
 
@@ -906,8 +1502,9 @@ def render_title_tree_html(tree: Dict[str, Any]) -> str:
                 extra = f" &middot; unaccounted owner(s): {_E(', '.join(e['unaccounted_predecessor_owners']))}"
             if str(e.get("date_order", "")).startswith("ANOMALY"):
                 extra += " &middot; <b>date order anomaly</b>"
+            cont_lbl = _CONTINUITY_LABELS.get(cont, cont.replace("_", " "))
             parts.append(f"<div class='link'>&darr; <span class='badge {_CONTINUITY_CLASS.get(cont, 'neutral')}'>"
-                         f"{_E(cont.replace('_', ' '))}</span> <span>{_E(str(e.get('legal_bridge', '')).replace('_', ' ').lower())}{extra}</span></div>")
+                         f"{_E(cont_lbl)}</span> <span>{_E(str(e.get('legal_bridge', '')).replace('_', ' ').lower())}{extra}</span></div>")
         parts.append(_render_node(nodes[d]) + _attached(d))
 
     top_cls = "ok" if top["top_status"] == ChainTopStatus.NO_PARENT_CITED else "warn"
@@ -949,6 +1546,7 @@ def render_title_tree_html(tree: Dict[str, Any]) -> str:
         f"<span class='badge neutral'>{_E(str(summary.get('node_count')))} record(s), {_E(str(summary.get('edge_count')))} link(s)</span>",
         ver_html,
     ])
+    flowchart_html = _render_flowchart_svg(tree)
     return (
         "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -957,6 +1555,8 @@ def render_title_tree_html(tree: Dict[str, Any]) -> str:
         f"<div class='sub'>Ownership history reconstructed from the registered documents on record ({_E(tree.get('run_label') or 'run')}). "
         "Oldest document first.</div>"
         f"<div class='badges'>{badges}</div>{ver_warn}{anchor_warn}{top_note}"
+        f"{flowchart_html}"
+        "<h2 class='section-title'>Document-by-document details</h2>"
         f"{''.join(parts)}{ext_html}"
         f"<div class='disc'>{_E(str(tree.get('scrutiny_disclaimer') or ''))}</div>"
         "</div></body></html>"

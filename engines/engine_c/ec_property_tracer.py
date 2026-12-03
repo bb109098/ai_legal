@@ -290,7 +290,14 @@ def tx_provenance(tx: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     ec_serial = tx.get("ec_serial")
     if ec_serial is None:
         ec_serial = rp.get("serial_no")
-    source_pdf = str(tx.get("source_pdf") or sm.get("source_pdf") or "")
+    src_pdfs = [s for s in (tx.get("source_pdfs") or []) if s]
+    raw_pdf = (
+        tx.get("source_pdf")
+        or sm.get("source_pdf")
+        or tx.get("_source_pdf")
+        or (src_pdfs[0] if src_pdfs else "")
+    )
+    source_pdf = os.path.basename(str(raw_pdf)) if raw_pdf else ""
     source_page = tx.get("source_page")
     if source_page is None:
         source_page = sm.get("source_page")

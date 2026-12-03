@@ -1134,6 +1134,7 @@ class TitleScrutinyEngine:
             lenders = [cls._display_party(p) for p in T.party_names(tx, "claimants")]
             if cat == "MORTGAGE":
                 dis_id, considered = _verify_discharge(d_id, tx)
+                fin = tx.get("financials") or {}
                 rec = {
                     "mortgage_document_id": d_id,
                     "registration_date": (tx.get("registration_particulars", {}).get("dates", {}) or {}).get("registration_date", ""),
@@ -1141,6 +1142,8 @@ class TitleScrutinyEngine:
                     "encumbrance_type": "MORTGAGE",
                     "mortgagor": [cls._display_party(p) for p in T.party_names(tx, "executants")],
                     "lender": lenders,
+                    "consideration_value_raw": fin.get("consideration_value_raw"),
+                    "market_value_raw": fin.get("market_value_raw"),
                     "status": MortgageStatus.DISCHARGED_ON_RECORD if dis_id else MortgageStatus.NO_DISCHARGE_ON_RECORD,
                     "matching_discharge_deed": dis_id,
                     "discharge_verification": considered,
@@ -1616,6 +1619,33 @@ class TitleScrutinyEngine:
             target_doc_id=target_doc_id,
         )
 
+        target_district = str(primary_schedule.get("district") or "").strip()
+        target_taluk = str(primary_schedule.get("taluk") or "").strip()
+        target_sro = str((root_entry.get("registration_particulars") or {}).get("sro_name") or "").strip()
+        for meta_file in ("03_engine_a_canonical_payload.json", "01_portal_summary.json"):
+            mp = os.path.join(run_dir, meta_file)
+            if not os.path.isfile(mp):
+                continue
+            try:
+                with open(mp, "r", encoding="utf-8") as mfp:
+                    md = json.load(mfp)
+            except Exception:
+                continue
+            if not target_district:
+                target_district = str(
+                    md.get("target_district")
+                    or ((md.get("schedules") or [{}])[0].get("district") if isinstance(md.get("schedules"), list) and md.get("schedules") else "")
+                    or ""
+                ).strip()
+            if not target_taluk:
+                target_taluk = str(
+                    md.get("target_taluk")
+                    or ((md.get("schedules") or [{}])[0].get("taluk") if isinstance(md.get("schedules"), list) and md.get("schedules") else "")
+                    or ""
+                ).strip()
+            if not target_sro:
+                target_sro = str(md.get("target_sro_name") or md.get("sro_name") or "").strip()
+
         report_data = {
             "title_scrutiny_audit": {
                 "engine_version": "Engine C 3.0 (Deterministic EC Tracer)",
@@ -1631,6 +1661,9 @@ class TitleScrutinyEngine:
                     "extent_kind": target_fp["extent_kind"],
                     "property_class": target_fp["property_class"],
                     "boundaries": target_boundaries,
+                    "district": target_district or None,
+                    "taluk": target_taluk or None,
+                    "sro_name": target_sro or None,
                     "identity_fingerprint": {k: v for k, v in target_fp.items() if k not in ("boundary_raw",)},
                 },
                 "extraction_integrity": extraction_integrity,

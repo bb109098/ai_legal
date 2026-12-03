@@ -737,6 +737,9 @@ class ECMasterMerger:
                 "pr_lineage": entry.get("pr_lineage", {}),
                 "document_remarks": entry.get("document_remarks", ""),
                 "discovered_in_surveys": entry.get("discovered_in_surveys", []),
+                "source_pdf": os.path.basename(
+                    entry.get("_source_pdf") or (entry.get("source_pdfs") or [""])[0] or ""
+                ),
                 "source_pdfs": entry.get("source_pdfs", []),
                 "_source_pdf": entry.get("_source_pdf", ""),
                 "ledger_flags": list(entry.get("ledger_flags") or []),
