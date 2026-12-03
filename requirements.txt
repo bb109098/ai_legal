@@ -5,3 +5,8 @@ reportlab>=3.6.0
 pypdf>=3.0.0
 urllib3>=1.26.0
 pdfplumber>=0.10.0
+
+# Local web app (browser front end + local back end)
+fastapi>=0.110
+uvicorn>=0.27
+python-multipart>=0.0.9

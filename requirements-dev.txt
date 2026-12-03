@@ -1,4 +1,5 @@
 pytest>=7.0
+httpx>=0.25  # FastAPI TestClient for webapp tests
 
 # Optional: browser fetch mode on the PC (not required for unit tests).
 # playwright

@@ -23,6 +23,9 @@ AI_LEGAL_CAPTCHA_MODE:
   ocr    — OCR only; CAPTCHA_UNSOLVED if those attempts fail.
   manual — typed prompt only (Tk in the desktop app, CLI otherwise).
 
+AI_LEGAL_CAPTCHA_RELAY_DIR (set by the local web app): the typed prompt becomes a file hand-off to the
+browser UI (RelayCaptchaSolver) instead of a Tk dialog. Use with AI_LEGAL_CAPTCHA_MODE=manual.
+
 Aliases: human → manual; human_then_ocr → auto. Captcha retries never trip
 the search/print circuit breaker. Never log the code, cookies, or CSRF.
 Per-attempt timing/outcome (no code) is appended to the gitignored data/captcha_stats.jsonl.
@@ -86,7 +89,7 @@ def sanitize_captcha_text(raw: Optional[str]) -> str:
 
 def display_available() -> bool:
     """True when a Tk window or an interactive terminal can collect a typed code."""
-    if sys.platform == "win32":
+    if sys.platform == "win32" or relay_dir():
         return True
     if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
         return True
@@ -211,7 +214,76 @@ class TkCaptchaSolver:
         return result["code"]
 
 
+RELAY_DIR_ENV = "AI_LEGAL_CAPTCHA_RELAY_DIR"
+RELAY_TIMEOUT_SECONDS = 300
+
+
+class RelayCaptchaSolver:
+    """Hand the official image to a local web UI through files, then wait for the typed code.
+
+    The local web app sets AI_LEGAL_CAPTCHA_RELAY_DIR for the pipeline process. This solver writes
+    ``captcha_request.png`` + ``captcha_request.json`` there, polls for ``captcha_answer.json``,
+    then deletes all three. The code is typed by a person; it is never logged here.
+    """
+
+    def __init__(self, relay_dir: str, timeout: float = RELAY_TIMEOUT_SECONDS, poll: float = 0.4):
+        self.dir = relay_dir
+        self.timeout = timeout
+        self.poll = poll
+
+    def _paths(self):
+        return (
+            os.path.join(self.dir, "captcha_request.png"),
+            os.path.join(self.dir, "captcha_request.json"),
+            os.path.join(self.dir, "captcha_answer.json"),
+        )
+
+    def solve(self, image_bytes: bytes) -> Optional[str]:
+        import json
+
+        if not image_bytes:
+            return None
+        png, meta, ans = self._paths()
+        os.makedirs(self.dir, exist_ok=True)
+        req_id = uuid.uuid4().hex
+        for p in (ans,):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+        try:
+            with open(png, "wb") as fh:
+                fh.write(image_bytes)
+            with open(meta, "w", encoding="utf-8") as fh:
+                json.dump({"id": req_id, "created": time.time()}, fh)
+            deadline = time.time() + self.timeout
+            while time.time() < deadline:
+                if os.path.isfile(ans):
+                    try:
+                        with open(ans, "r", encoding="utf-8") as fh:
+                            data = json.load(fh)
+                    except (OSError, ValueError):
+                        time.sleep(self.poll)
+                        continue
+                    if data.get("id") == req_id:
+                        return sanitize_captcha_text(str(data.get("code") or "")) or None
+                time.sleep(self.poll)
+            return None
+        finally:
+            for p in (png, meta, ans):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+
+def relay_dir() -> str:
+    return (os.environ.get(RELAY_DIR_ENV) or "").strip()
+
+
 def human_solver() -> CaptchaSolver:
+    if relay_dir():
+        return RelayCaptchaSolver(relay_dir())
     if sys.platform == "win32" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
         return TkCaptchaSolver()
     return CliCaptchaSolver()

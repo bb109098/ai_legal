@@ -76,3 +76,6 @@ data/rest_device_uuid.txt
 
 # Local pytest install used with system site-packages. Never commit.
 .pytest-libs/
+
+# Local web app cases (uploads, run folders, reports). Never commit.
+webapp_data/
