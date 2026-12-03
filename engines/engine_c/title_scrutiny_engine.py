@@ -111,6 +111,49 @@ LLM_HANDOFF_REQUIRED_KEYS: Tuple[str, ...] = (
     "summary_facts",
 )
 
+# Frozen per-reason_code schema for `summary_facts`: strictly structured enum/scalar/pointer
+# fields only (no free-text narrative, no verbatim remarks, no raw personal names/PII).
+LLM_HANDOFF_SUMMARY_FACTS_KEYS: Dict[str, Tuple[str, ...]] = {
+    LLMHandoffReasonCode.PARKED_FUNNEL_ROW: (
+        "funnel_bucket",
+        "funnel_audit_code",
+        "compare_identity_disposition",
+        "nature_category",
+        "survey_relation",
+        "ext_ratio",
+        "tripwire_triggered",
+        "tripwire_basis",
+        "orientation_shift_suspected",
+        "orientation_shift_type",
+        "cross_script_boundaries",
+    ),
+    LLMHandoffReasonCode.TRIPWIRE_ADVERSE_ESCALATION: (
+        "funnel_bucket",
+        "funnel_audit_code",
+        "nature_category",
+        "cited_chain_docs",
+        "tripwire_basis",
+    ),
+    LLMHandoffReasonCode.CHAIN_BREAK_OR_GAP: (
+        "predecessor_doc_id",
+        "successor_doc_id",
+        "continuity_status",
+        "legal_bridge",
+        "unaccounted_owner_count",
+        "unverified_pending_ec",
+    ),
+    LLMHandoffReasonCode.MISSING_PR_DEED: (
+        "issue",
+        "target_doc_id",
+    ),
+    LLMHandoffReasonCode.UNVERIFIED_DISCHARGE_RECEIPT: (
+        "mortgage_document_id",
+        "candidate_receipt_id",
+        "candidate_nature_category",
+        "failed_verification_checks",
+    ),
+}
+
 
 class TitleScrutinyEngine:
     """
@@ -246,8 +289,7 @@ class TitleScrutinyEngine:
         Only carries minimal document pointers and compact structured facts; never
         embeds raw PDF binaries, raw personal addresses, or full narrative text.
         """
-        candidates: List[Dict[str, Any]] = []
-        seq = 0
+        raw_items: List[Dict[str, Any]] = []
 
         def _append(
             reason_code: str,
@@ -255,11 +297,7 @@ class TitleScrutinyEngine:
             prov: Dict[str, Any],
             summary_facts: Dict[str, Any],
         ) -> None:
-            nonlocal seq
-            seq += 1
-            candidates.append({
-                "candidate_id": f"HND-{seq:03d}",
-                "schema_version": LLM_HANDOFF_SCHEMA_VERSION,
+            raw_items.append({
                 "reason_code": reason_code,
                 "document_id": document_id,
                 "ec_serial": prov.get("ec_serial"),
@@ -390,6 +428,43 @@ class TitleScrutinyEngine:
                             "failed_verification_checks": failed_checks,
                         },
                     )
+
+        # Canonical deterministic sort so HND-001.. IDs are 100% stable across repeated
+        # runs regardless of EC ledger row order or dict iteration order.
+        reason_rank = {code: idx for idx, code in enumerate(ALL_LLM_HANDOFF_REASON_CODES)}
+
+        def _sort_key(item: Dict[str, Any]) -> Tuple[Any, ...]:
+            try:
+                ec_ser = int(item.get("ec_serial") or 0)
+            except (TypeError, ValueError):
+                ec_ser = 0
+            try:
+                src_pg = int(item.get("source_page") or 0)
+            except (TypeError, ValueError):
+                src_pg = 0
+            return (
+                reason_rank.get(item["reason_code"], 999),
+                str(item.get("document_id") or ""),
+                ec_ser,
+                str(item.get("source_pdf") or ""),
+                src_pg,
+                json.dumps(item.get("summary_facts") or {}, sort_keys=True, ensure_ascii=False),
+            )
+
+        raw_items.sort(key=_sort_key)
+        candidates: List[Dict[str, Any]] = []
+        for idx, item in enumerate(raw_items, 1):
+            candidates.append({
+                "candidate_id": f"HND-{idx:03d}",
+                "schema_version": LLM_HANDOFF_SCHEMA_VERSION,
+                "reason_code": item["reason_code"],
+                "document_id": item["document_id"],
+                "ec_serial": item["ec_serial"],
+                "source_pdf": item["source_pdf"],
+                "source_page": item["source_page"],
+                "source_page_end": item["source_page_end"],
+                "summary_facts": item["summary_facts"],
+            })
 
         return candidates
 

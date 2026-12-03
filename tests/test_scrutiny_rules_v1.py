@@ -33,6 +33,7 @@ from engines.engine_c.title_scrutiny_engine import (
     ALL_LLM_HANDOFF_REASON_CODES,
     LLM_HANDOFF_REQUIRED_KEYS,
     LLM_HANDOFF_SCHEMA_VERSION,
+    LLM_HANDOFF_SUMMARY_FACTS_KEYS,
     ChainContinuityStatus,
     ExtentRelationCode,
     LLMHandoffReasonCode,
@@ -619,13 +620,14 @@ def test_llm_handoff_candidates_frozen_schema_all_5_reason_codes_and_zero_pii(tm
     cands = audit["llm_handoff_candidates"]
     assert len(cands) >= 5
 
-    # Exact frozen key set & sequential candidate_id on every item
+    # Exact frozen key set, frozen per-reason summary_facts schema & sequential candidate_id
     emitted_reasons = set()
     for idx, c in enumerate(cands, 1):
         assert tuple(c.keys()) == LLM_HANDOFF_REQUIRED_KEYS
         assert c["candidate_id"] == f"HND-{idx:03d}"
         assert c["schema_version"] == "1.0"
         assert c["reason_code"] in ALL_LLM_HANDOFF_REASON_CODES
+        assert tuple(c["summary_facts"].keys()) == LLM_HANDOFF_SUMMARY_FACTS_KEYS[c["reason_code"]]
         emitted_reasons.add(c["reason_code"])
         # PII guard: raw executant personal name must never leak into summary_facts
         facts_json = json.dumps(c["summary_facts"])
@@ -638,6 +640,15 @@ def test_llm_handoff_candidates_frozen_schema_all_5_reason_codes_and_zero_pii(tm
             assert c["summary_facts"]["funnel_audit_code"] in F.ALL_AUDIT_CODES
 
     assert emitted_reasons == set(ALL_LLM_HANDOFF_REASON_CODES)
+
+    # Order-independence stability check: reversing ledger input order produces identical HND-001.. IDs
+    run_rev = _write_run(
+        tmp_path / "reversed_order",
+        [target, parent],
+        list(reversed([parent, target, parked_row, tripwire_adv, mort, bad_receipt])),
+    )
+    audit_rev = TitleScrutinyEngine.scrutinize_run(run_rev, target_plot="26")["title_scrutiny_audit"]
+    assert audit_rev["llm_handoff_candidates"] == cands
 
 
 # ---------------------------------------------------------------------------
