@@ -176,3 +176,45 @@ Certificate title: EXTRACT FROM THE TOWN SURVEY LAND REGISTER. It matches the re
 - Printed 04-12-2026 at **13:51:22** (Asia/Calcutta), PDF created 13:51:24 IST
 
 No application code was changed in this pass.
+
+## 8. Multi-extract inventory and light probe (14:08–14:11 IST, 4 Dec 2026)
+
+Owner request (t164u): check FMB, patta, A-register, rural patta, natham, and urban the same way urban TSLR was proven captcha-free via `getTSLRExtractPdf`.
+
+Source: the already-pulled APK under `captures/raw/nilam_apk/` (`config.json`, `libapp.so` strings). No HTTP Toolkit, no Frida, no unpinning. Browser User-Agent. No captcha was fetched or solved. No cookies or tokens were logged. New files stayed in gitignored `output/nilam_multi_probe_20261204_140851/`. **No new extract PDF was obtained in this pass.** The earlier urban TSLR PDF remains at `output/nilam_tslr_probe_20261204_135122/TslrExtractMobile_15_01_002_017_0014_13_0.pdf`.
+
+Cursor handoff: `docs/CURSOR_NILAM_MULTI_EXTRACT_PLAN.md`.
+
+### What the app menus map to
+
+There is no separate “Patta” menu and no separate “Natham extract” endpoint. **Rural patta is Chitta Extract** (Patta No or Survey No). **Natham is a Rural/Natham filter** on Chitta (`nathamRural` in LGD display) plus a `natham_enabled` attribute on rural taluk rows. FMB and urban TSLR sketch go to `collabland-tn.gov.in`. Type of Land uses `AregisterGovPriEnglish` and has no captcha field in the form.
+
+### Live results (22 calls)
+
+| # | Family | Result |
+|---|---|---|
+| 1–2 | Rural combo `DistrictEnglish` | OPTIONS 202; POST empty body HTTP 200 XML, 38 rural districts, no cookie. Tiruchirappalli is `name='15'`. **Rural combo is open and public.** |
+| 3–4 | `AregisterEnglish` empty, no captcha | OPTIONS 202; POST HTTP 200 `<captcha><response name='Captcha' value='false'/></captcha>`. **Captcha required** on this path. |
+| 5–6 | `AregisterGovPriEnglish` empty | OPTIONS 202; POST **HTTP 500** (generic Tomcat page). Inconclusive. |
+| 7–8 | `ChittaExtractEnglish` empty, no captcha | Same `captcha=false` XML as A-register. **Captcha required** on this path. |
+| 9–12 | CollabLand `ViewMap/pdf` rural + urban, no params (OPTIONS/GET) | **HTTP 404**. |
+| 13 | Twin context `http://tamilnilam.tn.gov.in:8080/tnilam_MobileApp/AregisterEnglish` | **HTTP 404**. No non-`_Captcha` sibling context. |
+| 14–15 | Rural `TalukEnglish` / `VillageEnglish` with urban-style key `district=15` | HTTP 200 XML: `Enter valid DistrictCode` / `Enter valid DistrictCode and TalukCode`. |
+| 16 | Twin `AregisterEnglishPdf` | **HTTP 404**. |
+| 17 | `AregisterGovPriEnglish` with fields, no captcha | **HTTP 500** again. Stopped this family. |
+| 18 | `AregisterEnglish` with fields, no captcha | Same `captcha=false` XML. Gate runs even when fields are present. Chitta-with-fields was skipped as the same gate. |
+| 19–20 | Rural FMB path `/15/Title/Title/1/0` and query string (cascade had failed, so codes were invalid) | **HTTP 404**. |
+| 21 | Urban sketch path with the **known-good** survey 13/0 codes `/15/01/002/017/0014/13/0` | **HTTP 404**. Path shape is wrong, or the contract is not a simple path. |
+| 22 | `TalukEnglish` with `DistrictCode=15` (confirmation after the failed lowercase key) | HTTP 200 XML, 10 Trichy taluks, no cookie. Most rows have `natham_enabled='Y'`; Tiruchirappalli East (`11`) has `natham_enabled='null'`. **Rural combo keys are PascalCase `DistrictCode`, not `district`.** |
+
+Slightly over the ~15–20 live-call cap because call 22 was needed to confirm the rural combo key after 14–15 failed. No further village cascade or extract was run after that.
+
+### Takeaway
+
+- Urban TSLR via `getTSLRExtractPdf` remains the only proven captcha-free **extract PDF**.
+- Rural district/taluk combo loaders are open, but use `DistrictCode` (and almost certainly `TalukCode` / `VillageCode`).
+- Official rural A-register and Chitta/patta paths require a captcha. No Pdf-style twin was found on the obvious names.
+- Type of land, FMB, and urban TSLR sketch are not yet proven. Do not implement live callers for them until a PDF or a clean non-500/non-404 response exists.
+- Natham needs no separate host.
+
+No application code was changed in this pass.
