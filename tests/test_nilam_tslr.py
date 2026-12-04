@@ -231,6 +231,9 @@ def test_route_flag_defaults_to_off(monkeypatch):
     assert tslr_route() == "off"
 
 
-def test_no_pipeline_module_imports_the_helper():
-    for rel in ("run_scrutiny_pipeline.py", "engines/engine_b/ec_engine_orchestrator.py", "engines/engine_a/engine_a_core.py"):
+def test_only_the_pipeline_flag_gate_uses_the_helper():
+    for rel in ("engines/engine_b/ec_engine_orchestrator.py", "engines/engine_a/engine_a_core.py",
+                "engines/engine_c/title_scrutiny_engine.py"):
         assert "nilam_tslr" not in (REPO / rel).read_text(encoding="utf-8")
+    pipeline = (REPO / "run_scrutiny_pipeline.py").read_text(encoding="utf-8")
+    assert "if tslr_route() == ROUTE_NILAM_PDF:" in pipeline

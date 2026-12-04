@@ -478,6 +478,21 @@ Example:
         ec_route=args.ec_route,
     )
 
+    # Optional urban TSLR from the official portal (captcha-free). Off unless AI_LEGAL_TSLR_ROUTE=nilam_pdf.
+    # It only places a checked PDF in <run>/revenue_records/; Engine C below stays offline.
+    _engine_r_dir = os.path.join(ROOT_DIR, "engines", "engine_r")
+    if _engine_r_dir not in sys.path:
+        sys.path.insert(0, _engine_r_dir)
+    from engines.engine_r.nilam_tslr_http import tslr_route, ROUTE_NILAM_PDF
+    if tslr_route() == ROUTE_NILAM_PDF:
+        from nilam_tslr_flow import fetch_urban_tslr_for_run
+        print("\n[*] Fetching the urban Town Survey Land Register extract (official portal, no captcha)...")
+        revenue_fetch = fetch_urban_tslr_for_run(run_folder, log=print)
+        print("[*] Land register extract: %s%s" % (revenue_fetch.get("status"),
+              (" - " + str(revenue_fetch.get("message"))) if revenue_fetch.get("message") else ""))
+        if revenue_fetch.get("status") == "FETCHED":
+            progress_events.note("We also obtained the official land register extract for your property and checked it against your document.")
+
     # =========================================================================
     # STEP 3: ENGINE C (TITLE SCRUTINY & CONVEYANCING ENGINE)
     # =========================================================================
