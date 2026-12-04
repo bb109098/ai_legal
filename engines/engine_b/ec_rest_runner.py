@@ -27,6 +27,7 @@ from engines.engine_b.ec_constants import rest_cooldown_jitter_s, rest_cooldown_
 from engines.engine_b.ec_rest_footer import (
     FooterCountError,
     extract_pdf_text,
+    parse_data_availability_from_text,
     parse_entry_count_from_text,
     parse_search_period_from_text,
 )
@@ -216,14 +217,24 @@ def official_village_units(
 
     names: List[str] = []
     skipped: List[str] = []
+    lower_lookup: Dict[str, str] = {}
+    for k in village_ids:
+        kl = (k or "").strip().lower()
+        if kl and kl not in lower_lookup:
+            lower_lookup[kl] = k
 
     def _consider(name: str) -> None:
         label = (name or "").strip()
         if not label:
             return
+        matched_key = None
         if label in village_ids:
-            if label not in names:
-                names.append(label)
+            matched_key = label
+        elif label.lower() in lower_lookup:
+            matched_key = lower_lookup[label.lower()]
+        if matched_key is not None:
+            if matched_key not in names:
+                names.append(matched_key)
         else:
             if label not in skipped:
                 skipped.append(label)
@@ -251,6 +262,30 @@ def _filename_date(text: str) -> str:
 def official_pdf_filename(query_id: str, date_start: str, date_end: str) -> str:
     qid = re.sub(r"[^A-Za-z0-9_.-]+", "_", query_id or "union")
     return "ec_rest_%s_%s_to_%s.pdf" % (qid, _filename_date(date_start), _filename_date(date_end))
+
+
+def _save_rejected_pdf(
+    downloads_dir: str,
+    query_id: str,
+    date_start: str,
+    date_end: str,
+    reason: str,
+    pdf_bytes: bytes,
+) -> Optional[str]:
+    if not downloads_dir or not pdf_bytes:
+        return None
+    try:
+        rej_dir = os.path.join(downloads_dir, "rejected_rest")
+        os.makedirs(rej_dir, exist_ok=True)
+        qid = re.sub(r"[^A-Za-z0-9_.-]+", "_", query_id or "union")
+        tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", reason or "rejected")
+        fname = "rejected_%s_%s_to_%s_%s.pdf" % (qid, _filename_date(date_start), _filename_date(date_end), tag)
+        path = os.path.join(rej_dir, fname)
+        with open(path, "wb") as f:
+            f.write(pdf_bytes)
+        return path
+    except Exception:
+        return None
 
 
 def _save_official_pdf(downloads_dir: str, query_id: str, date_start: str, date_end: str, pdf_bytes: bytes) -> str:
@@ -499,6 +534,7 @@ def _run_one_union(
 
     cache: Dict[Tuple[str, str], ClassifiedRestResponse] = {}
     header_check: Dict[Tuple[str, str], str] = {}
+    data_avail_map: Dict[Tuple[str, str], Optional[Dict[str, str]]] = {}
     pdf_seen = {"n": 0}
     empty_child = {"n": 0}
     hits = {"n": 0}
@@ -542,7 +578,11 @@ def _run_one_union(
                 text = extract_pdf_text(resp.pdf_bytes or b"")
                 count = parse_entry_count_from_text(text)
             except FooterCountError as exc:
+                _save_rejected_pdf(downloads_dir, qid, start, end, "FOOTER_COUNT", resp.pdf_bytes or b"")
                 raise RestSplitError("FOOTER_COUNT", str(exc), date_start=start, date_end=end)
+            data_avail = parse_data_availability_from_text(text)
+            if data_avail:
+                data_avail_map[(start, end)] = {"start": data_avail[0], "end": data_avail[1]}
             period = parse_search_period_from_text(text)
             if period is None:
                 header_check[(start, end)] = "header period not readable"
@@ -556,14 +596,26 @@ def _run_one_union(
                 except ValueError:
                     same = False
                 if not same:
+                    rej_path = _save_rejected_pdf(downloads_dir, qid, start, end, "WINDOW_MISMATCH", resp.pdf_bytes or b"")
+                    rej_note = (" (saved to %s)" % os.path.basename(rej_path)) if rej_path else ""
                     raise RestSplitError(
                         "WINDOW_MISMATCH",
-                        "asked for %s to %s but the certificate header says %s to %s; reply not used"
-                        % (start, end, period[0], period[1]),
+                        "asked for %s to %s but the certificate header says %s to %s; reply not used%s"
+                        % (start, end, period[0], period[1], rej_note),
                         date_start=start,
                         date_end=end,
                     )
                 header_check[(start, end)] = "header period matches"
+                if data_avail:
+                    try:
+                        if parse_rest_date(data_avail[1]) < parse_rest_date(end):
+                            _safe_log(
+                                log,
+                                "      [i] %s to %s: portal village data availability ends %s; certificate Search Period matches requested range."
+                                % (start, end, data_avail[1]),
+                            )
+                    except ValueError:
+                        pass
             if int(count) > rest_max_download_records():
                 _safe_log(
                     log,
@@ -618,8 +670,12 @@ def _run_one_union(
             "To check how many records exist for your survey numbers, please type the security code shown.",
             "Record count check",
         )
+        count_union = dict(union)
+        count_union["official_villages"] = [(u.sur_village_id, u.village_name) for u in units]
+        if units and units[0].surveys:
+            count_union["surveys"] = [(s.survey_no, s.survey_subdiv) for s in units[0].surveys]
         try:
-            site_probe = count_source(union)
+            site_probe = count_source(count_union)
         except CountSourceUnavailable as exc:
             _safe_log(log, "      [!] The website record count is not available (%s). Counting over REST instead." % exc.reason)
         except WebsiteDailyLimit as exc:
@@ -727,6 +783,7 @@ def _run_one_union(
             "pdf_saved": None,
             "fullwidth_pdf": None,
             "verification": header_check.get((window.date_start, window.date_end), ""),
+            "data_availability": data_avail_map.get((window.date_start, window.date_end)),
             "website_count": site_counts.get((window.date_start, window.date_end)),
         }
         if window.status == "nil" or int(window.count or 0) == 0:

@@ -509,6 +509,14 @@ class ECEngineOrchestrator:
                     return ECPortalClient.init_ec_session(sess, log_callback=log)
             return ECPortalClient.init_ec_session(sess, log_callback=log)
 
+        MAX_LEGACY_ACK_MISMATCH = 2
+        legacy_ack_mismatch_counts: Dict[str, int] = {}
+
+        def _legacy_sro_key(sro_info_or_name: Any) -> str:
+            if isinstance(sro_info_or_name, dict):
+                return str(sro_info_or_name.get("sro_name") or sro_info_or_name.get("sro_id") or "").strip().lower()
+            return str(sro_info_or_name or "").strip().lower()
+
         def run_search_with_halving(
             cur_start: str,
             cur_end: str,
@@ -527,6 +535,16 @@ class ECEngineOrchestrator:
             if EngineACore.DAILY_LIMIT_HIT:
                 fail = ECPortalClient.daily_limit_result("skipped (limit reached earlier)")
                 _record_window(base_job_id, cur_start, cur_end, fail)
+                return [fail]
+            sro_k = _legacy_sro_key(sro_info)
+            if legacy_ack_mismatch_counts.get(sro_k, 0) >= MAX_LEGACY_ACK_MISMATCH:
+                fail = {
+                    "success": False,
+                    "nil": False,
+                    "pdf_status": "WEBSITE_PRINT_SCOPE_BLOCKED",
+                    "error": f"stopped after {MAX_LEGACY_ACK_MISMATCH} ACK_COUNT_MISMATCH print failures for {sro_info.get('sro_name')}",
+                }
+                _record_window(base_job_id, cur_start, cur_end, fail, reason=fail["error"])
                 return [fail]
             log(f"      [Step] Querying interval {cur_start} to {cur_end} (depth={depth})...")
 
@@ -660,6 +678,19 @@ class ECEngineOrchestrator:
                     collected_pdf_paths.append(res["pdf_saved"])
                 if res.get("records"):
                     collected_survey_records.extend(res["records"])
+                if str(res.get("pdf_status") or "") == "ACK_COUNT_MISMATCH":
+                    sro_k = _legacy_sro_key(sro_info)
+                    legacy_ack_mismatch_counts[sro_k] = legacy_ack_mismatch_counts.get(sro_k, 0) + 1
+                    if legacy_ack_mismatch_counts[sro_k] == MAX_LEGACY_ACK_MISMATCH:
+                        log(
+                            f"      [!] Website print ignored the date window {MAX_LEGACY_ACK_MISMATCH} times for "
+                            f"{sro_info.get('sro_name')} (ACK_COUNT_MISMATCH); stopping remaining website print windows to save captchas."
+                        )
+                        audit_blockers.append({
+                            "type": "WEBSITE_PRINT_SCOPE_BLOCKED",
+                            "sro_name": sro_info.get("sro_name"),
+                            "reason": f"Portal print returned ACK_COUNT_MISMATCH {MAX_LEGACY_ACK_MISMATCH} consecutive times",
+                        })
                 res["_window_outcome"] = _record_window(base_job_id, cur_start, cur_end, res)
                 results.append(res)
                 
@@ -755,9 +786,24 @@ class ECEngineOrchestrator:
                 run_website_union = bool(count_first and plan.get("union_queries"))
                 log(f"      [!] REST fallback to website+captcha ({rest_summary.get('reason')})")
             else:
-                # 1015, hard overflow, unresolved villages: do not also burn the website path
+                # 1015, hard overflow, window mismatch, unresolved villages: do not also burn the website path
+                # AND do not silently fall through into Legacy Stage 2b (which would spam manual captchas).
                 run_website_union = False
-                log(f"      [!] REST stopped without website fallback ({rest_summary.get('reason') or status})")
+                attempted_sros = sorted({
+                    str(uq.get("sro_name") or "").strip()
+                    for uq in (plan.get("union_queries") or [])
+                    if str(uq.get("sro_name") or "").strip()
+                })
+                for s_name in attempted_sros:
+                    union_sros.add(s_name)
+                reason_str = str(rest_summary.get("reason") or status or "REST_FAILED")
+                audit_blockers.append({
+                    "type": "REST_EC_FAILED",
+                    "reason": reason_str,
+                    "sros": attempted_sros,
+                    "status": status,
+                })
+                log(f"      [!] REST stopped without website fallback ({reason_str}); skipping legacy per-survey website jobs.")
         elif route == EC_ROUTE_WEBSITE:
             rest_summary = {"enabled": False, "status": "skipped", "reason": "website_route"}
         elif route == EC_ROUTE_REST:
@@ -1183,6 +1229,10 @@ class ECEngineOrchestrator:
                 continue
             if EngineACore.DAILY_LIMIT_HIT:
                 _job_skipped(job, "PORTAL_DAILY_LIMIT")
+                continue
+            if legacy_ack_mismatch_counts.get(_legacy_sro_key(job.get("sro_name")), 0) >= MAX_LEGACY_ACK_MISMATCH:
+                _job_skipped(job, "WEBSITE_PRINT_SCOPE_BLOCKED")
+                log(f"      [!] Skipping {job.get('job_id')}: website print scope blocked for {job.get('sro_name')} (no new captcha).")
                 continue
             sro_info, sro_score, sro_top_3, sro_blocker = ECEngineOrchestrator.resolve_search_sro(job.get("sro_name"), log=log)
             if not sro_info:

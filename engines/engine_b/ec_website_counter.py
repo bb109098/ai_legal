@@ -180,7 +180,7 @@ class WebsiteCountSource:
         raise CountSourceUnavailable(last_error)
 
     def for_union(self, union: Dict[str, Any]) -> Callable[[str, str], CountResult]:
-        """Open the session, match villages on the website, and return the count function."""
+        """Open the session, resolve villages (preferring exact REST village IDs when supplied), and return the count function."""
         sro_name = str(union.get("sro_name") or "")
         sro_info, _score, _top, _blocker = self.resolve_sro(sro_name)
         if not sro_info:
@@ -191,21 +191,32 @@ class WebsiteCountSource:
         if not self._surveys:
             raise CountSourceUnavailable("no surveys to count")
         self._open_session()
-        try:
-            matched_result = self.portal.match_villages_with_dual_registry(
-                session=self._session,
-                csrf_token=self._ss["csrf_token"],
-                sro_id=sro_info["sro_id"],
-                deed_villages=self._deed_villages,
-                log_callback=self.log,
+        official_villages = union.get("official_villages") or []
+        matched: List[Tuple[str, str]] = []
+        for item in official_villages:
+            if isinstance(item, (list, tuple)) and len(item) >= 2 and str(item[0]).strip():
+                matched.append((str(item[0]).strip(), str(item[1]).strip()))
+        if matched:
+            self.log(
+                "      [website count] locked to exact REST village IDs (%s village(s): %s) for 1-to-1 count parity."
+                % (len(matched), ", ".join(name or vid for vid, name in matched))
             )
-        except Exception as exc:
-            if exc.__class__.__name__ == "PortalDailyLimitError":
-                raise WebsiteDailyLimit(str(exc))
-            raise CountSourceUnavailable("website village match failed: %s" % exc)
-        matched = [(str(v[0]), str(v[1])) for v in (matched_result.get("matched_villages") or [])]
-        if not matched:
-            raise CountSourceUnavailable("no website village matched %s" % ", ".join(self._deed_villages))
+        else:
+            try:
+                matched_result = self.portal.match_villages_with_dual_registry(
+                    session=self._session,
+                    csrf_token=self._ss["csrf_token"],
+                    sro_id=sro_info["sro_id"],
+                    deed_villages=self._deed_villages,
+                    log_callback=self.log,
+                )
+            except Exception as exc:
+                if exc.__class__.__name__ == "PortalDailyLimitError":
+                    raise WebsiteDailyLimit(str(exc))
+                raise CountSourceUnavailable("website village match failed: %s" % exc)
+            matched = [(str(v[0]), str(v[1])) for v in (matched_result.get("matched_villages") or [])]
+            if not matched:
+                raise CountSourceUnavailable("no website village matched %s" % ", ".join(self._deed_villages))
         self._batches = [matched[i:i + self.max_villages] for i in range(0, len(matched), self.max_villages)]
         self.log(
             "      [website count] office %s, %s village(s) in %s query batch(es), %s survey(s). "

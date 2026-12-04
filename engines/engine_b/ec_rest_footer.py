@@ -79,27 +79,49 @@ def footer_counts_in_texts(texts: Iterable[str]) -> List[int]:
     return [parse_entry_count_from_text(t) for t in texts]
 
 _PERIOD_RE = re.compile(
-    r"Search\s*Period\s*[:/]*\s*(\d{1,2}-[A-Za-z]{3}-\d{4})\s*[-\u2013to]+\s*(\d{1,2}-[A-Za-z]{3}-\d{4})",
+    r"Search\s*Period\s*(?:/[^:\n]{0,40})?\s*[:\-–]?\s*"
+    r"(\d{1,2}-[A-Za-z]{3}-\d{4})\s*(?:[-–—]|to)+\s*(\d{1,2}-[A-Za-z]{3}-\d{4})",
+    re.IGNORECASE,
+)
+
+_BLANK_SEARCH_PERIOD_RE = re.compile(
+    r"Search\s*Period\s*(?:/[^:\n]{0,40})?\s*[:\-–]\s*(?:-\s*){2,}(?:\r?\n|$)",
     re.IGNORECASE,
 )
 
 _FROM_TO_PERIOD_RE = re.compile(
-    r"Sub\s*Registrar\s*Office\s*:\s*From\s+(\d{1,2}-[A-Za-z]{3}-\d{4})\s+To\s+(\d{1,2}-[A-Za-z]{3}-\d{4})",
+    r"Sub\s*Registrar\s*Office\s*:[^\n]{0,80}?\bFrom\s+(\d{1,2}-[A-Za-z]{3}-\d{4})\s+To\s+(\d{1,2}-[A-Za-z]{3}-\d{4})",
     re.IGNORECASE,
 )
 
 
+def parse_data_availability_from_text(text: str):
+    """Return ``(start, end)`` from the village 'Data Availability Period' line, or ``None``.
+
+    TNREGINET prints both a village's Data Availability Period (which may stop at the
+    SRO's latest indexed date, e.g. 03-Nov-2026) and a Search Period (the requested range).
+    Keeping them distinct prevents valid certificates from being rejected as WINDOW_MISMATCH.
+    """
+    matches = _FROM_TO_PERIOD_RE.findall(text or "")
+    if not matches:
+        return None
+    unique = {(a.strip(), b.strip()) for a, b in matches}
+    if len(unique) == 1:
+        return next(iter(unique))
+    return None
+
+
 def parse_search_period_from_text(text: str):
-    """Return ``(start, end)`` from the certificate header period line, or ``None``."""
-    match = _PERIOD_RE.search(text or "")
+    """Return ``(start, end)`` from the certificate header Search Period line, or ``None``."""
+    raw = text or ""
+    match = _PERIOD_RE.search(raw)
     if match:
         return match.group(1), match.group(2)
-    matches = _FROM_TO_PERIOD_RE.findall(text or "")
-    if matches:
-        unique = {(a.strip(), b.strip()) for a, b in matches}
-        if len(unique) == 1:
-            return next(iter(unique))
-    return None
+    # Genuine TNREGINET certificates sometimes print "Search Period / ...: - - -" (blank).
+    # Do not substitute the village Data Availability Period in that case.
+    if _BLANK_SEARCH_PERIOD_RE.search(raw):
+        return None
+    return parse_data_availability_from_text(raw)
 
 
 def parse_search_period_from_pdf(source: Union[str, bytes]):

@@ -53,9 +53,10 @@ _SURVEY_ANCHOR_RE = re.compile(
     re.IGNORECASE | re.UNICODE,
 )
 
-# Individual survey/subdivision token inside a matched tail (e.g., 173/2H, 173/2, 45/1A2).
+# Individual survey/subdivision token inside a matched tail (e.g., 173/2H, 173/2, 45/1A2, 274/1A3A, 274/1A3B1).
+# Must capture the full alphanumeric subdivision chain and never backtrack into a truncated prefix like 274/1.
 _SURVEY_PAIR_RE = re.compile(
-    r"(?<![0-9/])(\d{1,4})\s*/\s*(\d{1,3}[A-Za-z]{0,3}|[A-Za-z]\d{0,2})(?![0-9/])"
+    r"(?<![0-9A-Za-z/])(\d{1,4})\s*/\s*(\d{1,3}(?:[A-Za-z0-9]{0,8})|[A-Za-z]\d{0,2}[A-Za-z0-9]{0,6})(?![0-9A-Za-z/])"
 )
 
 # Stop parsing a survey list tail if we cross into a document/date/plot/TS/extent/share/boundary keyword.
@@ -329,8 +330,14 @@ class RemarksIntelligence:
                     "acres": round(sqft / SQFT_PER_ACRE, 4),
                 })
 
-        # 6. Plot / flat / door from remarks.
-        ident = parse_remarks_identity(raw)
+        # 6. Plot / flat / door from remarks (excluding Boundary Details so neighbor plots are not misread as ours).
+        ident_text = re.sub(
+            r"Boundary\s*Details\s*:.*?(?=(?:Schedule\s*Remarks|Schedule\s*\d+\s*Details|\||$))",
+            " ",
+            raw,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        ident = parse_remarks_identity(ident_text)
 
         # 7. Layout formation indicators.
         layout_hits = sorted({m.group(0).strip().lower() for m in _LAYOUT_INDICATOR_RE.finditer(raw)})
