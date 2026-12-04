@@ -254,8 +254,14 @@ class RelayCaptchaSolver:
         try:
             with open(png, "wb") as fh:
                 fh.write(image_bytes)
+            payload = {"id": req_id, "created": time.time()}
+            try:
+                import progress_events
+                payload.update({k: v for k, v in progress_events.get_captcha_context().items() if v})
+            except Exception:
+                pass
             with open(meta, "w", encoding="utf-8") as fh:
-                json.dump({"id": req_id, "created": time.time()}, fh)
+                json.dump(payload, fh, ensure_ascii=False)
             deadline = time.time() + self.timeout
             while time.time() < deadline:
                 if os.path.isfile(ans):

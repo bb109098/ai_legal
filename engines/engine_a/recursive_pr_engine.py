@@ -40,6 +40,34 @@ if _ENGINES_DIR not in sys.path:
 from engine_a_core import EngineACore
 from pdf_deterministic_extractor import PDFDeterministicExtractor
 from sro_availability import extract_remarks_sro_names, official_sro_id, resolve_sro_portal_name
+import progress_events
+
+
+def _chain_item(doc_key: str, depth: int, status: str, pdf_res: Optional[Dict[str, Any]] = None,
+                cited_by: str = "") -> None:
+    """One owner-chain timeline entry for the customer page: names, type, date, document number only."""
+    item: Dict[str, Any] = {"doc_id": doc_key, "depth": depth, "status": status, "cited_by": cited_by or ""}
+    entries = (pdf_res or {}).get("entries") or []
+    if status == "read" and entries and isinstance(entries[0], dict):
+        reg = entries[0].get("registration_particulars") or {}
+        dates = reg.get("dates") or {}
+        parties = entries[0].get("parties") or {}
+
+        def names(rows):
+            out = []
+            for r in rows or []:
+                n = " ".join(str((r.get("name") or r.get("raw")) if isinstance(r, dict) else r or "").split())
+                if n and n not in out:
+                    out.append(n)
+            return out
+
+        item.update({
+            "deed_type": reg.get("nature_of_deed") or "",
+            "date": dates.get("registration_date") or dates.get("execution_date") or "",
+            "sellers": names(parties.get("executants")),
+            "buyers": names(parties.get("claimants")),
+        })
+    progress_events.emit("chain_item", **item)
 
 
 class RecursivePREngine:
@@ -197,6 +225,14 @@ class RecursivePREngine:
             deed_counter += 1
             visited_keys.add(doc_key)
             _log(f"\n---> [{deed_counter}] Investigating Deed {doc_key} (Depth {depth}) via {path}...")
+            if depth > 0:
+                progress_events.set_captcha_context(
+                    f"We could not fetch the earlier deed {doc_key} automatically. "
+                    "Please type the security code shown so we can continue tracing ownership.",
+                    f"Earlier deed {doc_key}",
+                )
+                progress_events.note(f"Reading earlier deed {doc_key}")
+                _chain_item(doc_key, depth, "reading", cited_by=(child_doc or {}).get("doc_id") or "")
 
             # -------------------------------------------------------------
             # Parent SRO attempts, in this order (t100u): (1) office named in the child's
@@ -369,6 +405,7 @@ class RecursivePREngine:
                 _log(f"  [!] {reason}: Deed {doc_key} was not generated internally. "
                      f"Tried {', '.join(t.get('sro_name') or '?' for t in tried_sros) or 'no SRO'}. "
                      f"possible SRO split; check in full EC")
+                _chain_item(doc_key, depth, "not_found", cited_by=(child_doc or {}).get("doc_id") or "")
                 if child_doc:
                     lineage_edges.append({
                         "from_child": child_doc.get("doc_id"),
@@ -509,6 +546,7 @@ class RecursivePREngine:
                 "fallback_note": fallback_note,
             }
             master_deeds[doc_key] = master_entry
+            _chain_item(doc_key, depth, "read", pdf_res, cited_by=(child_doc or {}).get("doc_id") or "")
 
             if child_doc:
                 lineage_edges.append({

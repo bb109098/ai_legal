@@ -17,7 +17,20 @@ Then open http://127.0.0.1:8765 (change the port with `AI_LEGAL_WEBAPP_PORT`).
 1. Enters document number, year and Sub-Registrar office (SRO). Optionally attaches files.
 2. Ticks the confirmation that the government portal will be contacted and presses **Start scrutiny**.
 3. Engine A (fetch the deed) and Engine B (EC) both use the official-app REST route by default, so normally no security code is needed. Only if REST is unreachable and the website fallback is used does the browser show a security code for the person to type (never automated).
-4. Downloads the customer-facing report (HTML or PDF). Only the report is shown; technical files stay in the case folder.
+4. Follows five customer steps while the case runs (the page shows a step rail and short "what we are doing now" lines, not a long spinner):
+   1. **Confirm your property.** Only the target deed is fetched. A card shows the present title holder(s), the seller, deed type and date, document number and office, and for each property the village, taluk, district, survey number, plot number, extent, and flat or door number. Anything not readable shows "Not found on the deed"; nothing is guessed, and no technical detail is shown. The buttons are **Yes, this is the property** and **Something is wrong**. Nothing further is fetched until Yes. A "Something is wrong" answer, or no answer within 5 minutes, ends the case as **Stopped**, with no further portal calls (exit code 4).
+   2. **Ownership chain.** Earlier deeds are fetched over REST and a timeline fills in as each arrives (document number, deed type, date, seller to buyer names only).
+   3. **Plan record periods.** One website security code is asked (only to count records, nothing is printed). The page lists the periods with their record counts. This list is informational; there is no confirm button.
+   4. **Collect records.** Each period is downloaded over REST, latest period first (for example 2015-2026, then 2003-2015, then 1990-2002, then 1975-1990), with one chip per period: waiting, fetching, done, or needs security code.
+   5. **Your report.** If any period is missing the report says so plainly and never claims a clean title.
+   When a security code is needed anyway, the page says exactly why ("We could not fetch earlier deed 235/2021 automatically. Please type the code shown." or "...the records for the period 2003 to 2015...") and shows what has been gathered so far (title holder and owners read so far).
+5. Downloads the customer-facing report (HTML or PDF). Only the report is shown; technical files stay in the case folder.
+
+## How progress reaches the page
+
+The pipeline appends plain events (step, property card, owner-chain items, period list and status) to `<case>/progress.jsonl` (`AI_LEGAL_PROGRESS_FILE`). The question "is this your property?" uses the same hand-off folder as the captcha (`confirm_request.json`, then `confirm_answer.json` with the same id). The page reads them from `GET /api/jobs/{id}` (field `progress`), `GET /api/jobs/{id}/progress`, and answers with `POST /api/jobs/{id}/confirm`. Run from the command line without those variables, events are dropped and the confirmation counts as yes.
+
+Website counts are checked for sense before they are trusted: a part can never be above its whole, and the final parts of a split must add up to the whole. If the counts do not add up, website counts are not used for that case and counting falls back to REST.
 
 ## Test mode (`AI_LEGAL_WEBAPP_DEV=1`, set by the .bat file)
 

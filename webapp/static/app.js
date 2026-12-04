@@ -130,7 +130,7 @@
   }
 
   // ---------- recent list ----------
-  var CHIP = { done: 'Ready', running: 'In progress', queued: 'Queued', waiting_captcha: 'Needs code', failed: 'Failed', cancelled: 'Cancelled' };
+  var CHIP = { done: 'Ready', running: 'In progress', queued: 'Queued', waiting_captcha: 'Needs code', waiting_confirm: 'Needs your check', failed: 'Failed', cancelled: 'Cancelled', stopped: 'Stopped' };
   function loadRecent() {
     api('/api/jobs').then(function (jobs) {
       var ul = $('recent'); ul.innerHTML = '';
@@ -161,7 +161,7 @@
       var dot = document.createElement('span'); dot.className = 'dot';
       var cls = i < j.stage_index ? 'done' : (i === j.stage_index ? 'active' : '');
       if (cls === 'done') dot.textContent = '\u2713';
-      if (cls === 'active' && j.status === 'waiting_captcha') cls = 'active wait';
+      if (cls === 'active' && (j.status === 'waiting_captcha' || j.status === 'waiting_confirm')) cls = 'active wait';
       li.className = cls; li.appendChild(dot);
       var s = document.createElement('span'); s.textContent = label; li.appendChild(s);
       ol.appendChild(li);
@@ -174,6 +174,122 @@
   function hideCaptcha() {
     $('captchaCard').hidden = true; cap.shown = false; cap.id = null; $('captchaImg').removeAttribute('src');
   }
+  function setText(id, text) { var e = $(id); e.textContent = text || ''; e.hidden = !text; }
+
+  // ---------- customer step views ----------
+  var NOT_FOUND = 'Not found on the deed';
+  function el(tag, cls, text) {
+    var e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e;
+  }
+  function fact(dl, label, value) {
+    dl.appendChild(el('dt', null, label));
+    var dd = el('dd', value ? null : 'missing', value || NOT_FOUND); dl.appendChild(dd);
+  }
+  function listOrNull(a) { return a && a.length ? a.join(', ') : ''; }
+
+  function renderConfirm(j) {
+    var card = (j.progress && j.progress.card) || null;
+    var on = j.status === 'waiting_confirm' && card && j.confirm_id !== conf.answered;
+    $('confirmCard').hidden = !on;
+    if (!on) return;
+    if (conf.id === j.confirm_id) return;
+    conf.id = j.confirm_id;
+    var dl = $('confirmFacts'); dl.innerHTML = '';
+    fact(dl, 'Present title holder', listOrNull(card.title_holders));
+    fact(dl, 'Seller', listOrNull(card.sellers));
+    fact(dl, 'Deed', [card.deed_type, card.deed_date].filter(Boolean).join(' on '));
+    fact(dl, 'Document', [card.document, card.office].filter(Boolean).join(', '));
+    var box = $('confirmProps'); box.innerHTML = '';
+    (card.properties || []).forEach(function (p, i) {
+      var wrap = el('div', 'prop');
+      if (card.properties.length > 1) wrap.appendChild(el('h3', null, 'Property ' + (i + 1)));
+      var pd = el('dl', 'facts');
+      fact(pd, 'Village', p.village); fact(pd, 'Taluk', p.taluk); fact(pd, 'District', p.district);
+      fact(pd, 'Survey number', p.survey_no); fact(pd, 'Plot number', p.plot_no); fact(pd, 'Extent', p.extent);
+      if (p.flat_no) fact(pd, 'Flat', p.flat_no);
+      if (p.door_no) fact(pd, 'Door number', p.door_no);
+      if (p.street) fact(pd, 'Street', p.street);
+      wrap.appendChild(pd); box.appendChild(wrap);
+    });
+    if (!(card.properties || []).length) box.appendChild(el('p', 'muted', 'No property details could be read from this deed.'));
+    $('confirmError').hidden = true;
+  }
+  var conf = { id: null, answered: null };
+
+  function chainLine(c) {
+    var head = c.status === 'reading' ? 'Reading earlier deed ' + c.doc_id + '\u2026'
+      : c.status === 'not_found' ? 'Earlier deed ' + c.doc_id + ' could not be read automatically'
+      : 'Deed ' + c.doc_id;
+    var bits = [];
+    if (c.status === 'read') {
+      if (c.deed_type) bits.push(c.deed_type);
+      if (c.date) bits.push(c.date);
+    }
+    return { head: head, meta: bits.join(' \u00b7 '),
+      who: c.status === 'read' && (c.sellers || c.buyers) ? ((listOrNull(c.sellers) || '?') + ' \u2192 ' + (listOrNull(c.buyers) || '?')) : '' };
+  }
+  function renderChain(list, target) {
+    target.innerHTML = '';
+    list.forEach(function (c) {
+      var info = chainLine(c);
+      var li = el('li', 'tl ' + c.status);
+      li.appendChild(el('div', 'tl-head', info.head));
+      if (info.meta) li.appendChild(el('div', 'tl-meta', info.meta));
+      if (info.who) li.appendChild(el('div', 'tl-who', info.who));
+      target.appendChild(li);
+    });
+  }
+
+  var PERIOD_LABEL = { waiting: 'Waiting', fetching: 'Fetching', done: 'Done', none: 'No records', failed: 'Needs attention', code: 'Needs security code' };
+  function yearOf(d) { var m = /(\d{4})$/.exec(d || ''); return m ? m[1] : d; }
+  function renderPeriods(j) {
+    var periods = (j.progress && j.progress.periods) || [];
+    $('periodsCard').hidden = !periods.length;
+    var ul = $('periodsList'); ul.innerHTML = '';
+    var item = (j.captcha && j.captcha.item) || '';
+    periods.forEach(function (p) {
+      var status = p.status;
+      if (j.status === 'waiting_captcha' && item && item.indexOf(p.date_start + ' to ' + p.date_end) >= 0) status = 'code';
+      var li = el('li', 'period ' + status);
+      li.appendChild(el('span', 'p-range', p.date_start + ' to ' + p.date_end));
+      li.appendChild(el('span', 'p-count', status === 'none' ? '0 records' : (p.count + (p.count === 1 ? ' record' : ' records'))));
+      li.appendChild(el('span', 'p-chip', PERIOD_LABEL[status] || status));
+      ul.appendChild(li);
+    });
+  }
+
+  function renderCaptchaContext(j) {
+    var c = j.captcha || {}, pr = j.progress || {};
+    setText('captchaPurpose', c.purpose);
+    setText('captchaItem', c.item);
+    var g = $('captchaGathered'); g.innerHTML = '';
+    var holders = pr.card && pr.card.title_holders;
+    var read = (pr.chain || []).filter(function (x) { return x.status === 'read'; });
+    if (holders && holders.length) g.appendChild(el('p', null, 'Present title holder: ' + holders.join(', ')));
+    if (read.length) {
+      g.appendChild(el('p', 'muted small', 'Ownership read so far'));
+      var ol = el('ol', 'timeline compact'); renderChain(read, ol); g.appendChild(ol);
+    }
+    g.hidden = !g.childNodes.length;
+  }
+
+  function renderProgress(j) {
+    var pr = j.progress || {};
+    var chain = pr.chain || [];
+    $('chainCard').hidden = !chain.length;
+    renderChain(chain, $('chainList'));
+    renderPeriods(j);
+    renderConfirm(j);
+  }
+
+  function answerConfirm(answer) {
+    var fd = new FormData(); fd.append('answer', answer); fd.append('confirm_id', conf.id || '');
+    $('confirmError').hidden = true;
+    api('/api/jobs/' + state.jobId + '/confirm', { method: 'POST', body: fd })
+      .then(function () { conf.answered = conf.id; $('confirmCard').hidden = true; })
+      .catch(function (err) { $('confirmError').textContent = err.message; $('confirmError').hidden = false; });
+  }
+
   function showCaptcha(on, id) {
     if (!on || Date.now() < cap.ignoreUntil || (id && id === cap.answered)) { hideCaptcha(); return; }
     $('captchaCard').hidden = false;
@@ -197,11 +313,15 @@
     api('/api/jobs/' + id).then(function (j) {
       if (id !== state.jobId) return;
       if (j.status === 'done') return showResult(j);
-      if (j.status === 'failed' || j.status === 'cancelled') return showFailed(j);
+      if (j.status === 'failed' || j.status === 'cancelled' || j.status === 'stopped') return showFailed(j);
       show('viewProgress');
       $('pTitle').textContent = titleOf(j); $('pSub').textContent = j.sro_name || '';
       renderStepper(j);
-      $('pMessage').textContent = j.status === 'waiting_captcha' ? 'Waiting for the security code.' : (j.message || '');
+      var live = (j.progress && j.progress.step_message) || j.message || '';
+      $('pMessage').textContent = j.status === 'waiting_captcha' ? 'Waiting for the security code.'
+        : j.status === 'waiting_confirm' ? 'Please check the property details below.' : live;
+      renderProgress(j);
+      renderCaptchaContext(j);
       showCaptcha(j.status === 'waiting_captcha', j.captcha_id || '');
       loadDevLog('devLogBox', 'devLog');
       state.timer = setTimeout(poll, 1500);
@@ -213,7 +333,10 @@
 
   function showFailed(j) {
     stopPolling(); show('viewFailed');
+    $('failTitle').textContent = j.status === 'stopped' ? 'This case was stopped'
+      : j.status === 'cancelled' ? 'This case was cancelled' : 'We could not finish this report';
     $('failMsg').textContent = j.status === 'cancelled' ? 'This case was cancelled.' : (j.error || 'Something went wrong.');
+    $('failMsg').className = j.status === 'stopped' ? 'banner info' : 'error-block';
     loadDevLog('devLogBox2', 'devLog2');
   }
 
@@ -245,6 +368,8 @@
     $('cancelBtn').onclick = function () {
       api('/api/jobs/' + state.jobId + '/cancel', { method: 'POST' }).then(function () { poll(); }).catch(function (e) { toast(e.message); });
     };
+    $('confirmYes').onclick = function () { answerConfirm('yes'); };
+    $('confirmNo').onclick = function () { answerConfirm('no'); };
     $('captchaForm').addEventListener('submit', function (e) {
       e.preventDefault();
       var sentId = cap.id && cap.id !== 'unknown' ? cap.id : '';

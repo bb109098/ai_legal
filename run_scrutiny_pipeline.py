@@ -75,6 +75,8 @@ from ec_engine_orchestrator import ECEngineOrchestrator
 from title_scrutiny_engine import TitleScrutinyEngine, TitleRiskStatus, MortgageStatus
 from scrutiny_bundle import publish_scrutiny_bundle
 from analyze_only import run_analyze_only, parse_ec_window
+import progress_events
+from property_card import build_property_card
 
 
 def _print_bundle_status(bundle):
@@ -348,7 +350,13 @@ Example:
     print("[STEP 1/3] EXECUTING ENGINE A (ROOT DEED & RECURSIVE PR LINEAGE)")
     print("=" * 80)
 
+    progress_events.step(progress_events.STEP_PROPERTY, "Fetching your registered document")
+    progress_events.set_captcha_context(
+        "We could not fetch your document automatically. Please type the security code shown.",
+        f"Document {doc_no}/{year}",
+    )
     portal_result = None
+    pdf_result = None
     if resume_engine_a:
         print(f"[↺] Resuming: Engine A output already in {run_folder} (root deed + PR lineage). Skipping Engine A portal calls.")
     for attempt in range(1, 4):
@@ -405,7 +413,20 @@ Example:
         with open(json1_file, "w", encoding="utf-8") as f:
             json.dump(portal_result, f, indent=2, ensure_ascii=False)
 
+    progress_events.clear_captcha_context()
+    if not resume_engine_a:
+        card = build_property_card(pdf_result, doc_no, year, sro_name)
+        progress_events.emit("card", card=card)
+        progress_events.note("We have read your document. Please check the details and confirm.")
+        decision = progress_events.wait_for_confirmation(card)
+        if decision != progress_events.CONFIRM_YES:
+            reason = "did not confirm in time" if decision == progress_events.CONFIRM_TIMEOUT else "said the details are not right"
+            print(f"\n[CUSTOMER_NOT_CONFIRMED] The customer {reason}. No further portal calls were made.")
+            progress_events.emit("stopped", reason="not_confirmed", message="Stopped. Nothing further was fetched.")
+            sys.exit(4)
+
     # Recursive Prior Deed (PR) traversal
+    progress_events.step(progress_events.STEP_CHAIN, "Tracing the ownership chain from earlier deeds")
     print("\n[*] Triggering 50-Year Recursive PR Lineage Traversal...")
     if resume_engine_a:
         with open(os.path.join(run_folder, "master_lineage_graph.json"), "r", encoding="utf-8") as f:
@@ -423,6 +444,7 @@ Example:
     if lineage_result.get("portal_daily_limit"):
         print("[!] PORTAL_DAILY_LIMIT reached during PR lineage: some parent deeds were NOT fetched (not 'no records'). "
               "Engine B will make no portal calls; rerun later with --resume_run.")
+    progress_events.clear_captcha_context()
     print(f"[+] Engine A PR Lineage complete! Total verified deeds in lineage: {lineage_result.get('total_deeds_discovered', 1)}")
 
     # Ensure standardized deed naming (01_Root_Doc_*.pdf, 02_PR_Doc_*.pdf, DOC_*.pdf, PR_*.pdf)
@@ -443,6 +465,7 @@ Example:
     print("[STEP 2/3] EXECUTING ENGINE B (TNREGINET 51-YEAR EC HARVESTING & LEDGER)")
     print("=" * 80)
 
+    progress_events.step(progress_events.STEP_PLAN, "Checking how many records exist for your survey numbers")
     print(f"[*] Ingesting Engine A run directory into Engine B: {run_folder}")
     ec_result = ECEngineOrchestrator.run_for_engine_a_output(
         engine_a_run_dir=run_folder,
@@ -462,6 +485,7 @@ Example:
     print("[STEP 3/3] EXECUTING ENGINE C (TITLE SCRUTINY & CONVEYANCING ANALYSIS)")
     print("=" * 80)
 
+    progress_events.step(progress_events.STEP_REPORT, "Preparing your report")
     scrutiny_report = TitleScrutinyEngine.scrutinize_run(
         run_dir=run_folder,
         target_plot=plot_no,

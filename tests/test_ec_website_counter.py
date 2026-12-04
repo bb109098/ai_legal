@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from typing import Any, Dict, List
 
 import pytest
@@ -15,6 +15,8 @@ from engines.engine_b.ec_rest_runner import (
 )
 from engines.engine_b.ec_rest_split import CountResult
 from engines.engine_b.ec_website_counter import (
+    CountConsistency,
+    CountInconsistent,
     CountSourceUnavailable,
     WebsiteCountSource,
     WebsiteDailyLimit,
@@ -64,7 +66,7 @@ def test_website_count_under_the_limit_means_one_rest_download_for_the_full_peri
 
 def test_website_overflow_is_halved_on_the_website_and_rest_never_sees_the_oversized_period(tmp_path):
     def counts(start, end):
-        return CountResult.of(400) if (start, end) == FULL else CountResult.of(90)
+        return CountResult.of(180) if (start, end) == FULL else CountResult.of(90)
 
     factory, asked = _source(counts)
     summary, transport, _ = _run(tmp_path, "small", factory)
@@ -72,8 +74,64 @@ def test_website_overflow_is_halved_on_the_website_and_rest_never_sees_the_overs
     assert asked[0] == FULL and len(asked) == 3
     rest_windows = [(c["body"]["ecPeriodStartDate"], c["body"]["ecPeriodEndDate"]) for c in transport.calls]
     assert FULL not in rest_windows
-    assert rest_windows == asked[1:]
+    assert rest_windows == list(reversed(asked[1:]))  # latest period is downloaded first
     assert len(summary["pdf_paths"]) == 2
+    assert summary["queries"][0]["count_source"] == "website"
+
+
+def test_website_counts_that_do_not_add_up_are_not_trusted(tmp_path):
+    def counts(start, end):
+        return CountResult.of(400) if (start, end) == FULL else CountResult.of(90)
+
+    factory, _ = _source(counts)
+    summary, transport, logs = _run(tmp_path, "small", factory)
+    assert summary["queries"][0]["count_source"] == "rest"
+    assert any("did not add up" in line for line in logs)
+    assert (transport.calls[0]["body"]["ecPeriodStartDate"], transport.calls[0]["body"]["ecPeriodEndDate"]) == FULL
+
+
+def test_consistency_guard_flags_child_above_parent_and_repeated_counts():
+    parent, left, right = ("a", "d"), ("a", "b"), ("c", "d")
+    guard = CountConsistency()
+    guard.observe(parent, 200)
+    guard.split(parent, left, right)
+    guard.observe(left, 120)
+    with pytest.raises(CountInconsistent):
+        guard.observe(right, 250)
+
+    guard = CountConsistency()
+    guard.observe(parent, 200)
+    guard.split(parent, left, right)
+    guard.observe(left, 90)
+    guard.observe(right, 110)
+    guard.verify()
+
+    guard = CountConsistency()
+    guard.observe(parent, 200)
+    guard.split(parent, left, right)
+    guard.observe(left, 90)
+    guard.observe(right, 200)  # the repeated number: right half equals the parent while left is not zero
+    with pytest.raises(CountInconsistent):
+        guard.verify()
+
+
+def test_progress_events_list_periods_newest_first(tmp_path, monkeypatch):
+    import progress_events
+
+    path = tmp_path / "progress.jsonl"
+    monkeypatch.setenv(progress_events.PROGRESS_ENV, str(path))
+
+    def counts(start, end):
+        return CountResult.of(180) if (start, end) == FULL else CountResult.of(90)
+
+    factory, _ = _source(counts)
+    _run(tmp_path, "small", factory)
+    events = progress_events.read_events(str(path))
+    periods = [e for e in events if e["kind"] == "periods"][0]["periods"]
+    starts = [datetime.strptime(p["date_start"], "%d-%b-%Y").date() for p in periods]
+    assert starts == sorted(starts, reverse=True)
+    statuses = [(e["kind"], e.get("status")) for e in events if e["kind"] == "period_status"]
+    assert ("period_status", "fetching") in statuses and ("period_status", "done") in statuses
 
 
 def test_a_website_nil_window_costs_no_rest_call(tmp_path):
@@ -87,7 +145,7 @@ def test_a_website_nil_window_costs_no_rest_call(tmp_path):
     assert summary["status"] == STATUS_OK
     assert len(transport.calls) == 1
     assert len(summary["pdf_paths"]) == 1
-    assert summary["queries"][0]["windows"][0]["status"] == "nil"
+    assert summary["queries"][0]["windows"][-1]["status"] == "nil"
 
 
 def test_rest_still_gates_a_window_the_website_passed(tmp_path):

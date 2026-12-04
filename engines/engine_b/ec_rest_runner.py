@@ -51,7 +51,7 @@ from engines.engine_b.ec_rest_query import (
     split_sro_id,
     survey_wise_body,
 )
-from engines.engine_b.ec_website_counter import CountSourceUnavailable, WebsiteDailyLimit
+from engines.engine_b.ec_website_counter import CountConsistency, CountSourceUnavailable, WebsiteDailyLimit
 from engines.engine_b.ec_rest_split import (
     KIND_COUNT as KIND_COUNT_RESULT,
     KIND_OVERFLOW_NO_COUNT,
@@ -77,6 +77,54 @@ REASON_NO_UNITS = "NO_RESOLVED_VILLAGES"
 _DATE_RE = re.compile(r"^(\d{1,2})-([A-Za-z]{3})-(\d{4})$")
 
 LogFn = Callable[[str], None]
+
+try:
+    import progress_events as _progress
+except Exception:  # pragma: no cover - the runner also works without the customer page
+    _progress = None
+
+
+def _pe_set_captcha(purpose: str, item: str = "") -> None:
+    if _progress is not None:
+        _progress.set_captcha_context(purpose, item)
+
+
+def _pe_clear_captcha() -> None:
+    if _progress is not None:
+        _progress.clear_captcha_context()
+
+
+def _pe_step(number: int, message: str) -> None:
+    if _progress is not None:
+        _progress.step(number, message)
+
+
+def _period_row(window: Any, status: str) -> Dict[str, Any]:
+    return {
+        "date_start": window.date_start,
+        "date_end": window.date_end,
+        "count": int(window.count or 0),
+        "status": status,
+    }
+
+
+def _pe_periods(windows: Sequence[Any], status: str) -> None:
+    """Tell the customer page which record periods will be collected (newest first)."""
+    if _progress is None:
+        return
+    rows = []
+    for w in windows:
+        rows.append(_period_row(w, "none" if (w.status == "nil" or int(w.count or 0) == 0) else status))
+    _progress.emit("periods", periods=rows)
+
+
+def _pe_period_status(window: Any, status: str, count: Optional[int] = None) -> None:
+    if _progress is None:
+        return
+    row = _period_row(window, status)
+    if count is not None:
+        row["fetched"] = int(count)
+    _progress.emit("period_status", **row)
 
 
 def _ist_tzinfo():
@@ -566,6 +614,10 @@ def _run_one_union(
 
     site_probe = None
     if count_source is not None:
+        _pe_set_captcha(
+            "To check how many records exist for your survey numbers, please type the security code shown.",
+            "Record count check",
+        )
         try:
             site_probe = count_source(union)
         except CountSourceUnavailable as exc:
@@ -577,6 +629,11 @@ def _run_one_union(
     site_windows = None
     if site_probe is not None:
         rec["count_source"] = "website"
+        consistency = CountConsistency()
+
+        def site_on_split(parent_start, parent_end, left, right, depth) -> None:
+            consistency.split((parent_start, parent_end), tuple(left), tuple(right))
+            on_split(parent_start, parent_end, left, right, depth)
 
         def site_count_fn(start: str, end: str) -> CountResult:
             _search_cooldown(log)
@@ -587,6 +644,7 @@ def _run_one_union(
             finally:
                 _LAST_SEARCH_CALL["t"] = time.time()
             if result.kind == KIND_COUNT_RESULT:
+                consistency.observe((start, end), int(result.count or 0))
                 site_counts[(start, end)] = int(result.count or 0)
                 if int(result.count or 0) > rest_max_download_records():
                     _safe_log(log, "      [i] %s to %s: the website shows %s records, over the %s limit. Dates will be shortened."
@@ -594,7 +652,10 @@ def _run_one_union(
                 else:
                     _safe_log(log, "      [TIER 3 | website count ok] %s to %s shows %s records, under the %s limit. Nothing was printed."
                               % (start, end, result.count, limit_n))
+            elif result.kind == KIND_OVERFLOW_NO_COUNT:
+                _safe_log(log, "      [i] %s to %s: the website did not give a number; Dates will be shortened." % (start, end))
             else:
+                consistency.observe((start, end), 0)
                 _safe_log(log, "      [TIER 3 | website count ok] %s to %s shows no records (verified nil). No REST call is needed."
                           % (start, end))
             return result
@@ -602,17 +663,23 @@ def _run_one_union(
         _safe_log(log, "      [TIER 1 | full period] Reading the website record count for %s to %s first (no printing, no REST)."
                   % (date_start, date_end))
         try:
-            site_windows = plan_verified_windows(site_count_fn, date_start, date_end, on_split=on_split)
+            site_windows = plan_verified_windows(site_count_fn, date_start, date_end, on_split=site_on_split)
+            consistency.verify()
         except CountSourceUnavailable as exc:
             site_windows = None
             rec["count_source"] = "rest"
-            _safe_log(log, "      [!] The website count stopped working (%s). Counting over REST instead." % exc.reason)
+            _safe_log(log, "      [!] The website count stopped working or did not add up (%s). "
+                           "Website counts are not used for this case; counting over REST instead." % exc.reason)
+            site_counts.clear()
     else:
         rec["count_source"] = "rest"
+    _pe_clear_captcha()
 
     if site_windows is None:
         _safe_log(log, "      [TIER 1 | full period] Checking %s to %s first over REST." % (date_start, date_end))
-        windows = plan_verified_windows(count_fn, date_start, date_end, on_split=on_split)
+        _pe_step(4, "Collecting your records")
+        windows = plan_verified_windows(count_fn, date_start, date_end, on_split=on_split, latest_first=True)
+        _pe_periods(windows, "done")
     else:
         _safe_log(
             log,
@@ -620,11 +687,24 @@ def _run_one_union(
             "checked against the PDF footer count and header dates." % len(site_windows),
         )
         windows = []
-        for planned in site_windows:
+        ordered = sorted(site_windows, key=lambda w: parse_rest_date(w.date_start), reverse=True)
+        _pe_periods(ordered, "waiting")
+        _pe_step(4, "Collecting your records, latest period first")
+        for planned in ordered:
             if planned.status == "nil" or int(planned.count or 0) == 0:
                 windows.append(planned)
+                _pe_period_status(planned, "none")
                 continue
-            windows.extend(plan_verified_windows(count_fn, planned.date_start, planned.date_end, on_split=on_split))
+            _pe_period_status(planned, "fetching")
+            try:
+                parts = plan_verified_windows(
+                    count_fn, planned.date_start, planned.date_end, on_split=on_split, latest_first=True
+                )
+            except Exception:
+                _pe_period_status(planned, "failed")
+                raise
+            windows.extend(parts)
+            _pe_period_status(planned, "done", sum(int(p.count or 0) for p in parts))
     rec["pdf_seen"] = pdf_seen["n"] > 0
     if not coverage_has_no_gaps(windows, date_start, date_end):
         raise RestSplitError("COVERAGE_GAP", "accepted windows do not cover %s to %s" % (date_start, date_end))

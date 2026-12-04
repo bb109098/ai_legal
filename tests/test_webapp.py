@@ -51,6 +51,28 @@ FAKE_PIPELINE = textwrap.dedent('''
     os.makedirs(run, exist_ok=True)
     print("Run Sandbox    : " + run, flush=True)
     print("[STEP 1/3] EXECUTING ENGINE A", flush=True)
+    if a.doc in ("5151", "5152"):
+        sys.path.insert(0, r"%(engines)s")
+        import progress_events as pe
+        pe.step(1, "Fetching your registered document")
+        card = {"document": a.doc + "/" + a.year, "office": "X", "title_holders": ["Anand"], "sellers": ["Babu"],
+                "deed_type": "Sale deed", "deed_date": "01-Jan-2021",
+                "properties": [{"village": "V", "survey_no": "12/1", "plot_no": None, "extent": "1200 sq ft"}]}
+        pe.emit("card", card=card)
+        decision = pe.wait_for_confirmation(card, timeout=(2 if a.doc == "5152" else 60))
+        if decision != "yes":
+            pe.emit("stopped", reason="not_confirmed", message="Stopped.")
+            print("[CUSTOMER_NOT_CONFIRMED] no", flush=True)
+            sys.exit(4)
+        pe.step(2, "Tracing the ownership chain")
+        pe.emit("chain_item", doc_id="1/2010", depth=1, status="read", sellers=["Babu"], buyers=["Anand"],
+                deed_type="Sale deed", date="02-Feb-2010")
+        pe.step(3, "Planning")
+        pe.emit("periods", periods=[{"date_start": "01-Jan-2003", "date_end": "01-Dec-2026", "count": 40, "status": "waiting"}])
+        pe.emit("period_status", date_start="01-Jan-2003", date_end="01-Dec-2026", count=40, status="done")
+        pe.step(5, "Preparing your report")
+        write(run, "confirmed-ok")
+        sys.exit(0)
     print("[STEP 2/3] EXECUTING ENGINE B", flush=True)
     if a.doc == "4242":
         from ec_captcha import human_solver
@@ -59,7 +81,7 @@ FAKE_PIPELINE = textwrap.dedent('''
     else:
         write(run, "live-ok")
     print("[STEP 3/3] EXECUTING ENGINE C", flush=True)
-''' % {"engine_b": ENGINE_B})
+''' % {"engine_b": ENGINE_B, "engines": str(REPO / "engines")})
 
 
 @pytest.fixture()
@@ -191,6 +213,41 @@ def test_captcha_is_relayed_through_the_browser_api(env):
     assert j["status"] == "done"
     assert "CODE-OK" in env.get(f"/api/jobs/{jid}/report").text
     assert env.get(f"/api/jobs/{jid}/captcha").status_code == 404
+
+
+def test_customer_confirms_property_then_the_case_continues(env):
+    jid = _post_live(env, doc="5151").json()["id"]
+    j = _wait(env, jid, want=("waiting_confirm", "done", "failed"))
+    assert j["status"] == "waiting_confirm" and len(j["confirm_id"]) == 32
+    assert j["stages"][0] == "Confirm your property" and len(j["stages"]) == 5
+    card = j["progress"]["card"]
+    assert card["title_holders"] == ["Anand"] and card["properties"][0]["plot_no"] is None
+    assert env.post(f"/api/jobs/{jid}/confirm", data={"answer": "maybe"}, headers=H).status_code == 400
+    stale = env.post(f"/api/jobs/{jid}/confirm", data={"answer": "yes", "confirm_id": "0" * 32}, headers=H)
+    assert stale.status_code == 409
+    assert env.get(f"/api/jobs/{jid}").json()["status"] == "waiting_confirm"
+    ok = env.post(f"/api/jobs/{jid}/confirm", data={"answer": "yes", "confirm_id": j["confirm_id"]}, headers=H)
+    assert ok.status_code == 200
+    j = _wait(env, jid)
+    assert j["status"] == "done" and "confirmed-ok" in env.get(f"/api/jobs/{jid}/report").text
+    view = env.get(f"/api/jobs/{jid}/progress").json()
+    assert view["chain"][0]["doc_id"] == "1/2010" and view["chain"][0]["buyers"] == ["Anand"]
+    assert view["periods"][0]["status"] == "done" and view["periods"][0]["count"] == 40
+    assert env.post(f"/api/jobs/{jid}/confirm", data={"answer": "yes"}, headers=H).status_code == 400
+
+
+def test_rejecting_the_property_stops_the_case_cleanly(env):
+    jid = _post_live(env, doc="5151").json()["id"]
+    j = _wait(env, jid, want=("waiting_confirm",))
+    env.post(f"/api/jobs/{jid}/confirm", data={"answer": "no", "confirm_id": j["confirm_id"]}, headers=H)
+    j = _wait(env, jid, want=("stopped", "done", "failed"))
+    assert j["status"] == "stopped" and "nothing further was fetched" in j["error"] and not j["report_ready"]
+    assert j["progress"]["stopped"]
+
+
+def test_no_answer_within_the_time_limit_stops_the_case(env):
+    j = _wait(env, _post_live(env, doc="5152").json()["id"], want=("stopped", "done", "failed"))
+    assert j["status"] == "stopped" and not j["report_ready"]
 
 
 def test_daily_limit_gives_plain_message_and_no_report(env):

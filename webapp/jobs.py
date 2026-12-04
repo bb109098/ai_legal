@@ -42,13 +42,22 @@ MAX_UPLOAD_FILES = 10
 ALLOWED_UPLOAD_EXT = {".pdf", ".jpg", ".jpeg", ".png", ".tif", ".tiff"}
 
 LIVE_STAGES = [
-    "Fetching the registered document",
-    "Searching encumbrance records",
-    "Preparing your report",
+    "Confirm your property",
+    "Ownership chain",
+    "Plan record periods",
+    "Collect records",
+    "Your report",
 ]
 SAVED_STAGES = ["Preparing your report"]
+LAST_LIVE_STAGE = len(LIVE_STAGES) - 1
 
 _STEP_RE = re.compile(r"\[STEP (\d)/3\]")
+# Only used when a pipeline writes no progress events (an older pipeline, or a test double):
+# the old three printed steps map onto the five customer steps.
+_LEGACY_STEP_TO_STAGE = {1: 0, 2: 2, 3: 4}
+
+PROGRESS_FILE = "progress.jsonl"
+MAX_NOTES = 6
 
 
 def _now() -> str:
@@ -65,6 +74,9 @@ def friendly_error(log_text: str, exit_code: Optional[int]) -> str:
     if "Root target deed could not be fetched" in t or "Failed to fetch root deed" in t:
         return ("We could not fetch this document. Please check the document number, year and "
                 "registration office, then try again.")
+    if exit_code == 4 or "CUSTOMER_NOT_CONFIRMED" in t:
+        return ("Stopped. The property details were not confirmed, so nothing further was fetched "
+                "from the government portal. You can start again with the correct details.")
     if exit_code == 3:
         return "The offline analysis tried to use the network and was stopped for safety."
     return "Something went wrong while preparing this report. Please try again."
@@ -208,20 +220,99 @@ class JobStore:
         except (OSError, ValueError):
             return ""
 
+    def _relay_json(self, job_id: str, name: str) -> Dict[str, Any]:
+        try:
+            data = json.loads((self.dir(job_id) / "relay" / name).read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError, KeyError):
+            return {}
+
+    def confirm_request(self, job_id: str) -> Dict[str, Any]:
+        """The pending 'is this your property?' question (id and card), or {}."""
+        return self._relay_json(job_id, "confirm_request.json")
+
+    def progress_view(self, job_id: str) -> Dict[str, Any]:
+        """Fold the pipeline's progress events into what the page shows: step, card, owner timeline, periods."""
+        path = self.dir(job_id) / PROGRESS_FILE
+        step: Optional[int] = None
+        step_message = ""
+        card: Optional[Dict[str, Any]] = None
+        chain: Dict[str, Dict[str, Any]] = {}
+        periods: List[Dict[str, Any]] = []
+        notes: List[str] = []
+        stopped = ""
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            kind = ev.get("kind")
+            if kind == "step":
+                step = int(ev.get("step") or 1) - 1
+                step_message = str(ev.get("message") or "")
+            elif kind == "note":
+                notes.append(str(ev.get("message") or ""))
+            elif kind == "card" and isinstance(ev.get("card"), dict):
+                card = ev["card"]
+            elif kind == "chain_item":
+                key = str(ev.get("doc_id") or "")
+                if key:
+                    row = chain.setdefault(key, {"doc_id": key})
+                    row.update({k: v for k, v in ev.items() if k not in ("seq", "t", "kind")})
+            elif kind == "periods" and isinstance(ev.get("periods"), list):
+                periods = [dict(p) for p in ev["periods"] if isinstance(p, dict)]
+            elif kind == "period_status":
+                match = [p for p in periods
+                         if p.get("date_start") == ev.get("date_start") and p.get("date_end") == ev.get("date_end")]
+                if match:
+                    match[0].update({k: v for k, v in ev.items() if k in ("status", "fetched", "count")})
+                else:
+                    periods.append({k: v for k, v in ev.items() if k not in ("seq", "t", "kind")})
+            elif kind == "stopped":
+                stopped = str(ev.get("message") or "Stopped.")
+        return {
+            "step": step, "step_message": step_message, "card": card,
+            "chain": list(chain.values()), "periods": periods,
+            "notes": notes[-MAX_NOTES:], "stopped": stopped,
+        }
+
     def public(self, job: Dict[str, Any]) -> Dict[str, Any]:
         status = job["status"]
-        if status == "running" and self.captcha_pending(job["id"]):
+        live = job.get("kind") != "saved"
+        confirm = self.confirm_request(job["id"]) if (status == "running" and live) else {}
+        if status == "running" and confirm.get("id"):
+            status = "waiting_confirm"
+        elif status == "running" and self.captcha_pending(job["id"]):
             status = "waiting_captcha"
-        stages = SAVED_STAGES if job.get("kind") == "saved" else LIVE_STAGES
+        stages = LIVE_STAGES if live else SAVED_STAGES
+        progress = self.progress_view(job["id"]) if live else {}
+        stage_index = job.get("stage_index", 0)
+        if progress.get("step") is not None and status in ("running", "waiting_captcha", "waiting_confirm"):
+            stage_index = max(0, min(int(progress["step"]), LAST_LIVE_STAGE))
+        captcha: Dict[str, Any] = {}
+        if status == "waiting_captcha":
+            meta = self._relay_json(job["id"], "captcha_request.json")
+            captcha = {"purpose": str(meta.get("purpose") or ""), "item": str(meta.get("item") or "")}
+        if confirm.get("card") and not progress.get("card"):
+            progress["card"] = confirm["card"]
         return {
             "id": job["id"], "kind": job.get("kind"), "doc": job.get("doc"), "year": job.get("year"),
             "sro_name": job.get("sro_name"), "status": status, "stages": stages,
-            "stage_index": job.get("stage_index", 0), "message": job.get("message", ""),
+            "stage_index": stage_index, "message": job.get("message", ""),
             "error": job.get("error", ""), "created": job.get("created"), "finished": job.get("finished"),
             "report_ready": bool(self.report_path(job)),
             "bundle_complete": job.get("bundle_complete"),
             "uploads": job.get("uploads", []),
             "captcha_id": self.captcha_id(job["id"]) if status == "waiting_captcha" else "",
+            "captcha": captcha,
+            "confirm_id": str(confirm.get("id") or "") if status == "waiting_confirm" else "",
+            "progress": progress,
         }
 
     def add_uploads(self, job_id: str, items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -305,6 +396,7 @@ class JobRunner:
             "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1",
             "AI_LEGAL_CAPTCHA_MODE": "manual",
             "AI_LEGAL_CAPTCHA_RELAY_DIR": str(job_dir / "relay"),
+            "AI_LEGAL_PROGRESS_FILE": str(job_dir / PROGRESS_FILE),
         })
         return env
 
@@ -360,9 +452,10 @@ class JobRunner:
     def _on_line(self, job_id: str, line: str) -> None:
         m = _STEP_RE.search(line)
         if m:
-            idx = int(m.group(1)) - 1
+            idx = _LEGACY_STEP_TO_STAGE.get(int(m.group(1)), 0)
             job = self.store.load(job_id)
-            if job.get("kind") != "saved" and idx != job.get("stage_index"):
+            has_events = (self.store.dir(job_id) / PROGRESS_FILE).is_file()
+            if job.get("kind") != "saved" and not has_events and idx != job.get("stage_index"):
                 self.store.update(job_id, stage_index=idx, message=LIVE_STAGES[idx])
         found = core.SANDBOX_RE.findall(line)
         if found:
@@ -383,11 +476,12 @@ class JobRunner:
             except Exception:
                 complete = None
         ok = bool(report and report.is_file()) and code in (0, 1)
+        stopped = not ok and code == 4
         self.store.update(
             job_id, run_dir=run_dir, exit_code=code, finished=_now(), bundle_complete=complete,
             stage_index=(len(SAVED_STAGES if job.get("kind") == "saved" else LIVE_STAGES) - 1) if ok else job.get("stage_index", 0),
-            status="done" if ok else "failed",
-            message="Your report is ready" if ok else "Could not complete",
+            status="done" if ok else ("stopped" if stopped else "failed"),
+            message="Your report is ready" if ok else ("Stopped" if stopped else "Could not complete"),
             error="" if ok else friendly_error(log_text, code),
         )
 
@@ -430,6 +524,22 @@ class JobRunner:
         tmp = relay / "captcha_answer.json.tmp"
         tmp.write_text(json.dumps({"id": req["id"], "code": clean}), encoding="utf-8")
         os.replace(tmp, relay / "captcha_answer.json")
+        return "ok"
+
+    def submit_confirmation(self, job_id: str, answer: str, request_id: str = "") -> str:
+        """Record the customer's yes/no on the property card. Returns 'ok', 'invalid' or 'stale'."""
+        answer = (answer or "").strip().lower()
+        if answer not in ("yes", "no"):
+            return "invalid"
+        req = self.store.confirm_request(job_id)
+        if not req.get("id"):
+            return "invalid"
+        if request_id and request_id != req["id"]:
+            return "stale"
+        relay = self.store.dir(job_id) / "relay"
+        tmp = relay / "confirm_answer.json.tmp"
+        tmp.write_text(json.dumps({"id": req["id"], "answer": answer}), encoding="utf-8")
+        os.replace(tmp, relay / "confirm_answer.json")
         return "ok"
 
     def prepare_saved(self, job: Dict[str, Any], src: Path) -> Path:

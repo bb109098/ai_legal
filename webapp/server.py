@@ -214,6 +214,21 @@ def create_app(data_dir: Optional[Path] = None, saved_run_dirs: Optional[List[Pa
             raise HTTPException(400, "Please type the 4 to 8 letters and digits shown in the image.")
         return {"ok": True}
 
+    @app.get("/api/jobs/{job_id}/progress")
+    def progress(job_id: str):
+        _job(job_id)
+        return store.progress_view(job_id)
+
+    @app.post("/api/jobs/{job_id}/confirm")
+    def confirm_submit(job_id: str, answer: str = Form(""), confirm_id: str = Form("")):
+        _job(job_id)
+        outcome = runner.submit_confirmation(job_id, answer, confirm_id)
+        if outcome == "stale":
+            raise HTTPException(409, "The property details just changed. Please check the details shown now.")
+        if outcome != "ok":
+            raise HTTPException(400, "There is nothing to confirm right now.")
+        return {"ok": True}
+
     @app.get("/api/jobs/{job_id}/log")
     def log(job_id: str):
         if not dev_mode:

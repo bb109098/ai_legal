@@ -225,6 +225,7 @@ def plan_verified_windows(
     max_keep: Optional[int] = None,
     min_span_days: Optional[int] = None,
     on_split: Optional[Callable[[str, str, Tuple[str, str], Tuple[str, str], int], None]] = None,
+    latest_first: bool = False,
 ) -> List[PlannedWindow]:
     """Tiered, verified date planning for the REST EC search.
 
@@ -271,8 +272,9 @@ def plan_verified_windows(
         left, right = ECDateSplitter.split_interval(start, end)
         if on_split:
             on_split(start, end, left, right, depth)
-        visit(left[0], left[1], depth + 1)
-        visit(right[0], right[1], depth + 1)
+        first, second = (right, left) if latest_first else (left, right)
+        visit(first[0], first[1], depth + 1)
+        visit(second[0], second[1], depth + 1)
 
     visit(date_start, date_end, 0)
     if not coverage_has_no_gaps(accepted, date_start, date_end):

@@ -32,6 +32,67 @@ class CountSourceUnavailable(Exception):
         self.reason = reason
 
 
+class CountInconsistent(CountSourceUnavailable):
+    """Website counts that contradict each other (a child above its parent, or halves that do not add up)."""
+
+
+Window = Tuple[str, str]
+
+
+class CountConsistency:
+    """Checks that website counts behave like real counts of one set of records.
+
+    Saved runs showed every split adding up exactly (206 = 83 + 123, 606 = 90 + 69 + 177 + 270). So a
+    child above its parent, or a split whose final windows do not add up to the parent, means the
+    counts cannot be trusted for this case (for example a page that repeats an earlier number).
+    """
+
+    def __init__(self) -> None:
+        self.counts: Dict[Window, int] = {}
+        self.parent: Dict[Window, Window] = {}
+        self.children: Dict[Window, List[Window]] = {}
+
+    def split(self, parent: Window, left: Window, right: Window) -> None:
+        self.children[parent] = [left, right]
+        self.parent[left] = parent
+        self.parent[right] = parent
+
+    def observe(self, window: Window, count: Optional[int]) -> None:
+        if count is None:
+            return
+        self.counts[window] = int(count)
+        parent = self.parent.get(window)
+        if parent is not None and parent in self.counts and int(count) > self.counts[parent]:
+            raise CountInconsistent(
+                "the website showed %s records for %s to %s, more than the %s of the whole %s to %s"
+                % (count, window[0], window[1], self.counts[parent], parent[0], parent[1])
+            )
+
+    def _leaf_total(self, window: Window) -> Optional[int]:
+        kids = self.children.get(window)
+        if not kids:
+            return self.counts.get(window)
+        total = 0
+        for kid in kids:
+            part = self._leaf_total(kid)
+            if part is None:
+                return None
+            total += part
+        return total
+
+    def verify(self) -> None:
+        for window, kids in self.children.items():
+            expected = self.counts.get(window)
+            if expected is None:
+                continue
+            total = self._leaf_total(window)
+            if total is not None and total != expected:
+                raise CountInconsistent(
+                    "the website counts for the parts of %s to %s add up to %s, not the %s shown for the whole"
+                    % (window[0], window[1], total, expected)
+                )
+
+
 class WebsiteCountSource:
     def __init__(
         self,

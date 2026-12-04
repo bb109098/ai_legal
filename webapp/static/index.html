@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Title Scrutiny</title>
-  <link rel="stylesheet" href="/static/app.css?v=2">
+  <link rel="stylesheet" href="/static/app.css?v=3">
 </head>
 <body>
   <header class="topbar">
@@ -97,8 +97,34 @@
         <ol id="stepper" class="stepper"></ol>
         <p id="pMessage" class="status-msg" aria-live="polite"></p>
 
+        <div id="confirmCard" class="confirm" hidden>
+          <h2>Is this your property?</h2>
+          <p class="muted">We read this from the registered document. Nothing more is fetched until you confirm.</p>
+          <dl id="confirmFacts" class="facts"></dl>
+          <div id="confirmProps"></div>
+          <div class="actions">
+            <button class="btn primary" id="confirmYes" type="button">Yes, this is the property</button>
+            <button class="btn" id="confirmNo" type="button">Something is wrong</button>
+          </div>
+          <p id="confirmError" class="error" role="alert" hidden></p>
+        </div>
+
+        <div id="chainCard" class="panel" hidden>
+          <h2>Ownership so far</h2>
+          <ol id="chainList" class="timeline"></ol>
+        </div>
+
+        <div id="periodsCard" class="panel" hidden>
+          <h2>Record periods</h2>
+          <p class="muted small" id="periodsNote">These periods are checked for encumbrance records, latest first.</p>
+          <ul id="periodsList" class="periods"></ul>
+        </div>
+
         <div id="captchaCard" class="captcha" hidden>
           <h2>Security code needed</h2>
+          <p id="captchaPurpose" class="captcha-purpose" hidden></p>
+          <p id="captchaItem" class="muted small" hidden></p>
+          <div id="captchaGathered" class="gathered" hidden></div>
           <p class="muted">Type the letters and digits you see. This is the official code from the government portal. It stays on this computer.</p>
           <img id="captchaImg" alt="Security code from the government portal" width="200">
           <form id="captchaForm" class="row" autocomplete="off">
@@ -118,7 +144,7 @@
 
     <section id="viewFailed" class="view" hidden>
       <div class="card">
-        <h1>We could not finish this report</h1>
+        <h1 id="failTitle">We could not finish this report</h1>
         <p id="failMsg" class="error-block"></p>
         <div class="actions">
           <button class="btn primary" id="failNew" type="button">Start again</button>
@@ -153,6 +179,6 @@
   </main>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-  <script src="/static/app.js?v=2"></script>
+  <script src="/static/app.js?v=3"></script>
 </body>
 </html>

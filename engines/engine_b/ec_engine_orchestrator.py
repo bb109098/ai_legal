@@ -47,6 +47,7 @@ from ec_count_first import (
     BUDGET_EXHAUSTED,
 )
 from engine_a_core import EngineACore
+import progress_events as _progress_events
 from pdf_deterministic_extractor import PDFDeterministicExtractor
 
 
@@ -749,6 +750,10 @@ class ECEngineOrchestrator:
                     reusable = (session_reuse and cf_state["ss"] and not cf_state["fresh_needed"]
                                 and cf_state.get("phase") == "count" and not optimistic)
                     if not reusable:
+                        _progress_events.set_captcha_context(
+                            "The automatic route did not work for your records. To check how many records exist "
+                            "for your survey numbers, please type the security code shown.",
+                            f"Record count {start} to {end}")
                         why = _new_cf_session()
                         if why == "PORTAL_DAILY_LIMIT":
                             return ECPortalClient.daily_limit_result("EC search page")
@@ -811,6 +816,10 @@ class ECEngineOrchestrator:
                     # Phase 2: brand-new session, exactly one search, then print. Never a second search.
                     if EngineACore.DAILY_LIMIT_HIT:
                         return ECPortalClient.daily_limit_result("skipped (limit reached earlier)")
+                    _progress_events.set_captcha_context(
+                        f"We could not fetch the records for the period {start} to {end} automatically. "
+                        "Please type the security code shown.",
+                        f"Record period {start} to {end}")
                     why = _new_cf_session()
                     if why == "PORTAL_DAILY_LIMIT":
                         return ECPortalClient.daily_limit_result("EC search page")

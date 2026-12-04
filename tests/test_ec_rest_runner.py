@@ -131,7 +131,7 @@ def test_empty_200_date_splits_and_saves_official_pdfs(tmp_path):
     first = transport.calls[0]["body"]
     assert (first["ecPeriodStartDate"], first["ecPeriodEndDate"]) == ("01-Jan-1975", "01-Dec-2026")
     assert len(transport.calls) == 3
-    left, right = transport.calls[1]["body"], transport.calls[2]["body"]
+    right, left = transport.calls[1]["body"], transport.calls[2]["body"]  # newest half first
     assert left["ecPeriodStartDate"] == "01-Jan-1975" and right["ecPeriodEndDate"] == "01-Dec-2026"
     assert first["sroId"] == "20445"
     assert len(first["frmECSurveyBeans"]) == 4
