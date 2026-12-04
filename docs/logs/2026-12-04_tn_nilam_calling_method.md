@@ -131,3 +131,48 @@ No live portal integration was added to our code in this pass. Wiring any of the
 ## 6. Public combo probe (13:38 IST, 4 Dec 2026)
 
 A dry probe of the urban combo loader only (no login, no cookies, no token, browser User-Agent). GET `https://urbantamilnilam.tn.gov.in/mobileurbantamilnilam/getDistrict` returned HTTP 405 with `Allow: POST,OPTIONS` and no auth challenge. POST to the same path with an empty form body returned HTTP 200, `Content-Type: text/xml;charset=utf-8`, and a list of 36 urban districts plus a `--Select District--` title row, as XML (`<urban><response name='code' value='name'/>`), not JSON. The response had no captcha, login, token, or Set-Cookie. The urban district combo loader is therefore open/public without auth. Extract endpoints (`getTSLRExtractWithCaptcha`, `getTSLRExtractPdf`, `getTSLRExtract_t`, `getCaptchaNew`) were not called; from the APK config names they still look captcha-gated. No code was changed.
+
+## 7. TSLR extract probe — survey 13/0 (13:43–13:51 IST, 4 Dec 2026)
+
+Bala corrected the survey to **13/0** (NumberO.Sur No = 13, Sub Letter = 0 on the attached Integrated Land Record; 173/2H is the old survey column). Live probe of the urban mobile API only, no login, no cookies, no captcha solved, browser User-Agent. Timezone: Asia/Calcutta (IST, UTC+5:30). No captcha image data, tokens, or cookies are recorded here.
+
+### Cascade (open, POST form, XML)
+
+All combo loaders accepted `application/x-www-form-urlencoded` POST with short field names (not the `*_code` attributes that appear on the XML response). HTTP 200, `Content-Type: text/xml;charset=utf-8`, no Set-Cookie, no auth challenge.
+
+| Field | Request parameter | Code | Name returned |
+|---|---|---|---|
+| District | `district` | 15 | Tiruchirappalli |
+| Taluk | `taluk` | 01 | Tiruchirappalli West |
+| Town | `town` | 002 | Tiruchirappalli City Corp. -Ponmalai Zone |
+| Ward | `ward` | 017 | AG K. ABISHEKAPURAM (P) |
+| Block | `block` | 0014 | 0014 |
+| Survey | `surveyno` | 13 | 13 |
+| Sub-division | `subdivno` | 0 | 0 |
+
+`getWard` for town 002 returned only three wards (006 A.M Ward Piratiyur West, 014 Ao Panjappur (P), 019 An Panjappur (P)) and **did not list** AG K. ABISHEKAPURAM (P). Ward **017** was identified by generating the extract and matching the ward name on the certificate. The same town + block 0014 can have a survey 13/0 in other wards (004 = A.L.Ward PIRATIYUR EAST (P); 015 = X K. ABISHEKAPURAM (P)), so the ward code is required and cannot be guessed from survey 13/0 alone.
+
+### Extract endpoints (captcha not solved)
+
+| Endpoint | Result without a captcha | Captcha required? |
+|---|---|---|
+| `getTSLRExtractWithCaptcha` | HTTP 200 XML: `<landrecords><captcha><response name='Captcha' value='false'/></captcha></landrecords>`. Same if an empty captcha field is sent. No PDF. | **Yes** |
+| `getTSLRExtract_t` | HTTP 200 XML: captcha value `false`. No PDF. | **Yes** |
+| `getCaptchaNew` | HTTP 200 XML wrapping a captcha image (PNG). No Set-Cookie. Image bytes and any token values were not saved or logged. | (issues the captcha) |
+| `getTSLRExtractPdf` | HTTP 200 XML: `<response name='Title' value='Pdf Generate'/>` plus `Fileurlpath` `https://urbantamilnilam.tn.gov.in/Urban/pdf/TslrExtractMobile_15_01_002_017_0014_13_0.pdf`. A GET of that URL returned `application/pdf` (75,156 bytes, 2 pages, `%PDF-1.4`). | **No** |
+
+### PDF check (the captcha-free `getTSLRExtractPdf` path)
+
+Saved gitignored, not committed: `D:\ai_legal_clean\output\nilam_tslr_probe_20261204_135122\TslrExtractMobile_15_01_002_017_0014_13_0.pdf`.
+
+Certificate title: EXTRACT FROM THE TOWN SURVEY LAND REGISTER. It matches the requested entry:
+
+- District Tiruchirappalli, Taluk Tiruchirappalli West
+- Town Tiruchirappalli City Corp. -Ponmalai Zone
+- Ward **AG K. ABISHEKAPURAM (P)**
+- Block **0014**
+- Survey **13**, sub-division **0**
+- Old survey **173-2H** (same as the attached Integrated Land Record)
+- Printed 04-12-2026 at **13:51:22** (Asia/Calcutta), PDF created 13:51:24 IST
+
+No application code was changed in this pass.
