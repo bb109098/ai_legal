@@ -218,3 +218,130 @@ Slightly over the ~15–20 live-call cap because call 22 was needed to confirm t
 - Natham needs no separate host.
 
 No application code was changed in this pass.
+
+## 9. Rural Chitta + FMB capture (14:21–14:26 IST, 4 Dec 2026)
+
+Status: observed. Draft notes, not a live integration. Timezone: Asia/Calcutta (IST, UTC+5:30).
+No HTTP Toolkit, no Frida, no TLS decryption. No cookies, tokens, captcha images, captcha answers, or query/body values are recorded here. Capture files stay gitignored under `captures/raw/` and were not committed.
+
+Bala ran **both** a rural Chitta (patta) entry and an FMB entry in TN Nilam 15.1.3 on emulator TN_API34_PLAY (emulator-5554), and expected FMB to go to CollabLand.
+
+### 9.1 Capture
+
+Host-side pktmon, cloned from the earlier Nilam scripts with port **8080** added (rural base is `http://tamilnilam.tn.gov.in:8080/...`). Filters: TCP/UDP **53, 80, 443, 8080**. Snapshot 256 bytes (DNS names, TLS SNI, HTTP request line / Host; not a full payload log).
+
+- Start: 14:21:06 IST — `captures/raw/nilam_chitta_host_20261204_142106.etl`
+- Stop: 14:26:48 IST (elevated `nilam_chitta_pktmon_stop.ps1`; UAC approved).
+- Converted: `captures/raw/nilam_chitta_host_20261204_142106.pcapng` (18,576,424 bytes, **129,780** packets).
+- Packet times: 14:21:06.376–14:26:47.848 IST. All packets fall inside the requested 14:21–14:26 window.
+- 77,868 frames had no IP (Wi-Fi management / non-IP). Traffic is NAT'd on the PC, so emulator vs host cannot be split by source IP. Separation is by DNS name, TLS SNI, HTTP Host/path, and timing.
+- HTTP Host headers and some SNI values are sometimes truncated by the 256-byte snapshot (`tamilnilam.tn.gov.` vs `tamilnilam.tn.gov.in`, `collabland-tn.gov` vs `collabland-tn.gov.in`). Destination IPs and DNS answers resolve the full names.
+- Unique HTTP events often appear as four identical copies at the same timestamp (likely multi-interface pktmon). Counts below quote unique events unless stated as packet totals.
+
+### 9.2 Live hosts in the window
+
+#### (1) Rural Chitta — confirmed on `tamilnilam.tn.gov.in:8080`, HTTP
+
+| What | Value |
+|---|---|
+| DNS | `tamilnilam.tn.gov.in` (4 queries at 14:22:09, resolver 192.168.1.1) |
+| HTTP | **HTTP (not HTTPS)**, port **8080** |
+| Destination | **164.100.134.73:8080** (NIC address space). DNS A: `tamilnilam.tn.gov.in` → 164.100.134.73 |
+| Packets / SYNs | 340 packets, 40 TCP SYNs |
+| TLS / port 443 to this host | **none** in this session |
+
+Unique HTTP POSTs to `http://tamilnilam.tn.gov.in:8080/tnilam_MobileApp_Captcha/…` (path only; no query or body values):
+
+| IST time | Path | Role |
+|---|---|---|
+| 14:22:09 | `/tnilam_MobileApp_Captcha/getCaptcha` | Chitta form captcha image |
+| 14:22:10 | `/tnilam_MobileApp_Captcha/DistrictEnglish` | Rural district combo |
+| 14:22:21 | `/tnilam_MobileApp_Captcha/TalukEnglish` | Taluk combo |
+| 14:22:32 | `/tnilam_MobileApp_Captcha/VillageEnglish` | Village combo |
+| 14:23:00 | `/tnilam_MobileApp_Captcha/getSubDivNo` | Sub-division combo |
+| 14:23:59 | `/tnilam_MobileApp_Captcha/getSubDivNo` | Sub-division combo again (likely after survey entry) |
+
+**`/tnilam_MobileApp_Captcha/ChittaExtractEnglish` (and the Tamil twin) was not seen on the wire.** All 40 HTTP-looking copies to :8080 in the first cascade are accounted for by the six events above. So this session shows the combo + captcha fetch, not a completed extract POST. That does not remove the extract endpoint from the APK; it was simply not observed here.
+
+A second combo cascade started at 14:24:22 (no `getCaptcha` this time), then CollabLand traffic began. That second cascade is the FMB form, which reuses the same rural combo endpoints and has no captcha field in config.
+
+#### (2) FMB — confirmed on `collabland-tn.gov.in:443`, HTTPS
+
+Bala’s expectation is **confirmed**.
+
+| What | Value |
+|---|---|
+| DNS | `collabland-tn.gov.in` (44 queries, first at 14:25:12, then 14:25:13, 14:25:19, 14:25:29) |
+| TLS SNI | `collabland-tn.gov.in` (and truncated `collabland-tn.gov` on the same IP) |
+| Destination | **103.59.65.167:443**. DNS A: `collabland-tn.gov.in` → 103.59.65.167 |
+| Packets / SYNs | 436 packets, 48 TCP SYNs |
+| HTTP port 80 / 8080 to CollabLand | **none** |
+| Protocol | **HTTPS only**, port **443** |
+| First TLS | 14:25:20, again 14:25:29 |
+
+The FMB PDF path itself is not visible on the wire (TLS, 256-byte snapshot, no decryption). The APK config and `libapp.so` give the URL; see §9.4.
+
+FMB combo loaders before that TLS burst (same rural HTTP host as Chitta):
+
+| IST time | Path |
+|---|---|
+| 14:24:22 | `/tnilam_MobileApp_Captcha/DistrictEnglish` |
+| 14:24:32 | `/tnilam_MobileApp_Captcha/TalukEnglish` |
+| 14:24:40 | `/tnilam_MobileApp_Captcha/VillageEnglish` |
+| 14:24:52 | `/tnilam_MobileApp_Captcha/getSubDivNo` |
+
+#### Other government hosts
+
+None. No `urbantamilnilam.tn.gov.in`, TNGIS, TNREGINET, or `tnlandsurvey.tn.gov.in` in this capture.
+
+#### Emulator / PC noise (separated out)
+
+Not TN Nilam. Same-PC Cursor sessions, Play services, and Chrome component downloads:
+
+- Cursor: `api2.cursor.sh`, `api3.cursor.sh`, `downloads.cursor.com`, and `*.us12.cursorvm.com` pods. Truncated SNI values `ap` and `do` sat on Cursor addresses (same artefact as §2).
+- Google / Android (emulator): `www.google.com`, `www.googleapis.com`, `accounts.google.com`, `update.googleapis.com`, `mtalk.google.com`, `android.googleapis.com`, `safebrowsing.googleapis.com`, `clientservices.googleapis.com`, `optimizationguide-pa.googleapis.com`, `lh3.googleusercontent.com`, `voilatile-pa.googleapis.com`, `connectivitycheck.gstatic.com`, and HTTP GETs of `edgedl.me.gvt1.com` Chrome component `.crx3` files on port 80.
+- Microsoft: `assets.msn.com`
+- Local DNS resolver: 192.168.1.1:53
+
+Highest packet counts in the window were Cursor (`api2.cursor.sh` on several AWS IPs), not the government hosts.
+
+### 9.3 Chitta request shape, and whether a captcha-free twin exists
+
+**Captcha-free Chitta twin: no.** Not in this capture, and not in the APK catalogue.
+
+From `assets/flutter_assets/assets/json/config.json` (Form[3] English / Form[19] Tamil) and `libapp.so` strings:
+
+- Rural patta in this app **is** Chitta Extract.
+- Base: `http://tamilnilam.tn.gov.in:8080/tnilam_MobileApp_Captcha/`
+- Combo: `DistrictEnglish`, `TalukEnglish`, `VillageEnglish`, `getSubDivNo` (Tamil twins: `DistrictTamil`, `TalukTamil`, `VillageTamil`). These loaders have no captcha field and were already shown to be open when called with PascalCase keys (`DistrictCode`, and almost certainly `TalukCode` / `VillageCode`) — see §8.
+- Captcha: `getCaptcha`. This session **did** call it at 14:22:09, as soon as the Chitta form opened, before the district combo.
+- Extract: `ChittaExtractEnglish` / `ChittaExtractTamil`. The form has a first-class `Captcha` control. English LGD display is `district`, `taluk`, `nathamRural`, `village`. Extra inputs: **Patta No or Survey No**.
+- Body/field names seen in config and `libapp.so` (names only): `DistrictCode`, `TalukCode`, `VillageCode`, `SurveyNo` / `surveyno`, `SubDivision` / `SubdivisionNo` / `subdivno`, `PattaNo` / `pattaNo` / `pattaNoh`, `ruralNatham` / `nathamRural` / `Natham`, `captcha`. Do not log values.
+- There is no `ChittaExtractPdf`, no `getChittaExtractPdf`, and no sibling context `http://tamilnilam.tn.gov.in:8080/tnilam_MobileApp/` (that twin 404'd in §8). All official rural extract paths live under `tnilam_MobileApp_Captcha`.
+- An earlier empty-body POST to `ChittaExtractEnglish` returned the same captcha gate as A-register (`captcha=false` XML, no PDF). This session adds the live `getCaptcha` call. It does not add a captcha-free extract route.
+
+App strings such as `getchittapdf`, `Inside get chitta pdf`, and `chitta_pdf` refer to rendering or opening a PDF **after** the captcha extract, not to a separate captcha-free PDF endpoint.
+
+Do **not** point Engine A/B or AI_Patta at `ChittaExtractEnglish` as a main route.
+
+### 9.4 FMB / CollabLand path and params (from APK; path not visible on the wire)
+
+Live traffic confirms only the host, scheme, and port: **`https://collabland-tn.gov.in:443`**. The path and parameters stay encrypted.
+
+From config Form[17] (English) / Form[24] (Tamil) and `libapp.so`:
+
+- Rural FMB submit: `https://collabland-tn.gov.in/CollabLandService/ApprovedMap/ViewMap/pdf`  
+  `libapp.so` also stores a trailing slash: `…/ViewMap/pdf/`
+- Urban TSLR sketch (not used in this session): `https://collabland-tn.gov.in/CollabLandServiceUrban/BlockMap/ViewMap/pdf` (also with a trailing-slash twin)
+- Rural FMB combos use the same `:8080` Tamil Nilam loaders as Chitta. The FMB form has **no captcha field** and only one extra input: **Survey No**.
+- Nearby Dart strings used when building the map URL (names only, contract unproven): `DistrictCode` / `rdistrict`, `TalukCode` / `rtaluk`, `VillageCode` / `rvillage` / `village_code`, `SurveyNo` / `surveyno` / `rsurveyno`, `SubdivisionNo` / `subdivno` / `rsubdivno`. `encodeQueryComponent` is present in `libapp.so`, and `url_launcher` appears next to the rural ViewMap URL, which is consistent with opening a constructed HTTPS PDF link rather than a token API.
+- The app does **not** use the eServices token API (`/APIServices/rest/Collabland/FMBReportToken`).
+
+Earlier light probes (§8) of the bare ViewMap URL, the trailing-slash URL, a codes-in-the-path guess, and a lowercase query `?district=&taluk=&village=&surveyno=&subdivno=` all returned HTTP 404. The working parameter contract is still not known. This capture confirms the host and HTTPS; it does not unlock the path. Do not keep probing CollabLand until the constructor (or one approved live FMB URL, path only, no owner identifiers in the log) is known.
+
+### 9.5 Takeaway
+
+- **Chitta host:** `http://tamilnilam.tn.gov.in:8080` (`164.100.134.73`). **Captcha-free extract: no.**
+- **FMB host:** `https://collabland-tn.gov.in:443` (`103.59.65.167`). **CollabLand: yes.** Path in the APK is `/CollabLandService/ApprovedMap/ViewMap/pdf/`; query/path params are not yet proven.
+- Rural combo loaders on :8080 are shared by Chitta and FMB and were visible on the wire. FMB then leaves that host and calls CollabLand over HTTPS.
+- No application code was changed in this pass.
