@@ -1,4 +1,4 @@
-"""Offline unit tests for feature-flagged Engine A REST document-wise route.
+"""Offline unit tests for Engine A REST document-wise route (REST default, website fallback).
 
 Zero live portal calls. Uses injected fake transports and synthetic PDF bytes.
 """
@@ -13,9 +13,13 @@ import pytest
 
 from engines.engine_a.engine_a_core import EngineACore
 from engines.engine_b.ec_constants import (
+    DOC_ROUTE_DEFAULT,
     DOC_ROUTE_REST,
     DOC_ROUTE_WEBSITE,
+    EC_ROUTE_DEFAULT,
+    EC_ROUTE_REST,
     normalize_doc_route,
+    normalize_ec_route,
 )
 from engines.engine_b.ec_rest_http import (
     ENDPOINT_GET_DOCUMENT,
@@ -437,3 +441,33 @@ def test_rest_docwise_spaces_consecutive_calls_with_a_cooldown(monkeypatch, tmp_
     )
     assert res["success"] is True
     assert slept and 4.0 < slept[0] <= 5.0
+
+
+def test_route_defaults_and_docs_stay_in_sync(monkeypatch):
+    """Guard against code/doc drift on REST-default + website-fallback policy."""
+    monkeypatch.delenv("AI_LEGAL_DOC_ROUTE", raising=False)
+    monkeypatch.delenv("AI_LEGAL_REST_DOCWISE", raising=False)
+    monkeypatch.delenv("AI_LEGAL_EC_ROUTE", raising=False)
+
+    assert DOC_ROUTE_DEFAULT == DOC_ROUTE_REST == "rest"
+    assert EC_ROUTE_DEFAULT == EC_ROUTE_REST == "rest"
+    assert normalize_doc_route(None) == DOC_ROUTE_REST
+    assert normalize_ec_route(None) == EC_ROUTE_REST
+
+    repo_root = Path(__file__).resolve().parent.parent
+    rest_doc = (repo_root / "docs" / "CURSOR_REST_DOCUMENT_DOWNLOAD.md").read_text(encoding="utf-8")
+    assert 'DOC_ROUTE_DEFAULT = "rest"' in rest_doc
+    assert 'EC_ROUTE_DEFAULT = "rest"' in rest_doc
+    assert "website+captcha" in rest_doc.lower()
+    for stale_phrase in (
+        "Production Engine A/B is not wired",
+        "Do not** point Engine A's `fetch_portal_document` at `getDocument`",
+        "AI_LEGAL_REST_DOCWISE=1` (default off",
+    ):
+        assert stale_phrase not in rest_doc
+
+    webapp_doc = (repo_root / "docs" / "WEB_APP.md").read_text(encoding="utf-8")
+    assert 'DOC_ROUTE_DEFAULT = "rest"' in webapp_doc
+    assert 'EC_ROUTE_DEFAULT = "rest"' in webapp_doc
+    assert "website" in webapp_doc.lower() and "fallback" in webapp_doc.lower()
+

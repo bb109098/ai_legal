@@ -262,6 +262,7 @@ class TitleScrutinyEngine:
         tx_lookup: Dict[str, Dict[str, Any]],
         active_mortgages: List[Dict[str, Any]],
         target_doc_id: str,
+        pruned_pr_ids: Optional[Set[str]] = None,
     ) -> List[Dict[str, Any]]:
         """Build the frozen, pointer-only, zero-PII ``llm_handoff_candidates`` list.
 
@@ -362,7 +363,8 @@ class TitleScrutinyEngine:
                 )
 
         # 4. Missing PR deeds (cited parent absent from tx_lookup, or no parent cited by target)
-        missing_parents = [d for d in full_title_chain if d not in tx_lookup]
+        _pruned_set = set(pruned_pr_ids or set())
+        missing_parents = [d for d in full_title_chain if d not in tx_lookup and d not in _pruned_set]
         for mp_id in missing_parents:
             _append(
                 LLMHandoffReasonCode.MISSING_PR_DEED,
@@ -624,19 +626,59 @@ class TitleScrutinyEngine:
                 else:
                     tx_lookup[e_id] = ent
 
+        # Load optional Engine A master_lineage_graph.json (pruned PRs, layout parent extents, EC-first stats)
+        lineage_graph_data: Dict[str, Any] = {}
+        lineage_graph_path = os.path.join(run_dir, "master_lineage_graph.json")
+        if os.path.isfile(lineage_graph_path):
+            try:
+                with open(lineage_graph_path, "r", encoding="utf-8") as lfp:
+                    lineage_graph_data = json.load(lfp) or {}
+            except Exception:
+                lineage_graph_data = {}
+        pruned_pr_deeds = list(lineage_graph_data.get("pruned_pr_deeds") or [])
+        pruned_pr_ids: Set[str] = {
+            str(p.get("doc_id") or "").strip()
+            for p in pruned_pr_deeds
+            if isinstance(p, dict) and str(p.get("doc_id") or "").strip()
+        }
+
+        from remarks_intelligence import RemarksIntelligence  # noqa: E402
+        from ec_first_pr_resolver import (  # noqa: E402
+            classify_layout_multi_pr,
+            compute_layout_parent_extents,
+            _entry_extent_sqft_and_raw,
+        )
+
+        def _extract_cites_with_remarks(entry: Dict[str, Any], own_id: str) -> List[str]:
+            pr_docs = (entry.get("pr_lineage") or {}).get("pr_documents") or []
+            cites: List[str] = []
+            seen_c: Set[str] = set()
+            for p in pr_docs:
+                cid = cls.normalize_doc_id(p.get("doc_no"), p.get("year"))
+                if cid and cid != own_id and cid not in seen_c:
+                    seen_c.add(cid)
+                    cites.append(cid)
+            try:
+                r_intel = RemarksIntelligence.extract_from_entry(entry, own_doc_id=own_id)
+                for rp in r_intel.get("pr_documents") or []:
+                    cid = cls.normalize_doc_id(rp.get("doc_no"), rp.get("year"))
+                    if cid and cid != own_id and cid not in seen_c:
+                        seen_c.add(cid)
+                        cites.append(cid)
+            except Exception:
+                pass
+            return cites
+
         pr_citations_map: Dict[str, List[str]] = {}
         for d_ext in all_deed_extractions:
             for ent in d_ext.get("entries", []):
                 e_reg = ent.get("registration_particulars", {})
                 e_id = cls.normalize_doc_id(e_reg.get("document_number"), e_reg.get("registration_year"))
-                pr_docs = ent.get("pr_lineage", {}).get("pr_documents", [])
-                cites = [cls.normalize_doc_id(p.get("doc_no"), p.get("year")) for p in pr_docs if p.get("doc_no") and p.get("year")]
                 if e_id:
-                    pr_citations_map[e_id] = cites
+                    pr_citations_map[e_id] = _extract_cites_with_remarks(ent, e_id)
         for d_id, tx in tx_lookup.items():
             if d_id not in pr_citations_map:
-                pr_docs = tx.get("pr_lineage", {}).get("pr_documents", [])
-                cites = [cls.normalize_doc_id(p.get("doc_no"), p.get("year")) for p in pr_docs if p.get("doc_no") and p.get("year")]
+                cites = _extract_cites_with_remarks(tx, d_id)
                 if cites:
                     pr_citations_map[d_id] = cites
 
@@ -648,8 +690,12 @@ class TitleScrutinyEngine:
             cites = pr_citations_map.get(curr_doc_id, [])
             if not cites:
                 break
-            # multi-parent deeds: follow the first cited parent present in the evidence set
-            parent_id = next((c for c in cites if c in tx_lookup and c not in visited_upstream), cites[0])
+            # multi-parent deeds: follow the first cited parent present in the evidence set;
+            # skip parents intentionally pruned by rule when absent from tx_lookup.
+            unpruned_cites = [c for c in cites if c in tx_lookup or c not in pruned_pr_ids]
+            if not unpruned_cites:
+                break
+            parent_id = next((c for c in unpruned_cites if c in tx_lookup and c not in visited_upstream), unpruned_cites[0])
             if parent_id in visited_upstream or not re.fullmatch(r'[0-9]{1,6}/(?:19|20)[0-9]{2}', parent_id or ""):
                 break
             upstream_chain.append(parent_id)
@@ -1621,7 +1667,98 @@ class TitleScrutinyEngine:
             tx_lookup=tx_lookup,
             active_mortgages=active_mortgages,
             target_doc_id=target_doc_id,
+            pruned_pr_ids=pruned_pr_ids,
         )
+
+        # Layout direct first-sale parent extent summary (per-PR area + combined total area)
+        layout_parent_extent_summary = lineage_graph_data.get("layout_parent_extents")
+        if not isinstance(layout_parent_extent_summary, dict):
+            # Reconstruct offline for --analyze-only or legacy runs when target / immediate parent cites >= 3 layout PRs
+            target_ext_sqft_calc, target_ext_raw_calc = _entry_extent_sqft_and_raw(root_entry)
+            eff_target_sqft = target_extent_sqft or target_ext_sqft_calc
+            cand_sources: List[Tuple[str, Dict[str, Any], int]] = [(target_doc_id, root_entry, 0)]
+            if len(full_title_chain) >= 2:
+                imm_parent_id = full_title_chain[-2]
+                if imm_parent_id in tx_lookup:
+                    cand_sources.append((imm_parent_id, tx_lookup[imm_parent_id], 1))
+            for src_id, src_ent, src_depth in cand_sources:
+                src_cites = pr_citations_map.get(src_id, [])
+                if len(src_cites) >= 3:
+                    l_cls = classify_layout_multi_pr(
+                        curr_entry=src_ent,
+                        depth=src_depth,
+                        cited_pr_list=[{"formatted": c} for c in src_cites],
+                        target_extent_sqft=eff_target_sqft,
+                    )
+                    if l_cls.get("is_direct_layout_first_sale"):
+                        layout_parent_extent_summary = compute_layout_parent_extents(
+                            source_deed_id=src_id,
+                            cited_pr_ids=src_cites,
+                            entries_by_id=tx_lookup,
+                            source_by_id={c: ("ON_RECORD" if c in tx_lookup else "NOT_ON_RECORD") for c in src_cites},
+                            target_extent_sqft=eff_target_sqft,
+                            target_extent_raw=target_ext_raw_calc,
+                            is_direct_layout_first_sale=True,
+                        )
+                        break
+
+        # Full remarks consumption summary across Main Deed + all resolved chain & layout parent deeds
+        remarks_doc_ids: List[str] = list(dict.fromkeys(
+            [target_doc_id]
+            + list(full_title_chain)
+            + [
+                str(p.get("document_id") or "")
+                for p in ((layout_parent_extent_summary or {}).get("parent_deeds") or [])
+                if p.get("document_id")
+            ]
+        ))
+        remarks_per_doc: Dict[str, Any] = {}
+        all_layout_approvals: List[str] = []
+        all_road_gift_refs: List[str] = []
+        all_remarks_surveys: List[str] = []
+        total_remarks_chars = 0
+        for rd_id in remarks_doc_ids:
+            rd_ent = tx_lookup.get(rd_id) or (root_entry if rd_id == target_doc_id else None)
+            if not isinstance(rd_ent, dict):
+                continue
+            ri = RemarksIntelligence.extract_from_entry(rd_ent, own_doc_id=rd_id)
+            total_remarks_chars += int(ri.get("full_remarks_consumed_chars") or 0)
+            remarks_per_doc[rd_id] = {
+                "full_remarks_consumed_chars": ri.get("full_remarks_consumed_chars", 0),
+                "surveys": [s.get("raw") for s in (ri.get("surveys") or []) if s.get("raw")],
+                "pr_documents": [p.get("formatted") for p in (ri.get("pr_documents") or []) if p.get("formatted")],
+                "layout_approvals": list(ri.get("layout_approvals") or []),
+                "road_gift_refs": list(ri.get("road_gift_refs") or []),
+                "extents": list(ri.get("extents") or []),
+                "sro_mentions": list(ri.get("sro_mentions") or []),
+                "is_layout_indicator": bool(ri.get("is_layout_indicator")),
+            }
+            for la in ri.get("layout_approvals") or []:
+                if la not in all_layout_approvals:
+                    all_layout_approvals.append(la)
+            for rg in ri.get("road_gift_refs") or []:
+                if rg not in all_road_gift_refs:
+                    all_road_gift_refs.append(rg)
+            for sv in ri.get("surveys") or []:
+                sr = str(sv.get("raw") or "")
+                if sr and sr not in all_remarks_surveys:
+                    all_remarks_surveys.append(sr)
+
+        remarks_intelligence_summary = {
+            "deeds_consumed_count": len(remarks_per_doc),
+            "total_remarks_chars_consumed": total_remarks_chars,
+            "layout_approvals": all_layout_approvals,
+            "road_gift_refs": all_road_gift_refs,
+            "remarks_surveys": all_remarks_surveys,
+            "per_deed": remarks_per_doc,
+        }
+
+        pr_pruning_summary = {
+            "resolution_mode": lineage_graph_data.get("resolution_mode") or "LEGACY_PR_FIRST",
+            "pruned_count": len(pruned_pr_deeds),
+            "pruned_pr_deeds": pruned_pr_deeds,
+            "portal_hit_savings": lineage_graph_data.get("portal_hit_savings") or {},
+        }
 
         target_district = str(primary_schedule.get("district") or "").strip()
         target_taluk = str(primary_schedule.get("taluk") or "").strip()
@@ -1690,6 +1827,9 @@ class TitleScrutinyEngine:
                 "parent_survey_encumbrances_other_holders": parent_survey_other_encumbrances,
                 "pre_chain_unresolved_records": len(unresolved_pre),
                 "elimination_audit": elimination_audit,
+                "pr_pruning_summary": pr_pruning_summary,
+                "layout_parent_extent_summary": layout_parent_extent_summary,
+                "remarks_intelligence_summary": remarks_intelligence_summary,
                 "llm_handoff_schema_version": LLM_HANDOFF_SCHEMA_VERSION,
                 "llm_handoff_candidates": llm_handoff_candidates,
                 "reconciliation_summary": {

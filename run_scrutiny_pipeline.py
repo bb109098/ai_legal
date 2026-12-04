@@ -69,6 +69,7 @@ for path_entry in [
 # Core Protected Engine Imports
 from engine_a_core import EngineACore
 from recursive_pr_engine import RecursivePREngine
+from ec_first_pr_resolver import ECFirstPRResolver
 from pdf_deterministic_extractor import PDFDeterministicExtractor
 from ec_portal_client import ECPortalClient
 from ec_engine_orchestrator import ECEngineOrchestrator
@@ -177,6 +178,9 @@ Example:
                         help="Solve a new captcha for every EC search instead of reusing one session")
     parser.add_argument("--ec-legacy", "--ec_legacy", dest="ec_legacy", action="store_true",
                         help="Use the legacy per-job EC plan instead of the count-first combined query")
+    parser.add_argument("--pr-first", "--pr_first", dest="pr_first", action="store_true",
+                        help="Use legacy upfront Engine A recursive PR crawl before Engine B EC "
+                             "(default runs Main Deed -> EC first -> lazy PR backfill + Delta EC; env AI_LEGAL_EC_FIRST_PR=0)")
     parser.add_argument("--resume_run", "--resume-run", dest="resume_run", default="",
                         help="Existing run folder to resume: reuses Engine A output and EC windows already verified in ec_query_plan.json")
     parser.add_argument("--final-output-only", action="store_true",
@@ -418,65 +422,126 @@ Example:
         card = build_property_card(pdf_result, doc_no, year, sro_name)
         progress_events.emit("card", card=card)
         progress_events.note("We have read your document. Please check the details and confirm.")
-        decision = progress_events.wait_for_confirmation(card)
+        prewarmed = None
+        if progress_events.relay_dir() and os.environ.get("AI_LEGAL_EC_COUNT_SOURCE", "website").strip().lower() != "rest":
+            # The main deed came from the captcha-free REST route. Open the website EC session now so its
+            # security code is typed on this card and the first record count can reuse the same session.
+            import ec_session_prewarm
+            prewarmed = ec_session_prewarm.prepare(log_callback=print)
+        decision = progress_events.wait_for_confirmation(
+            card, captcha_png=(prewarmed or {}).get("image") if prewarmed else None
+        )
+        typed_code = progress_events.take_confirm_code()
+        if prewarmed:
+            if decision == progress_events.CONFIRM_YES and typed_code:
+                ec_session_prewarm.finish(prewarmed, typed_code, log_callback=print)
+            else:
+                ec_session_prewarm.discard(prewarmed)
         if decision != progress_events.CONFIRM_YES:
             reason = "did not confirm in time" if decision == progress_events.CONFIRM_TIMEOUT else "said the details are not right"
             print(f"\n[CUSTOMER_NOT_CONFIRMED] The customer {reason}. No further portal calls were made.")
             progress_events.emit("stopped", reason="not_confirmed", message="Stopped. Nothing further was fetched.")
             sys.exit(4)
 
-    # Recursive Prior Deed (PR) traversal
-    progress_events.step(progress_events.STEP_CHAIN, "Tracing the ownership chain from earlier deeds")
-    print("\n[*] Triggering 50-Year Recursive PR Lineage Traversal...")
-    if resume_engine_a:
-        with open(os.path.join(run_folder, "master_lineage_graph.json"), "r", encoding="utf-8") as f:
-            lineage_result = json.load(f)
-    else:
-        lineage_result = RecursivePREngine.execute_lineage_discovery(
+    ec_first_env = os.environ.get("AI_LEGAL_EC_FIRST_PR", "1").strip().lower()
+    use_ec_first = (not getattr(args, "pr_first", False)) and ec_first_env not in ("0", "false", "no", "off")
+
+    if use_ec_first and not resume_engine_a:
+        print("\n" + "=" * 80)
+        print("[STEPS 1–2/3] EC-FIRST PIPELINE (MAIN DEED -> EC -> LAZY PR BACKFILL -> DELTA EC)")
+        print("=" * 80)
+
+        def _ec_runner(engine_a_run_dir: str, delta_filter=None):
+            return ECEngineOrchestrator.run_for_engine_a_output(
+                engine_a_run_dir=engine_a_run_dir,
+                log_callback=print,
+                ec_max_records=args.ec_max_records,
+                ec_max_searches=args.ec_max_searches,
+                ec_session_reuse=False if args.ec_no_session_reuse else None,
+                ec_count_first=False if args.ec_legacy else None,
+                fetch_mode=args.fetch_mode,
+                ec_route=args.ec_route,
+                delta_filter=delta_filter,
+            )
+
+        lineage_result, ec_result = ECFirstPRResolver.run_ec_first_pipeline(
             root_doc_no=doc_no,
             root_year=year,
             root_sro_id=sro_id,
             root_sro_name=sro_name,
             district_id=district_id,
             run_folder=run_folder,
-            log_callback=print
+            prefetched_root_portal=portal_result,
+            prefetched_root_pdf_res=pdf_result,
+            ec_runner=_ec_runner,
+            log_callback=print,
         )
-    if lineage_result.get("portal_daily_limit"):
-        print("[!] PORTAL_DAILY_LIMIT reached during PR lineage: some parent deeds were NOT fetched (not 'no records'). "
-              "Engine B will make no portal calls; rerun later with --resume_run.")
-    progress_events.clear_captcha_context()
-    print(f"[+] Engine A PR Lineage complete! Total verified deeds in lineage: {lineage_result.get('total_deeds_discovered', 1)}")
+        progress_events.clear_captcha_context()
+        print(f"[+] EC-First PR & EC complete! Total verified deeds in lineage: {lineage_result.get('total_deeds_discovered', 1)}")
+        for root_dir_w, _, files_w in os.walk(deeds_folder):
+            for f in files_w:
+                p = os.path.join(root_dir_w, f)
+                if f.endswith(".pdf") and ("PR_Doc_" in os.path.basename(root_dir_w) or f.startswith("02_Parent_Deed_Doc_")):
+                    m = re.search(r"Doc_(\d+)_(\d+)", os.path.basename(root_dir_w) + "_" + f)
+                    if m:
+                        pr_pub = os.path.join(run_folder, f"02_PR_Doc_{m.group(1)}_{m.group(2)}.pdf")
+                        if not os.path.exists(pr_pub):
+                            shutil.copy2(p, pr_pub)
+    else:
+        # Recursive Prior Deed (PR) traversal (legacy PR-first or resume mode)
+        progress_events.step(progress_events.STEP_CHAIN, "Tracing the ownership chain from earlier deeds")
+        print("\n[*] Triggering 50-Year Recursive PR Lineage Traversal...")
+        if resume_engine_a:
+            with open(os.path.join(run_folder, "master_lineage_graph.json"), "r", encoding="utf-8") as f:
+                lineage_result = json.load(f)
+        else:
+            lineage_result = RecursivePREngine.execute_lineage_discovery(
+                root_doc_no=doc_no,
+                root_year=year,
+                root_sro_id=sro_id,
+                root_sro_name=sro_name,
+                district_id=district_id,
+                run_folder=run_folder,
+                log_callback=print,
+                prefetched_root_portal=portal_result,
+                prefetched_root_pdf_res=pdf_result,
+            )
+        if lineage_result.get("portal_daily_limit"):
+            print("[!] PORTAL_DAILY_LIMIT reached during PR lineage: some parent deeds were NOT fetched (not 'no records'). "
+                  "Engine B will make no portal calls; rerun later with --resume_run.")
+        progress_events.clear_captcha_context()
+        print(f"[+] Engine A PR Lineage complete! Total verified deeds in lineage: {lineage_result.get('total_deeds_discovered', 1)}")
 
-    # Ensure standardized deed naming (01_Root_Doc_*.pdf, 02_PR_Doc_*.pdf, DOC_*.pdf, PR_*.pdf)
-    for root_dir_w, _, files_w in os.walk(deeds_folder):
-        for f in files_w:
-            p = os.path.join(root_dir_w, f)
-            if f.startswith("02_Parent_Deed_Doc_") and f.endswith(".pdf"):
-                m = re.search(r'Doc_(\d+)_(\d+)', f)
-                if m:
-                    pr_pub = os.path.join(run_folder, f"02_PR_Doc_{m.group(1)}_{m.group(2)}.pdf")
-                    if not os.path.exists(pr_pub):
-                        shutil.copy2(p, pr_pub)
+        # Ensure standardized deed naming (01_Root_Doc_*.pdf, 02_PR_Doc_*.pdf, DOC_*.pdf, PR_*.pdf)
+        for root_dir_w, _, files_w in os.walk(deeds_folder):
+            for f in files_w:
+                p = os.path.join(root_dir_w, f)
+                if f.startswith("02_Parent_Deed_Doc_") and f.endswith(".pdf"):
+                    m = re.search(r'Doc_(\d+)_(\d+)', f)
+                    if m:
+                        pr_pub = os.path.join(run_folder, f"02_PR_Doc_{m.group(1)}_{m.group(2)}.pdf")
+                        if not os.path.exists(pr_pub):
+                            shutil.copy2(p, pr_pub)
 
-    # =========================================================================
-    # STEP 2: ENGINE B (TNREGINET 51-YEAR AUTONOMOUS EC DOWNLOADER)
-    # =========================================================================
-    print("\n" + "=" * 80)
-    print("[STEP 2/3] EXECUTING ENGINE B (TNREGINET 51-YEAR EC HARVESTING & LEDGER)")
-    print("=" * 80)
+        # =========================================================================
+        # STEP 2: ENGINE B (TNREGINET 51-YEAR AUTONOMOUS EC DOWNLOADER)
+        # =========================================================================
+        print("\n" + "=" * 80)
+        print("[STEP 2/3] EXECUTING ENGINE B (TNREGINET 51-YEAR EC HARVESTING & LEDGER)")
+        print("=" * 80)
 
-    progress_events.step(progress_events.STEP_PLAN, "Checking how many records exist for your survey numbers")
-    print(f"[*] Ingesting Engine A run directory into Engine B: {run_folder}")
-    ec_result = ECEngineOrchestrator.run_for_engine_a_output(
-        engine_a_run_dir=run_folder,
-        log_callback=print,
-        ec_max_records=args.ec_max_records,
-        ec_max_searches=args.ec_max_searches,
-        ec_session_reuse=False if args.ec_no_session_reuse else None,
-        ec_count_first=False if args.ec_legacy else None,
-        fetch_mode=args.fetch_mode,
-        ec_route=args.ec_route,
-    )
+        progress_events.step(progress_events.STEP_PLAN, "Checking how many records exist for your survey numbers")
+        print(f"[*] Ingesting Engine A run directory into Engine B: {run_folder}")
+        ec_result = ECEngineOrchestrator.run_for_engine_a_output(
+            engine_a_run_dir=run_folder,
+            log_callback=print,
+            ec_max_records=args.ec_max_records,
+            ec_max_searches=args.ec_max_searches,
+            ec_session_reuse=False if args.ec_no_session_reuse else None,
+            ec_count_first=False if args.ec_legacy else None,
+            fetch_mode=args.fetch_mode,
+            ec_route=args.ec_route,
+        )
 
     # Optional urban TSLR from the official portal (captcha-free). Off unless AI_LEGAL_TSLR_ROUTE=nilam_pdf.
     # It only places a checked PDF in <run>/revenue_records/; Engine C below stays offline.

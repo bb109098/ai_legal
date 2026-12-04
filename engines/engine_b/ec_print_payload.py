@@ -67,6 +67,16 @@ DO_NOT_OVERLAY_FROM_FRAGMENT = {
     "multi_cmb_Village",
     "multi_SurveyNo",
     "multi_SubDivisionNo",
+    "multi_cmb_Town",
+    "multi_ward",
+    "multi_block",
+    "isWardBlockWise",
+    "cmb_reg_town_revenue",
+    "cmb_ward_no_revenue",
+    "cmb_block_revenue",
+    "selectedTownId",
+    "selectedDistrictCode",
+    "selectedTalukCode",
     "tmpltMstID",  # printEC sets 8400004 after the fragment (which has it empty)
     "backUrl",     # printEC sets this too
     "actionVal",

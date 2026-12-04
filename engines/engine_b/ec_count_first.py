@@ -209,6 +209,8 @@ def queries_for_resume(
             "signature": sig,
             "resumed": True,
         }
+        if rec.get("sro_id") or rec.get("sroId"):
+            q["sro_id"] = str(rec.get("sro_id") or rec.get("sroId")).strip()
         out.append(q)
         sro_k = str(sro).strip().casefold()
         for v in villages:
@@ -220,12 +222,15 @@ def queries_for_resume(
     missing_by_sro: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
     for uq in planned:
         sro = uq.get("sro_name") or ""
+        sro_id = str(uq.get("sro_id") or uq.get("sroId") or "").strip()
         sro_k = str(sro).strip().casefold()
         dates = (uq.get("date_start") or "01-Jan-1975", uq.get("date_end") or "")
-        bucket = missing_by_sro.setdefault(sro_k, {"sro_name": sro, "dates": dates,
+        bucket = missing_by_sro.setdefault(sro_k, {"sro_name": sro, "sro_id": sro_id, "dates": dates,
                                                   "villages": OrderedDict(), "surveys": []})
         if not bucket.get("sro_name") and sro:
             bucket["sro_name"] = sro
+        if not bucket.get("sro_id") and sro_id:
+            bucket["sro_id"] = sro_id
         for v in (uq.get("deed_villages") or uq.get("villages") or []):
             name = _norm_village(v)
             if not name:
@@ -250,7 +255,7 @@ def queries_for_resume(
             slug = sro.replace(" ", "_") or "SRO"
             qid = f"UQ_ADDED_{extra_idx:02d}_{slug}"
             extra_idx += 1
-            out.append({
+            extra_q = {
                 "query_id": qid,
                 "track": "COUNT_FIRST_UNION",
                 "sro_name": sro,
@@ -265,7 +270,10 @@ def queries_for_resume(
                     "saved plan (PR/parent portal data). Existing verified windows are not redone."
                 ),
                 "resumed": False,
-            })
+            }
+            if bucket.get("sro_id"):
+                extra_q["sro_id"] = bucket["sro_id"]
+            out.append(extra_q)
     return out
 
 

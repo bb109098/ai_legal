@@ -115,6 +115,9 @@ input:focus, select:focus, .drop:focus-visible, .btn:focus-visible, .link:focus-
 
 .confirm, .panel { margin-top: 20px; padding: 18px; border-radius: 12px; border: 1px solid var(--line); background: #fafbfd; }
 .confirm { background: var(--brand-soft); border-color: #b9d6dc; }
+.confirm-captcha { margin-top: 16px; padding-top: 14px; border-top: 1px solid #b9d6dc; }
+.confirm-captcha img { display: block; margin: 8px 0; background: #fff; border: 1px solid var(--line); border-radius: 6px; }
+.confirm-captcha input { width: 160px; padding: 8px 10px; font-size: 1rem; letter-spacing: 0.12em; text-transform: uppercase; }
 .facts { display: grid; grid-template-columns: max-content 1fr; gap: 6px 18px; margin: 12px 0; }
 .facts dt { color: var(--muted); font-size: 13.5px; }
 .facts dd { margin: 0; font-weight: 600; overflow-wrap: anywhere; }

@@ -297,3 +297,126 @@ def test_each_search_is_counted_in_the_daily_ledger(tmp_path):
     summary, transport, _ = _run(tmp_path, "split", ledger=ledger)
     assert summary["status"] == STATUS_OK
     assert ledger.snapshot()["search"] == len(transport.calls) == 3
+
+
+def test_planner_propagates_sro_id_for_dindugal_235_2021_and_rest_attempts_fetch(monkeypatch, tmp_path):
+    """Regression for job 20261204_001534_0d0e65 (UQ_01_Dindugal_Joint_I has no sro_id)."""
+    from engines.engine_b.ec_matrix_planner import ECMatrixPlanner
+
+    fixture = json.loads(
+        (Path(__file__).resolve().parent / "fixtures" / "ec_rest" / "dindugal_235_2021_sanitized.json")
+        .read_text(encoding="utf-8")
+    )
+    run_dir = tmp_path / "run_235_2021"
+    root_deed_dir = run_dir / "deeds" / "01_Root_Doc_235_2021"
+    root_deed_dir.mkdir(parents=True)
+    (run_dir / "01_portal_summary.json").write_text(
+        json.dumps(fixture["root_portal_summary"]), encoding="utf-8"
+    )
+    (run_dir / "02_pdf_detailed_extraction.json").write_text(
+        json.dumps(fixture["root_pdf_extraction"]), encoding="utf-8"
+    )
+    (root_deed_dir / "01_portal_summary.json").write_text(
+        json.dumps(fixture["root_portal_summary"]), encoding="utf-8"
+    )
+    (root_deed_dir / "02_pdf_detailed_extraction.json").write_text(
+        json.dumps(fixture["root_pdf_extraction"]), encoding="utf-8"
+    )
+    for pr in fixture["pr_pdf_extractions"]:
+        pr_dir = run_dir / "deeds" / pr["folder"]
+        pr_dir.mkdir(parents=True)
+        pr_summary = dict(fixture["root_portal_summary"], doc_no=pr["doc_no"], year=pr["year"])
+        (pr_dir / "01_portal_summary.json").write_text(json.dumps(pr_summary), encoding="utf-8")
+        pr_extract = {
+            "success": True,
+            "document_metadata": {
+                "sro_name": "Dindugal Joint I",
+                "sro_name_provenance": "deed_header",
+                "sro_names": ["Dindugal Joint I"],
+            },
+            "entries": [
+                {
+                    "entry_index": 1,
+                    "registration_particulars": {
+                        "document_number": pr["doc_no"],
+                        "registration_year": pr["year"],
+                        "document_id": f"{pr['doc_no']}/{pr['year']}",
+                        "nature_of_deed": "Sale deed",
+                        "dates": {"registration_date": f"01-Jan-{pr['year']}"},
+                    },
+                    "schedules": [
+                        {
+                            "schedule_id": "Schedule 1",
+                            "property_type": "Agricultural Land",
+                            "village": "Seelapadi",
+                            "survey_number": {
+                                "raw": f"{s}/{sub}",
+                                "survey": s,
+                                "subdivision": sub,
+                            },
+                        }
+                        for s, sub in pr["surveys"]
+                    ],
+                }
+            ],
+        }
+        (pr_dir / "02_pdf_detailed_extraction.json").write_text(json.dumps(pr_extract), encoding="utf-8")
+
+    # Even if master-catalog lookup returned empty, portal sro_id must propagate from 01_portal_summary.json.
+    monkeypatch.setattr("sro_availability.official_sro_id", lambda _name: "")
+
+    plan = ECMatrixPlanner.plan_from_engine_a_run(str(run_dir))
+    assert len(plan["union_queries"]) == 1
+    uq = plan["union_queries"][0]
+    assert uq["query_id"] == "UQ_01_Dindugal_Joint_I"
+    assert uq["sro_name"] == "Dindugal Joint I"
+    assert uq["sro_id"] == "20257:1"
+    assert plan["harvested_envelope"]["search_sro"]["sro_id"] == "20257:1"
+    assert plan["harvested_envelope"]["sros_by_era"][0]["sro_id"] == "20257:1"
+    assert sro_id_from_plan(uq, plan["harvested_envelope"]) == "20257"
+
+    calls: List[Tuple[str, Dict[str, Any]]] = []
+
+    def fake_transport(url: str, body: Dict[str, Any], headers: Mapping[str, str]):
+        calls.append((url, dict(body)))
+        if url.endswith("loadVillage"):
+            return (
+                200,
+                {"Content-Type": "application/json"},
+                json.dumps([{"optionText": "Seelapadi", "optionValue": "17777"}]).encode("utf-8"),
+            )
+        pdf_bytes = FIXTURE_PDF.read_bytes()
+        return 200, {"Content-Type": "application/json"}, json.dumps(
+            {"base64String": base64.b64encode(pdf_bytes).decode("ascii")}
+        ).encode("utf-8")
+
+    monkeypatch.setattr(
+        "engines.engine_b.ec_rest_runner.parse_search_period_from_text",
+        lambda _t: ("01-Jan-1975", "03-Dec-2026"),
+    )
+    client = RestEcClient(device_uuid="aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", transport=fake_transport)
+    logs: List[str] = []
+    summary = run_rest_union_queries(
+        plan["union_queries"],
+        downloads_dir=str(tmp_path / "dl"),
+        client=client,
+        village_ids={},
+        harvested_envelope=plan["harvested_envelope"],
+        log=logs.append,
+        today=date(2026, 12, 4),
+    )
+
+    assert summary["status"] == STATUS_OK
+    assert not any("has no sro_id" in line for line in logs)
+    assert len(summary["pdf_paths"]) == 1
+    assert any(u.endswith("loadVillage") and b["sroId"] == "20257" for u, b in calls)
+    assert any(u.endswith("surveyWise") and b["sroId"] == "20257" for u, b in calls)
+
+
+def test_official_catalog_unwraps_zone_district_sro_hierarchy(monkeypatch):
+    import engines.sro_availability as sa
+
+    monkeypatch.setattr(sa, "_OFFICIAL_NAMES", None)
+    monkeypatch.setattr(sa, "_OFFICIAL_IDS", None)
+    assert sa.official_sro_id("Dindugal Joint I") == "20257:1"
+

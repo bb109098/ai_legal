@@ -257,7 +257,13 @@ def _official_catalog() -> Tuple[List[str], Dict[str, str]]:
                         rows.append(v)
         elif isinstance(data, list):
             for d in data:
-                if isinstance(d, dict):
+                if not isinstance(d, dict):
+                    continue
+                if isinstance(d.get("districts"), list):
+                    for dist in d.get("districts") or []:
+                        if isinstance(dist, dict):
+                            rows.extend(dist.get("sros") or [])
+                else:
                     rows.extend(d.get("sros") or [d])
         for r in rows:
             if not isinstance(r, dict):

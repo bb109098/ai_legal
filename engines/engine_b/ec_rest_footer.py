@@ -83,13 +83,23 @@ _PERIOD_RE = re.compile(
     re.IGNORECASE,
 )
 
+_FROM_TO_PERIOD_RE = re.compile(
+    r"Sub\s*Registrar\s*Office\s*:\s*From\s+(\d{1,2}-[A-Za-z]{3}-\d{4})\s+To\s+(\d{1,2}-[A-Za-z]{3}-\d{4})",
+    re.IGNORECASE,
+)
+
 
 def parse_search_period_from_text(text: str):
-    """Return ``(start, end)`` from the certificate header ``Search Period`` line, or ``None``."""
+    """Return ``(start, end)`` from the certificate header period line, or ``None``."""
     match = _PERIOD_RE.search(text or "")
-    if not match:
-        return None
-    return match.group(1), match.group(2)
+    if match:
+        return match.group(1), match.group(2)
+    matches = _FROM_TO_PERIOD_RE.findall(text or "")
+    if matches:
+        unique = {(a.strip(), b.strip()) for a, b in matches}
+        if len(unique) == 1:
+            return next(iter(unique))
+    return None
 
 
 def parse_search_period_from_pdf(source: Union[str, bytes]):

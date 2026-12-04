@@ -134,7 +134,9 @@ class RecursivePREngine:
         root_sro_name: str,
         district_id: str = "",
         run_folder: str = "",
-        log_callback=None
+        log_callback=None,
+        prefetched_root_portal: Optional[Dict[str, Any]] = None,
+        prefetched_root_pdf_res: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Executes full Breadth-First Search (BFS) discovery of all parent and connected deeds.
@@ -182,6 +184,7 @@ class RecursivePREngine:
         session = None
         csrf_token = ""
         deed_counter = 0
+        portal_calls_made = 0
 
         while pending_queue:
             item = pending_queue.popleft()
@@ -258,8 +261,8 @@ class RecursivePREngine:
             canonical_pdf_owner = None  # cascade index of the candidate whose PDF sits at the canonical path
             portal_res = {}
 
-            # Throttling jitter
-            if deed_counter > 1:
+            # Throttling jitter (only between actual portal calls, never after reusing a prefetched root deed)
+            if portal_calls_made > 0:
                 sleep_sec = round(random.uniform(1.2, 1.8), 2)
                 _log(f"[*] Human jitter throttle: {sleep_sec}s...")
                 time.sleep(sleep_sec)
@@ -271,113 +274,147 @@ class RecursivePREngine:
                 os.makedirs(curr_deed_folder, exist_ok=True)
             canonical_pdf = os.path.join(curr_deed_folder, f"Deed_{curr_doc}_{curr_year}.pdf") if curr_deed_folder else ""
 
-            for cand_idx, sro_cand in enumerate(candidate_sros):
-                c_sid = sro_cand.get("sro_id")
-                c_sname = sro_cand.get("sro_name")
-                tier_label = sro_cand.get("tier", "Sister SRO")
+            if (
+                depth == 0
+                and isinstance(prefetched_root_portal, dict)
+                and prefetched_root_portal.get("success")
+                and prefetched_root_portal.get("total_records_found", 0) > 0
+            ):
+                root_cand = candidate_sros[0] if candidate_sros else {
+                    "sro_id": curr_sro_id,
+                    "sro_name": curr_sro_name,
+                    "source": cls.SRC_ROOT,
+                    "tier": "Root SRO",
+                }
+                portal_res = dict(prefetched_root_portal)
+                src_pdf = str(portal_res.get("official_pdf_saved") or "")
+                if canonical_pdf and src_pdf and os.path.isfile(src_pdf):
+                    if os.path.abspath(src_pdf) != os.path.abspath(canonical_pdf):
+                        shutil.copy2(src_pdf, canonical_pdf)
+                    portal_res["official_pdf_saved"] = canonical_pdf
+                    canonical_pdf_owner = 0
+                tried_sros.append({
+                    "sro_name": root_cand.get("sro_name") or curr_sro_name,
+                    "sro_id": root_cand.get("sro_id") or curr_sro_id,
+                    "source": root_cand.get("source") or cls.SRC_ROOT,
+                    "result": "REUSED_PREFETCHED",
+                })
+                resolved_deed_data = portal_res
+                resolved_sro = root_cand
+                if isinstance(prefetched_root_pdf_res, dict) and prefetched_root_pdf_res.get("success"):
+                    resolved_pdf_res = prefetched_root_pdf_res
+                winning_score = 100.0
+                winning_reasons = ["Root target deed reused from initial confirmed fetch"]
+                _log(f"  [*] Reusing already-fetched root deed {doc_key} at '{curr_sro_name}' (no duplicate portal call).")
+            else:
+                for cand_idx, sro_cand in enumerate(candidate_sros):
+                    c_sid = sro_cand.get("sro_id")
+                    c_sname = sro_cand.get("sro_name")
+                    tier_label = sro_cand.get("tier", "Sister SRO")
 
-                _log(f"  [Checking {tier_label}] Querying Doc {curr_doc}/{curr_year} at '{c_sname}' ({c_sid})"
-                     f"{' [FALLBACK cascade; not verbatim-confirmed]' if sro_cand.get('source') == cls.SRC_CASCADE else ''}...")
+                    _log(f"  [Checking {tier_label}] Querying Doc {curr_doc}/{curr_year} at '{c_sname}' ({c_sid})"
+                         f"{' [FALLBACK cascade; not verbatim-confirmed]' if sro_cand.get('source') == cls.SRC_CASCADE else ''}...")
 
-                # Live Portal Query with Automated Government EC PDF Download
-                portal_res = EngineACore.fetch_portal_document(
-                    sro_id=c_sid,
-                    sro_name=c_sname,
-                    doc_no=curr_doc,
-                    year=curr_year,
-                    book_no="1",
-                    run_folder=curr_deed_folder,
-                    log_callback=_log
-                )
-                if portal_res.get("daily_limit") or portal_res.get("error") == "PORTAL_DAILY_LIMIT":
-                    tried_sros.append({"sro_name": c_sname, "sro_id": c_sid, "source": sro_cand.get("source"),
-                                       "result": "DOWNLOAD_FAILED", "error": "PORTAL_DAILY_LIMIT"})
-                    _log(f"  [!] PORTAL_DAILY_LIMIT reached while querying {curr_doc}/{curr_year}; deed NOT resolved (not 'no records').")
-                    break
-                if portal_res.get("official_pdf_saved"):
-                    canonical_pdf_owner = cand_idx
-
-                if not (portal_res.get("success") and portal_res.get("total_records_found", 0) > 0):
-                    err = portal_res.get("error") or ""
-                    if err and err not in ("NO_RECORDS_FOUND", "NO_RECORDS") and "0 property records" not in str(err).lower():
-                        result = "DOWNLOAD_FAILED"
-                    else:
-                        result = "NO_RECORDS"
-                    tried_sros.append({"sro_name": c_sname, "sro_id": c_sid, "source": sro_cand.get("source"),
-                                       "result": result, "error": err})
-
-                if portal_res.get("success") and portal_res.get("total_records_found", 0) > 0:
-                    # If this is the root target deed, it is accepted automatically
-                    if depth == 0:
+                    # Live Portal Query with Automated Government EC PDF Download
+                    portal_calls_made += 1
+                    portal_res = EngineACore.fetch_portal_document(
+                        sro_id=c_sid,
+                        sro_name=c_sname,
+                        doc_no=curr_doc,
+                        year=curr_year,
+                        book_no="1",
+                        run_folder=curr_deed_folder,
+                        log_callback=_log
+                    )
+                    if portal_res.get("daily_limit") or portal_res.get("error") == "PORTAL_DAILY_LIMIT":
                         tried_sros.append({"sro_name": c_sname, "sro_id": c_sid, "source": sro_cand.get("source"),
-                                       "result": "DOWNLOADED"})
-                        resolved_deed_data = portal_res
-                        resolved_sro = sro_cand
-                        winning_score = 100.0
-                        winning_reasons = ["Root target deed verified directly at registered SRO"]
+                                           "result": "DOWNLOAD_FAILED", "error": "PORTAL_DAILY_LIMIT"})
+                        _log(f"  [!] PORTAL_DAILY_LIMIT reached while querying {curr_doc}/{curr_year}; deed NOT resolved (not 'no records').")
                         break
+                    if portal_res.get("official_pdf_saved"):
+                        canonical_pdf_owner = cand_idx
 
-                    # Parse this candidate's official PDF immediately (before a later candidate can
-                    # overwrite the canonical file) so party-continuity evidence is available and the
-                    # candidate can be retained if it is the cited parent across a boundary shift.
-                    cand_pdf_res, cand_pdf_copy = cls._extract_candidate_pdf(
-                        portal_res, curr_deed_folder, cand_idx, c_sid, curr_doc, curr_year, c_sname
-                    )
-
-                    # If this is a parent PR deed, run Multi-Signal Triangulation against child deed
-                    child_sro_name = child_doc.get("sro_name", "") if child_doc else ""
-                    is_jurisdiction_sro = (
-                        sro_cand.get("tier", "").startswith("Tier 1") or
-                        sro_cand.get("tier", "").startswith("Tier 2") or
-                        (child_sro_name and c_sname.lower().strip() == child_sro_name.lower().strip())
-                    )
-
-                    score, reasons = cls._triangulate_concordance(
-                        child_doc, portal_res, is_same_sro=is_jurisdiction_sro, candidate_pdf=cand_pdf_res
-                    )
-                    survey_hit = bool(
-                        cls._parent_survey_overlap(child_doc, portal_res, cand_pdf_res)
-                    )
-                    village_hit = bool(
-                        cls._parent_village_overlap(child_doc, portal_res, cand_pdf_res)
-                    )
-
-                    _log(f"  [Triangulation Score] {score:.1f}% for SRO '{c_sname}' | Factors: {', '.join(reasons)}")
-                    candidate_evaluations.append({
-                        "cascade_index": cand_idx,
-                        "sro_id": c_sid,
-                        "sro_name": c_sname,
-                        "tier": tier_label,
-                        "score": score,
-                        "reasons": list(reasons),
-                        "villages": portal_res.get("villages", []),
-                        "survey_numbers": portal_res.get("survey_numbers", []),
-                        "official_pdf_retained": cand_pdf_copy or "",
-                    })
-
-                    if survey_hit or village_hit:
-                        _log(f"  [+] BIFURCATION RESOLVED! Confirmed parent deed at '{c_sname}' (Score: {score:.1f}%)")
-                        resolved_deed_data = portal_res
-                        resolved_sro = sro_cand
-                        resolved_pdf_res = cand_pdf_res
-                        winning_score = score
-                        winning_reasons = reasons
-                        candidate_evaluations[-1]["decision"] = "ACCEPTED_CONCORDANCE"
-                        break
-                    else:
-                        candidate_evaluations[-1]["decision"] = "RETAINED_DISCORDANT_CITED_CANDIDATE"
-                        _log(f"  [-] Geographic discordance at '{c_sname}' (different village/survey).")
+                    if not (portal_res.get("success") and portal_res.get("total_records_found", 0) > 0):
+                        err = portal_res.get("error") or ""
+                        if err and err not in ("NO_RECORDS_FOUND", "NO_RECORDS") and "0 property records" not in str(err).lower():
+                            result = "DOWNLOAD_FAILED"
+                        else:
+                            result = "NO_RECORDS"
                         tried_sros.append({"sro_name": c_sname, "sro_id": c_sid, "source": sro_cand.get("source"),
-                                           "result": "MISMATCH_SURVEY_VILLAGE"})
-                        discordant_candidates.append({
+                                           "result": result, "error": err})
+
+                    if portal_res.get("success") and portal_res.get("total_records_found", 0) > 0:
+                        # If this is the root target deed, it is accepted automatically
+                        if depth == 0:
+                            tried_sros.append({"sro_name": c_sname, "sro_id": c_sid, "source": sro_cand.get("source"),
+                                           "result": "DOWNLOADED"})
+                            resolved_deed_data = portal_res
+                            resolved_sro = sro_cand
+                            winning_score = 100.0
+                            winning_reasons = ["Root target deed verified directly at registered SRO"]
+                            break
+
+                        # Parse this candidate's official PDF immediately (before a later candidate can
+                        # overwrite the canonical file) so party-continuity evidence is available and the
+                        # candidate can be retained if it is the cited parent across a boundary shift.
+                        cand_pdf_res, cand_pdf_copy = cls._extract_candidate_pdf(
+                            portal_res, curr_deed_folder, cand_idx, c_sid, curr_doc, curr_year, c_sname
+                        )
+
+                        # If this is a parent PR deed, run Multi-Signal Triangulation against child deed
+                        child_sro_name = child_doc.get("sro_name", "") if child_doc else ""
+                        is_jurisdiction_sro = (
+                            sro_cand.get("tier", "").startswith("Tier 1") or
+                            sro_cand.get("tier", "").startswith("Tier 2") or
+                            (child_sro_name and c_sname.lower().strip() == child_sro_name.lower().strip())
+                        )
+
+                        score, reasons = cls._triangulate_concordance(
+                            child_doc, portal_res, is_same_sro=is_jurisdiction_sro, candidate_pdf=cand_pdf_res
+                        )
+                        survey_hit = bool(
+                            cls._parent_survey_overlap(child_doc, portal_res, cand_pdf_res)
+                        )
+                        village_hit = bool(
+                            cls._parent_village_overlap(child_doc, portal_res, cand_pdf_res)
+                        )
+
+                        _log(f"  [Triangulation Score] {score:.1f}% for SRO '{c_sname}' | Factors: {', '.join(reasons)}")
+                        candidate_evaluations.append({
                             "cascade_index": cand_idx,
-                            "sro_cand": sro_cand,
-                            "portal_res": portal_res,
-                            "pdf_res": cand_pdf_res,
-                            "pdf_copy": cand_pdf_copy,
+                            "sro_id": c_sid,
+                            "sro_name": c_sname,
+                            "tier": tier_label,
                             "score": score,
-                            "reasons": reasons,
+                            "reasons": list(reasons),
+                            "villages": portal_res.get("villages", []),
+                            "survey_numbers": portal_res.get("survey_numbers", []),
+                            "official_pdf_retained": cand_pdf_copy or "",
                         })
+
+                        if survey_hit or village_hit:
+                            _log(f"  [+] BIFURCATION RESOLVED! Confirmed parent deed at '{c_sname}' (Score: {score:.1f}%)")
+                            resolved_deed_data = portal_res
+                            resolved_sro = sro_cand
+                            resolved_pdf_res = cand_pdf_res
+                            winning_score = score
+                            winning_reasons = reasons
+                            candidate_evaluations[-1]["decision"] = "ACCEPTED_CONCORDANCE"
+                            break
+                        else:
+                            candidate_evaluations[-1]["decision"] = "RETAINED_DISCORDANT_CITED_CANDIDATE"
+                            _log(f"  [-] Geographic discordance at '{c_sname}' (different village/survey).")
+                            tried_sros.append({"sro_name": c_sname, "sro_id": c_sid, "source": sro_cand.get("source"),
+                                               "result": "MISMATCH_SURVEY_VILLAGE"})
+                            discordant_candidates.append({
+                                "cascade_index": cand_idx,
+                                "sro_cand": sro_cand,
+                                "portal_res": portal_res,
+                                "pdf_res": cand_pdf_res,
+                                "pdf_copy": cand_pdf_copy,
+                                "score": score,
+                                "reasons": reasons,
+                            })
 
             # -------------------------------------------------------------
             # If the child SRO (and any remarks-cited SRO) did not produce a matching

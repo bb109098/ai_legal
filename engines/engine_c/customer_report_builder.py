@@ -587,6 +587,37 @@ def _build_observations_and_requisitions(
                 f"verify the earlier root of title."
             )
 
+    # 5b. Rule-pruned prior deeds (30-year 3+ transfer cutoff / subsequent-sale layout fan-out)
+    pruning = audit.get("pr_pruning_summary") if isinstance(audit.get("pr_pruning_summary"), dict) else {}
+    pruned_list = pruning.get("pruned_pr_deeds") or []
+    cutoff_docs = [str(p.get("doc_id") or "") for p in pruned_list if p.get("reason_code") == "SKIPPED_30YR_TRANSFER_CUTOFF" and p.get("doc_id")]
+    layout_skip_docs = [str(p.get("doc_id") or "") for p in pruned_list if p.get("reason_code") == "SKIPPED_LAYOUT_FANOUT_SUBSEQUENT_SALE" and p.get("doc_id")]
+    if cutoff_docs:
+        observations.append(
+            f"Earlier prior deed(s) older than 30 years ({', '.join(_fmt_doc_prose(d) for d in cutoff_docs[:6])}) "
+            "were not separately fetched because three or more registered title transfers were already verified "
+            "within the last 30 years."
+        )
+    if layout_skip_docs:
+        observations.append(
+            f"Layout land-assembly prior deed(s) ({len(layout_skip_docs)} document(s) not reflected in the "
+            "subject survey EC) were not separately fetched because the subject deed is a subsequent plot resale "
+            "rather than the direct first sale from layout formation; any prior deeds present in the EC were examined."
+        )
+
+    # 5c. Full-remarks highlights (DTCP/LPA/CMDA layout approvals & road/park gift deeds)
+    rem_sum = audit.get("remarks_intelligence_summary") if isinstance(audit.get("remarks_intelligence_summary"), dict) else {}
+    approvals = [str(a).strip() for a in (rem_sum.get("layout_approvals") or []) if str(a).strip()]
+    road_gifts = [str(r).strip() for r in (rem_sum.get("road_gift_refs") or []) if str(r).strip()]
+    if approvals:
+        observations.append(
+            f"Layout approval reference(s) noted in full deed remarks: {'; '.join(approvals[:4])}."
+        )
+    if road_gifts:
+        observations.append(
+            f"Public road / open-space gift reference(s) noted in full deed remarks: {'; '.join(road_gifts[:3])}."
+        )
+
     # 6. Standard practical conveyancing closing requisitions
     requisitions.append(
         "Inspect all original title deeds in the chain of title, together with the latest revenue "
@@ -1026,6 +1057,74 @@ def _build_revenue_section_html(audit: Dict[str, Any], sec_num: int) -> str:
     )
 
 
+def _build_layout_parent_extents_html(audit: Dict[str, Any]) -> str:
+    """Render parent PR individual extents and combined total extent for a direct layout first sale."""
+    lpe = audit.get("layout_parent_extent_summary")
+    if not isinstance(lpe, dict) or not lpe.get("applicable"):
+        return ""
+    rows = lpe.get("parent_deeds") or []
+    if not rows:
+        return ""
+
+    comb_sqft = float(lpe.get("combined_parent_extent_sqft") or 0.0)
+    comb_cents = float(lpe.get("combined_parent_extent_cents") or 0.0)
+    comb_acres = float(lpe.get("combined_parent_extent_acres") or 0.0)
+    tgt_sqft = float(lpe.get("target_extent_sqft") or 0.0)
+    src_doc = str(lpe.get("source_deed_id") or "")
+
+    lead = (
+        f"As the subject conveyance is a direct first sale from layout formation "
+        f"(referencing {len(rows)} parent prior deeds on Document No. {_fmt_doc_prose(src_doc)}), "
+        "each parent prior deed's recorded land extent and their combined total extent are set out below."
+    )
+    if comb_sqft > 0 and tgt_sqft > 0:
+        lead += (
+            f" The subject plot extent ({_fmt_sqft(tgt_sqft)}) falls within the combined parent layout land "
+            f"extent of {comb_sqft:,.2f} sq.ft ({comb_acres:.4f} acres / {comb_cents:.2f} cents)."
+            if lpe.get("target_within_combined_parent") is not False
+            else f" Note: the subject plot extent ({_fmt_sqft(tgt_sqft)}) exceeds the summed parent extents "
+                 f"on record ({comb_sqft:,.2f} sq.ft) and requires verification of any omitted parent deed extents."
+        )
+
+    tr_html = []
+    for r in rows:
+        did = str(r.get("document_id") or "")
+        nat = _clean(r.get("nature")) or "Not stated"
+        raw_ext = _clean(r.get("extent_raw")) or "Not stated"
+        sqft = float(r.get("extent_sqft") or 0.0)
+        eq_txt = (
+            f"{sqft:,.2f} sq.ft ({float(r.get('extent_cents') or 0.0):.2f} cents / {float(r.get('extent_acres') or 0.0):.4f} acres)"
+            if sqft > 0
+            else "Not stated on record"
+        )
+        tr_html.append(
+            f"<tr><td>Document No. {_esc(_fmt_doc_prose(did))}</td>"
+            f"<td>{_esc(nat)}</td>"
+            f"<td>{_esc(raw_ext)}</td>"
+            f"<td>{_esc(eq_txt)}</td></tr>"
+        )
+
+    total_txt = (
+        f"{comb_sqft:,.2f} sq.ft ({comb_cents:.2f} cents / {comb_acres:.4f} acres)"
+        if comb_sqft > 0
+        else "Not stated on record"
+    )
+    tr_html.append(
+        f"<tr><th colspan='3'>Combined Parent Land Extent ({int(lpe.get('parent_deeds_with_extent') or 0)}/{len(rows)} deed(s) with extent)</th>"
+        f"<th>{_esc(total_txt)}</th></tr>"
+    )
+
+    return (
+        "<h3 class='subhead'>Layout Parent Prior Deeds &amp; Combined Land Extent</h3>"
+        f"<p class='prose'>{_esc(lead)}</p>"
+        "<table class='spec-table'><thead><tr>"
+        "<th>Parent Deed</th><th>Nature</th><th>Recorded Extent</th><th>Standardized Extent</th>"
+        "</tr></thead><tbody>"
+        + "".join(tr_html)
+        + "</tbody></table>"
+    )
+
+
 def render_customer_scrutiny_report_html(
     report: Dict[str, Any],
     title_tree: Optional[Dict[str, Any]] = None,
@@ -1178,6 +1277,9 @@ def render_customer_scrutiny_report_html(
     # Section 3: Chain of title narrative
     chain_paras = _build_chain_narrative(chain_ids, nodes_by_id, raw_sro)
     chain_html = "".join(f"<p class='prose'>{_esc(p)}</p>" for p in chain_paras)
+    layout_extents_html = _build_layout_parent_extents_html(audit)
+    if layout_extents_html:
+        chain_html += layout_extents_html
 
     # Section 4: Current encumbrances
     active_paras, discharged_paras = _build_encumbrances_prose(audit, nodes_by_id, edges_list, raw_sro)

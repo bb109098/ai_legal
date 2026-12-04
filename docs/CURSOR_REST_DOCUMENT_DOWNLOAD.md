@@ -1,6 +1,6 @@
 # Cursor note — wire official-app REST document-wise download
 
-**Status:** live-proven on 3 Dec 2026 (11:40 IST, Asia/Calcutta). **Draft for Cursor to apply. Production Engine A/B is not wired in this pass.**
+**Status:** live-proven on 3 Dec 2026 (11:40 IST, Asia/Calcutta); wired as the default route for Engine A document-wise lookup (`DOC_ROUTE_DEFAULT = "rest"` in `engines/engine_b/ec_constants.py`, Book 1 only, website+captcha fallback on unreachable/error — never on daily limit `1015`), matching Engine B (`EC_ROUTE_DEFAULT = "rest"`).
 
 This note is for the person (or Cursor agent) applying the code change in `D:\ai_legal_clean` or `D:\Cursor_Workspace\ai_legal`, branch `fix/pr-lineage-citation-traversal-and-urban-tslr`.
 
@@ -61,25 +61,23 @@ The successful live body (same field set as the already-proven §39.4 search) wa
 
 Headers (already in `ec_rest_http.rest_headers`): `Content-Type: application/json`, ordinary browser `User-Agent` (stock Python-requests UA is closed with no status), and `deviceUUID` from `load_or_create_device_uuid` (never log, print, or commit it).
 
-## 3. What this is not
+## 3. What this is (and what it is not)
 
-- **Not a certified copy or scan of the sale deed.** There is no "Schedule of Property" and the title is the encumbrance certificate. Engine A's need for full deed recitals is **not** solved by this endpoint.
-- No other public "download the registered document" REST path was found in the official-app endpoint table in `main.*.js`. Copy-of-document / full recitals stay on the website path (`EngineACore.fetch_portal_document` → `/portal/webHP` + captcha) until a real deed-copy endpoint is proven.
-- **Not a substitute for survey-wise EC.** This document-wise EC has **1 entry** (the named deed). The chain's history still comes from `ECViewRest/surveyWise` (already the Engine B main route).
+- **Not a certified copy or scan of the sale deed.** There is no full "Schedule of Property" deed scan and the PDF title is the **Certificate of Encumbrance on Property** (document-wise EC). Do not treat `getDocument` as a certified deed-copy scan when full deed recitals are required.
+- No other public "download the registered document" REST path was found in the official-app endpoint table in `main.*.js`. (The website path `EngineACore.fetch_portal_document` → `/portal/webHP` `viewECDocWise=true` also extracts property schedule rows and downloads the document-wise EC PDF, though it also supports Book 4.)
+- **Not a substitute for survey-wise EC.** This document-wise EC has **1 entry** (the named deed). The chain's history still comes from `ECViewRest/surveyWise` (`EC_ROUTE_DEFAULT = "rest"`, website+captcha fallback).
 - The survey-wise `downloadEC(listItem)` shape was **not** re-tested (one-call budget used on the form-model path). Leave it parked.
 
-## 4. Where it should plug in (when Cursor wires it)
+## 4. Wired architecture (current policy: REST default, website+captcha fallback)
 
-**Do not** point Engine A's `fetch_portal_document` at `getDocument` as if it returned the deed.
+Both Engine A document-wise lookup and Engine B survey-wise EC use the official-app REST route by default, with website+captcha as fallback only when REST is unreachable or errors:
 
-Recommended placement, when approved:
-
-1. **Helper (do this first, offline tests only):**
+1. **Helper (`engines/engine_b/`):**
    - `engines/engine_b/ec_rest_query.py` — `document_wise_body(...)` (no I/O).
    - `engines/engine_b/ec_rest_http.py` — constants `ENDPOINT_GET_DOCUMENT` / `ENDPOINT_DOC_SEARCH`, and `RestEcClient.get_document` / `get_doc_search` that reuse `post()` + `classify_response` (already decodes `base64String`).
-2. **Engine B optional cross-check (later, flagged):** after Engine A has a root deed number/year/SRO, one document-wise EC can confirm that the deed exists at that SRO and capture the official village / survey / nature / property type from the 1-entry certificate. It must not replace the combined survey-wise EC, and it must count as a live hit on the existing daily ledger.
-3. **Website fallback:** if REST `getDocument` is unreachable or returns `KIND_ERROR` / `KIND_UNREACHABLE`, do not invent a second live retry in the same step. A document-wise website fallback already exists in spirit via `EngineACore.download_official_ec_pdf`; only hook it if a product path actually needs a document-wise EC and REST failed. Daily-limit `1015` must **not** fall back (same rule as survey-wise).
-4. **Feature flag:** reuse `normalize_ec_route` / `--ec-route` / `AI_LEGAL_EC_ROUTE`. Add a narrower flag only if document-wise REST must be switchable independently, for example `AI_LEGAL_REST_DOCWISE=1` (default off until a pipeline run has used it once under the owner's go). Default off is the safer first wire.
+2. **Engine A default route (`DOC_ROUTE_DEFAULT = "rest"`):** `EngineACore.fetch_portal_document` calls `fetch_portal_document_rest` (`ECRestController/getDocument`, Book 1 only) by default and parses schedules / prior-registration citations from the 1-entry document-wise EC PDF. On unreachable or HTTP/extract error (`fallback_allowed=True`), it falls back to the website+captcha path (`/portal/webHP`). Daily limit `1015`, genuine nil (`1002`), and non-Book-1 (`REST_BOOK1_ONLY`) do **not** fall back to website.
+3. **Engine B default route (`EC_ROUTE_DEFAULT = "rest"`):** `ECEngineOrchestrator.run_for_engine_a_output` uses `ECViewRest/surveyWise` by default (`normalize_ec_route`), with website+captcha (`run_website_union`) as fallback only on `STATUS_FALLBACK` (unreachable/repeated errors), never on daily limit `1015` or overflow.
+4. **Feature flags / overrides:** `--doc-route` / `AI_LEGAL_DOC_ROUTE` (`rest` default; `website` forces website+captcha; `AI_LEGAL_REST_DOCWISE=1` also selects `rest`) and `--ec-route` / `AI_LEGAL_EC_ROUTE` (`rest` default; `website` forces website+captcha).
 
 ## 5. Function signatures (suggested)
 
@@ -219,12 +217,11 @@ def test_document_wise_body_requires_doc_and_year():
 - Installs only on D when a package is required.
 - Record any future approved live hit in `docs/logs/2026-11-30_ec_portal_investigation.md`.
 
-## 9. Ask before a full wire-up
+## 9. Current boundaries (ask before expanding)
 
-This pass stops at the investigation log and this note. After the helper + unit tests are in, ask before:
+Engine A document-wise REST (`DOC_ROUTE_DEFAULT = "rest"`, Book 1, website+captcha fallback) and Engine B survey-wise REST (`EC_ROUTE_DEFAULT = "rest"`, website+captcha fallback) are both active defaults. Ask before:
 
-- turning document-wise REST on in the Engine B orchestrator or Engine A document fetch;
-- treating `getDocument` as a deed-PDF source (it is not);
+- treating `getDocument` as a certified deed-PDF scan (it is a 1-entry document-wise EC);
 - a live re-check of the survey-wise `downloadEC(listItem)` shape;
 - a new live `getDocSearchPropBean` call.
 

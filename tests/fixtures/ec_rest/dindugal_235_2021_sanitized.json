@@ -1,0 +1,98 @@
+{
+  "note": "Sanitized regression fixture modeled on job 20261204_001534_0d0e65 (Doc 235/2021, Dindugal Joint I, 20257:1). Party names and personal identifiers omitted.",
+  "root_portal_summary": {
+    "success": true,
+    "source": "TNREGINET_REST_DOCWISE",
+    "doc_no": "235",
+    "year": "2021",
+    "sro_id": "20257:1",
+    "sro_name": "Dindugal Joint I",
+    "book_no": "1",
+    "total_records_found": 1,
+    "official_pdf_saved": "Deed_235_2021.pdf",
+    "schedules": [
+      {
+        "schedule_index": 1,
+        "sr_no": "1",
+        "sro_office": "Dindugal Joint I",
+        "village": "Seelapadi",
+        "survey_subdivision_raw": "142/1A1A1",
+        "property_type_raw": "Plot"
+      }
+    ],
+    "survey_numbers": ["142/1A1A1"],
+    "villages": ["Seelapadi"]
+  },
+  "root_pdf_extraction": {
+    "success": true,
+    "document_metadata": {
+      "sro_name": "Dindugal Joint I",
+      "sro_name_provenance": "deed_header",
+      "sro_names": ["Dindugal Joint I"]
+    },
+    "entries": [
+      {
+        "entry_index": 1,
+        "registration_particulars": {
+          "document_number": "235",
+          "registration_year": "2021",
+          "document_id": "235/2021",
+          "nature_of_deed": "Sale deed",
+          "dates": {
+            "execution_date": "25-Jan-2021",
+            "registration_date": "25-Jan-2021"
+          }
+        },
+        "schedules": [
+          {
+            "schedule_id": "Schedule 1",
+            "property_type": "Plot",
+            "village": "Seelapadi",
+            "survey_number": {
+              "raw": "142/1A1A1",
+              "survey": "142",
+              "subdivision": "1A1A1"
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "pr_pdf_extractions": [
+    {
+      "folder": "02_PR_Doc_3775_2011",
+      "doc_no": "3775",
+      "year": "2011",
+      "surveys": [
+        ["142", "1"],
+        ["142", "1A"],
+        ["142", "3A"]
+      ]
+    },
+    {
+      "folder": "03_PR_Doc_461_2020",
+      "doc_no": "461",
+      "year": "2020",
+      "surveys": [
+        ["142", "1A1"],
+        ["142", "3A"]
+      ]
+    },
+    {
+      "folder": "05_PR_Doc_222_1987",
+      "doc_no": "222",
+      "year": "1987",
+      "surveys": [
+        ["142", "3"]
+      ]
+    },
+    {
+      "folder": "06_PR_Doc_50_1983",
+      "doc_no": "50",
+      "year": "1983",
+      "surveys": [
+        ["142", "1"]
+      ]
+    }
+  ]
+}

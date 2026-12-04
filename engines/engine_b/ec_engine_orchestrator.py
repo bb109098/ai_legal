@@ -21,7 +21,7 @@ import glob
 import shutil
 import requests
 from datetime import datetime
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
 
 from ec_matrix_planner import ECMatrixPlanner, SearchTrack
 from ec_date_splitter import ECDateSplitter
@@ -207,6 +207,136 @@ class ECEngineOrchestrator:
         return {"ok": False, "outcome": "FAILED", "reason": f"EC_PDF_{res.get('pdf_status') or 'NOT_OBTAINED'}"}
 
     @classmethod
+    def extract_covered_geography(cls, plan: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        """Snapshot of (sro, survey/subdiv), (sro, village), and (sro, ward/block/ts) already planned/searched."""
+        covered_surveys: set = set()
+        covered_villages: set = set()
+        covered_tslr: set = set()
+        if not isinstance(plan, dict):
+            return {
+                "covered_surveys": covered_surveys,
+                "covered_villages": covered_villages,
+                "covered_tslr": covered_tslr,
+            }
+        for uq in plan.get("union_queries") or []:
+            sro_key = str(uq.get("sro_name") or "").strip().lower()
+            for v in (uq.get("deed_villages") or uq.get("villages") or []):
+                vs = str(v or "").strip().lower()
+                if vs:
+                    covered_villages.add((sro_key, vs))
+            for sv in uq.get("surveys") or []:
+                if isinstance(sv, (list, tuple)) and len(sv) >= 2:
+                    s_no, sub_no = str(sv[0] or "").strip(), str(sv[1] or "").strip()
+                else:
+                    s_no, sub_no = str(sv or "").strip(), ""
+                if s_no:
+                    covered_surveys.add((sro_key, s_no, sub_no))
+        for q in (plan.get("rest_ec") or {}).get("queries") or []:
+            sro_key = str(q.get("sro_name") or q.get("sro") or "").strip().lower()
+            for v in (q.get("deed_villages") or q.get("villages") or []):
+                vs = str(v or "").strip().lower()
+                if vs:
+                    covered_villages.add((sro_key, vs))
+            for sv in q.get("surveys") or []:
+                if isinstance(sv, (list, tuple)) and len(sv) >= 2:
+                    s_no, sub_no = str(sv[0] or "").strip(), str(sv[1] or "").strip()
+                elif isinstance(sv, str) and "/" in sv:
+                    s_no, sub_no = sv.split("/", 1)
+                    s_no, sub_no = s_no.strip(), sub_no.strip()
+                else:
+                    s_no, sub_no = str(sv or "").strip(), ""
+                if s_no:
+                    covered_surveys.add((sro_key, s_no, sub_no))
+        for job in plan.get("search_jobs") or []:
+            if job.get("search_mode") == "WARD_BLOCK_WISE" or job.get("track") == "URBAN_TSLR":
+                sro_key = str(job.get("sro_name") or "").strip().lower()
+                w = str(job.get("ward_no") or "").strip().upper()
+                b = str(job.get("block_no") or "").strip().upper()
+                ts = str(job.get("survey_no") or "").strip().upper()
+                if w and ts:
+                    covered_tslr.add((sro_key, w, b, ts))
+        return {
+            "covered_surveys": covered_surveys,
+            "covered_villages": covered_villages,
+            "covered_tslr": covered_tslr,
+        }
+
+    @classmethod
+    def _filter_plan_for_delta(
+        cls,
+        plan: Dict[str, Any],
+        delta_filter: Dict[str, Any],
+    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
+        """Narrow a freshly planned matrix to ONLY newly discovered surveys, villages, or TSLR entries."""
+        pass_no = int(delta_filter.get("pass_no") or 2)
+        cov_surveys = set(delta_filter.get("covered_surveys") or set())
+        cov_villages = set(delta_filter.get("covered_villages") or set())
+        cov_tslr = set(delta_filter.get("covered_tslr") or set())
+
+        delta_unions: List[Dict[str, Any]] = []
+        for uq in plan.get("union_queries") or []:
+            sro_key = str(uq.get("sro_name") or "").strip().lower()
+            all_villages = [
+                str(v).strip()
+                for v in (uq.get("deed_villages") or uq.get("villages") or [])
+                if str(v or "").strip()
+            ]
+            all_surveys = []
+            for sv in uq.get("surveys") or []:
+                if isinstance(sv, (list, tuple)) and len(sv) >= 2:
+                    s_no, sub_no = str(sv[0] or "").strip(), str(sv[1] or "").strip()
+                else:
+                    s_no, sub_no = str(sv or "").strip(), ""
+                if s_no:
+                    all_surveys.append([s_no, sub_no])
+
+            new_surveys = [
+                sv for sv in all_surveys
+                if (sro_key, sv[0], sv[1]) not in cov_surveys
+            ]
+            old_surveys = [
+                sv for sv in all_surveys
+                if (sro_key, sv[0], sv[1]) in cov_surveys
+            ]
+            new_villages = [
+                v for v in all_villages
+                if (sro_key, v.lower()) not in cov_villages
+            ]
+
+            base_qid = str(uq.get("query_id") or f"UNION_{sro_key.replace(' ', '_')}")
+            if new_surveys and all_villages:
+                q_new_s = dict(uq)
+                q_new_s["query_id"] = f"DELTA_P{pass_no}_{base_qid}"
+                q_new_s["deed_villages"] = list(all_villages)
+                q_new_s["villages"] = list(all_villages)
+                q_new_s["surveys"] = list(new_surveys)
+                delta_unions.append(q_new_s)
+            if new_villages and old_surveys:
+                q_new_v = dict(uq)
+                q_new_v["query_id"] = f"DELTA_P{pass_no}V_{base_qid}"
+                q_new_v["deed_villages"] = list(new_villages)
+                q_new_v["villages"] = list(new_villages)
+                q_new_v["surveys"] = list(old_surveys)
+                delta_unions.append(q_new_v)
+
+        delta_jobs: List[Dict[str, Any]] = []
+        for job in plan.get("search_jobs") or []:
+            is_wb = (job.get("search_mode") == "WARD_BLOCK_WISE" or job.get("track") == "URBAN_TSLR")
+            if not is_wb:
+                continue
+            sro_key = str(job.get("sro_name") or "").strip().lower()
+            w = str(job.get("ward_no") or "").strip().upper()
+            b = str(job.get("block_no") or "").strip().upper()
+            ts = str(job.get("survey_no") or "").strip().upper()
+            if w and ts and (sro_key, w, b, ts) not in cov_tslr:
+                j_copy = dict(job)
+                j_copy["job_id"] = f"DELTA_P{pass_no}_{job.get('job_id', 'TSLR')}"
+                delta_jobs.append(j_copy)
+
+        has_new = bool(delta_unions or delta_jobs)
+        return delta_unions, delta_jobs, has_new
+
+    @classmethod
     def run_for_engine_a_output(
         cls,
         engine_a_run_dir: str,
@@ -221,6 +351,7 @@ class ECEngineOrchestrator:
         ec_route: Optional[str] = None,
         rest_client=None,
         rest_village_ids: Optional[Dict[str, str]] = None,
+        delta_filter: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Runs the full EC Engine workflow using an Engine A PR lineage directory as input.
@@ -297,14 +428,26 @@ class ECEngineOrchestrator:
 
         plan_file = os.path.join(output_base_dir, "01_ec_search_matrix_plan.json")
         legacy_plan_file = os.path.join(engine_a_run_dir, "ec_engine_full_trace", "01_ec_search_matrix_plan.json")
+        prior_plan_data: Dict[str, Any] = {}
         prior_window_outcomes: List[Dict[str, Any]] = []
         prior_src = plan_file if os.path.isfile(plan_file) else (legacy_plan_file if os.path.isfile(legacy_plan_file) else "")
         if prior_src:
             try:
                 with open(prior_src, "r", encoding="utf-8") as fp:
-                    prior_window_outcomes = list((json.load(fp) or {}).get("window_outcomes") or [])
+                    prior_plan_data = json.load(fp) or {}
+                    prior_window_outcomes = list(prior_plan_data.get("window_outcomes") or [])
             except Exception as e_prior:
                 log(f"  [!] Could not read previous window_outcomes: {e_prior}")
+
+        full_union_queries_snapshot = list(plan.get("union_queries") or [])
+        full_search_jobs_snapshot = list(plan.get("search_jobs") or [])
+        if isinstance(delta_filter, dict):
+            delta_unions, delta_jobs, has_delta = cls._filter_plan_for_delta(plan, delta_filter)
+            log(f"  + [DELTA EC Pass {delta_filter.get('pass_no', 2)}] Narrowed to {len(delta_unions)} new union query(ies) and {len(delta_jobs)} new TSLR job(s).")
+            plan["union_queries"] = delta_unions
+            plan["search_jobs"] = delta_jobs
+            if not has_delta:
+                log("  + [DELTA EC] No new geography beyond previous EC pass; preserving existing EC plan.")
         with open(plan_file, "w", encoding="utf-8") as fp:
             json.dump(plan, fp, indent=2, ensure_ascii=False)
         log(f"  + Saved search plan to {plan_file}")
@@ -358,6 +501,14 @@ class ECEngineOrchestrator:
             "max": int(ec_max_searches) if ec_max_searches is not None else default_max_searches(),
         }
 
+        def _init_ec_session(sess, *, is_wb: bool = False):
+            if is_wb:
+                try:
+                    return ECPortalClient.init_ec_session(sess, log_callback=log, is_ward_block=True)
+                except TypeError:
+                    return ECPortalClient.init_ec_session(sess, log_callback=log)
+            return ECPortalClient.init_ec_session(sess, log_callback=log)
+
         def run_search_with_halving(
             cur_start: str,
             cur_end: str,
@@ -367,7 +518,9 @@ class ECEngineOrchestrator:
             depth: int = 0,
             is_ward_block: bool = False,
             ward_no: str = "",
-            block_no: str = ""
+            block_no: str = "",
+            initial_session: Any = None,
+            initial_session_state: Optional[Dict[str, Any]] = None,
         ) -> List[Dict[str, Any]]:
             """Recursively queries TNREGINET, splitting the date interval when email prompt is triggered."""
             nonlocal session
@@ -387,27 +540,32 @@ class ECEngineOrchestrator:
             out_pdf_name = f"EC_{base_job_id}_{clean_sro}_{cur_start}_to_{cur_end}.pdf"
             out_pdf_path = os.path.join(ec_downloads_dir, out_pdf_name)
             
-            # Ensure fresh, clean HTTP session per search window to avoid server-side report buffer contamination
-            session = ECPortalClient.create_session()
-            session_state = None
-            for s_att in range(1, 4):
-                try:
-                    session_state = ECPortalClient.init_ec_session(session, log_callback=log)
-                    break
-                except Exception as e_init:
-                    log(f"      [!] Session init attempt {s_att}/3 notice: {e_init}")
-                    if isinstance(e_init, PortalDailyLimitError):
-                        EngineACore.mark_daily_limit()
-                        fail = ECPortalClient.daily_limit_result("EC search page")
-                        _record_window(base_job_id, cur_start, cur_end, fail)
-                        return [fail]
-                    if s_att < 3:
-                        time.sleep(2 * s_att)
-                        session = ECPortalClient.create_session()
-                    else:
-                        fail = {"success": False, "pdf_status": "SESSION_INIT_FAILED", "error": str(e_init)}
-                        _record_window(base_job_id, cur_start, cur_end, fail)
-                        return [fail]
+            # Reuse an untouched village-match session for the first search (0 prior searches),
+            # otherwise open a fresh HTTP session per window to avoid server-side report buffer contamination.
+            if depth == 0 and initial_session is not None and initial_session_state is not None:
+                session = initial_session
+                session_state = initial_session_state
+            else:
+                session = ECPortalClient.create_session()
+                session_state = None
+                for s_att in range(1, 4):
+                    try:
+                        session_state = _init_ec_session(session, is_wb=is_ward_block)
+                        break
+                    except Exception as e_init:
+                        log(f"      [!] Session init attempt {s_att}/3 notice: {e_init}")
+                        if isinstance(e_init, PortalDailyLimitError):
+                            EngineACore.mark_daily_limit()
+                            fail = ECPortalClient.daily_limit_result("EC search page")
+                            _record_window(base_job_id, cur_start, cur_end, fail)
+                            return [fail]
+                        if s_att < 3:
+                            time.sleep(2 * s_att)
+                            session = ECPortalClient.create_session()
+                        else:
+                            fail = {"success": False, "pdf_status": "SESSION_INIT_FAILED", "error": str(e_init)}
+                            _record_window(base_job_id, cur_start, cur_end, fail)
+                            return [fail]
 
             res = None
             for s_att in range(1, 4):
@@ -435,7 +593,7 @@ class ECEngineOrchestrator:
                         time.sleep(2 * s_att)
                         try:
                             session = ECPortalClient.create_session()
-                            session_state = ECPortalClient.init_ec_session(session, log_callback=log)
+                            session_state = _init_ec_session(session, is_wb=is_ward_block)
                         except Exception as e_reinit:
                             log(f"      [!] Session re-init notice: {e_reinit}")
                     else:
@@ -655,6 +813,17 @@ class ECEngineOrchestrator:
                 cf_state["session"] = None
                 cf_state["ss"] = None
                 cf_state["fresh_needed"] = True
+                primed = ECPortalClient.take_primed_session()
+                if primed and primed.get("session") is not None and primed.get("ss"):
+                    cf_state["session"], cf_state["ss"] = primed["session"], primed["ss"]
+                    session_stats["captcha_sessions"] += 1
+                    try:
+                        ledger.record("session")
+                    except Exception:
+                        pass
+                    cf_state["fresh_needed"] = False
+                    log("      [session] reusing the website session opened with the property confirmation.")
+                    return None
                 for att in range(1, 4):
                     try:
                         if not ledger.can_afford(1):
@@ -1141,15 +1310,30 @@ class ECEngineOrchestrator:
                 out_pdf_name = f"EC_{job['job_id']}_{clean_sro}_{job['date_start']}_to_{job['date_end']}.pdf"
                 out_pdf_path = os.path.join(ec_downloads_dir, out_pdf_name)
 
-                # Match village using dual-registry resolver
+                # Match village using dual-registry resolver (reuse this fresh session for the search itself)
                 v_cand = [job["village_name"]] if job.get("village_name") else []
                 v_id, v_name = "", ""
+                is_wb = (job.get("search_mode") == "WARD_BLOCK_WISE" or track == "URBAN_TSLR")
+                w_no = str(job.get("ward_no", "") or "")
+                b_no = str(job.get("block_no", "") or "")
+                job_session = None
+                job_session_state = None
+                try:
+                    import progress_events as _pe_job
+                    if is_wb:
+                        _pe_job.set_captcha_context(
+                            "To check the urban Ward/Block encumbrance records on TNREGINET, please type the security code shown.",
+                            f"Ward {w_no} / Block {b_no} / TS {job.get('survey_no', '')} ({job['date_start']} to {job['date_end']})",
+                        )
+                except Exception:
+                    _pe_job = None
                 if v_cand:
                     try:
-                        session_state = ECPortalClient.init_ec_session(session, log_callback=log)
+                        job_session = ECPortalClient.create_session()
+                        job_session_state = _init_ec_session(job_session, is_wb=is_wb)
                         v_res = ECPortalClient.match_villages_with_dual_registry(
-                            session=session,
-                            csrf_token=session_state["csrf_token"],
+                            session=job_session,
+                            csrf_token=job_session_state["csrf_token"],
                             sro_id=sro_info["sro_id"],
                             deed_villages=v_cand,
                             log_callback=log
@@ -1160,8 +1344,12 @@ class ECEngineOrchestrator:
                             v_id, v_name = v_res["matched_villages"][0]
                     except Exception as e_v:
                         log(f"      [!] Village dual-registry match notice: {e_v}")
+                        job_session = None
+                        job_session_state = None
 
                 if not v_id:
+                    if _pe_job is not None:
+                        _pe_job.clear_captcha_context()
                     log(f"      [!] Unresolved village for job {job['job_id']}. Skipping to avoid false clean title.")
                     _job_skipped(job, "UNRESOLVED_VILLAGE")
                     continue
@@ -1171,19 +1359,22 @@ class ECEngineOrchestrator:
                     "survey_no": str(job.get("survey_no", "")),
                     "subdivision_no": str(job.get("subdivision_no", "") or "")
                 }]
-                is_wb = (job.get("search_mode") == "WARD_BLOCK_WISE" or track == "URBAN_TSLR")
-                w_no = str(job.get("ward_no", "") or "")
-                b_no = str(job.get("block_no", "") or "")
-                run_search_with_halving(
-                    cur_start=job["date_start"],
-                    cur_end=job["date_end"],
-                    sro_info=sro_info,
-                    survey_items=s_item,
-                    base_job_id=job["job_id"],
-                    is_ward_block=is_wb,
-                    ward_no=w_no,
-                    block_no=b_no
-                )
+                try:
+                    run_search_with_halving(
+                        cur_start=job["date_start"],
+                        cur_end=job["date_end"],
+                        sro_info=sro_info,
+                        survey_items=s_item,
+                        base_job_id=job["job_id"],
+                        is_ward_block=is_wb,
+                        ward_no=w_no,
+                        block_no=b_no,
+                        initial_session=job_session,
+                        initial_session_state=job_session_state,
+                    )
+                finally:
+                    if _pe_job is not None:
+                        _pe_job.clear_captcha_context()
 
         # STAGE 2.5: PROPERTY-SPECIFIC SUBSEQUENT DEED RESOLUTION & MASTER EC PDF COMPILATION
         log("\n[STAGE 2.5] Compiling Official Government Survey EC PDFs & Deed Registrations...")
@@ -1277,11 +1468,14 @@ class ECEngineOrchestrator:
         # Build Master Property EC PDF by concatenating all official Government EC PDFs in chronological order
         all_official_ec_pdfs = []
 
-        # 1. Freshly downloaded survey EC PDFs from the CURRENT run
+        # 1. Freshly downloaded survey EC PDFs from the CURRENT run (exclude derived _fullwidth copies)
         survey_pdfs_in_downloads = [
-            os.path.join(ec_downloads_dir, f) 
-            for f in os.listdir(ec_downloads_dir) 
-            if f.endswith(".pdf") and not f.startswith("Master_") and os.path.getsize(os.path.join(ec_downloads_dir, f)) > 1000
+            os.path.join(ec_downloads_dir, f)
+            for f in sorted(os.listdir(ec_downloads_dir))
+            if f.endswith(".pdf")
+            and not f.startswith("Master_")
+            and not f.lower().endswith("_fullwidth.pdf")
+            and os.path.getsize(os.path.join(ec_downloads_dir, f)) > 1000
         ]
         # Never splice a portal error/retry page into the master certificate.
         _authentic = []
@@ -1389,7 +1583,44 @@ class ECEngineOrchestrator:
         # STAGE 3: DETERMINISTIC RECONCILIATION & MASTER LEDGER
         log("\n[STAGE 3] Reconciling All EC PDFs into Master Property Ledger (1975-2026)...")
         
-        # Save final audit status in plan
+        # Save final audit status in plan (merge prior pass outcomes & REST queries on Delta EC)
+        if isinstance(delta_filter, dict) and prior_plan_data:
+            plan["union_queries"] = full_union_queries_snapshot
+            plan["search_jobs"] = full_search_jobs_snapshot
+            prior_rest = prior_plan_data.get("rest_ec") if isinstance(prior_plan_data.get("rest_ec"), dict) else {}
+            cur_rest = plan.get("rest_ec") if isinstance(plan.get("rest_ec"), dict) else {}
+            if prior_rest or cur_rest:
+                merged_queries = list(prior_rest.get("queries") or []) + list(cur_rest.get("queries") or [])
+                merged_pdfs = list(dict.fromkeys(list(prior_rest.get("pdf_paths") or []) + list(cur_rest.get("pdf_paths") or [])))
+                merged_fw = list(dict.fromkeys(list(prior_rest.get("fullwidth_paths") or []) + list(cur_rest.get("fullwidth_paths") or [])))
+                merged_sros = list(dict.fromkeys(list(prior_rest.get("covered_sros") or []) + list(cur_rest.get("covered_sros") or [])))
+                merged_skipped = list(dict.fromkeys(list(prior_rest.get("skipped_villages") or []) + list(cur_rest.get("skipped_villages") or [])))
+                statuses = [s for s in (prior_rest.get("status"), cur_rest.get("status")) if s and s != "skipped"]
+                if "FAILED" in statuses:
+                    merged_st = "FAILED"
+                elif "PARTIAL" in statuses:
+                    merged_st = "PARTIAL"
+                elif "OK" in statuses:
+                    merged_st = "OK"
+                else:
+                    merged_st = cur_rest.get("status") or prior_rest.get("status") or "skipped"
+                plan["rest_ec"] = {
+                    "status": merged_st,
+                    "reason": cur_rest.get("reason") or prior_rest.get("reason") or "",
+                    "pdf_paths": merged_pdfs,
+                    "fullwidth_paths": merged_fw,
+                    "covered_sros": merged_sros,
+                    "queries": merged_queries,
+                    "skipped_villages": merged_skipped,
+                }
+                cf_summary["rest"] = dict(plan["rest_ec"], enabled=True)
+            window_outcomes = list(prior_plan_data.get("window_outcomes") or []) + list(window_outcomes)
+            coverage_warnings = list(prior_plan_data.get("coverage_warnings") or []) + list(coverage_warnings)
+            audit_blockers = list(prior_plan_data.get("audit_blockers") or []) + list(audit_blockers)
+            prior_cf_q = list((prior_plan_data.get("count_first") or {}).get("queries") or [])
+            if prior_cf_q:
+                cf_summary["queries"] = prior_cf_q + list(cf_summary.get("queries") or [])
+
         audit_blockers = ECEngineOrchestrator.dedupe_audit_blockers(audit_blockers)
         if EngineACore.DAILY_LIMIT_HIT:
             audit_status = "PORTAL_DAILY_LIMIT"

@@ -140,6 +140,17 @@ class WebsiteCountSource:
                 previous.close()
             except Exception:
                 pass
+        taker = getattr(self.portal, "take_primed_session", None)
+        primed = taker() if callable(taker) else None
+        if primed and primed.get("session") is not None and primed.get("ss"):
+            self._session, self._ss = primed["session"], primed["ss"]
+            self.sessions += 1
+            try:
+                self.ledger.record("session")
+            except Exception:
+                pass
+            self.log("      [website count] reusing the website session opened with the property confirmation.")
+            return
         last_error = "SESSION_INIT_FAILED"
         for attempt in range(1, 4):
             if not self.ledger.can_afford(1):

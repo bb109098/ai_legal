@@ -3,7 +3,7 @@
 
   var $ = function (id) { return document.getElementById(id); };
   var HDR = { 'X-AI-Legal-UI': '1' };
-  var state = { files: [], jobId: null, timer: null, health: {}, sroTimer: null, sroItems: [], sroIdx: -1 };
+  var state = { files: [], jobId: null, timer: null, health: {}, sroTimer: null, sroItems: [], sroIdx: -1, view: null };
 
   function api(path, opts) {
     opts = opts || {};
@@ -19,7 +19,10 @@
 
   function show(name) {
     ['viewNew', 'viewProgress', 'viewFailed', 'viewResult'].forEach(function (v) { $(v).hidden = (v !== name); });
-    window.scrollTo(0, 0);
+    if (state.view !== name) {
+      state.view = name;
+      window.scrollTo(0, 0);
+    }
   }
   function toast(msg) {
     var t = $('toast'); t.textContent = msg; t.hidden = false;
@@ -213,6 +216,10 @@
     });
     if (!(card.properties || []).length) box.appendChild(el('p', 'muted', 'No property details could be read from this deed.'));
     $('confirmError').hidden = true;
+    $('confirmCaptcha').hidden = !j.confirm_captcha;
+    $('confirmCaptchaCode').value = '';
+    if (j.confirm_captcha) $('confirmCaptchaImg').src = '/api/jobs/' + state.jobId + '/confirm-captcha?t=' + Date.now();
+    else $('confirmCaptchaImg').removeAttribute('src');
   }
   var conf = { id: null, answered: null };
 
@@ -284,6 +291,7 @@
 
   function answerConfirm(answer) {
     var fd = new FormData(); fd.append('answer', answer); fd.append('confirm_id', conf.id || '');
+    if (answer === 'yes' && !$('confirmCaptcha').hidden) fd.append('code', $('confirmCaptchaCode').value);
     $('confirmError').hidden = true;
     api('/api/jobs/' + state.jobId + '/confirm', { method: 'POST', body: fd })
       .then(function () { conf.answered = conf.id; $('confirmCard').hidden = true; })
@@ -304,7 +312,14 @@
   function loadDevLog(boxId, preId) {
     if (!state.health.dev) return;
     $(boxId).hidden = false;
-    api('/api/jobs/' + state.jobId + '/log').then(function (t) { var p = $(preId); p.textContent = t; p.scrollTop = p.scrollHeight; }).catch(function () {});
+    api('/api/jobs/' + state.jobId + '/log').then(function (t) {
+      var p = $(preId);
+      var atBottom = !p.textContent || (p.scrollHeight - p.scrollTop - p.clientHeight) < 40;
+      if (p.textContent !== t) {
+        p.textContent = t;
+        if (atBottom) p.scrollTop = p.scrollHeight;
+      }
+    }).catch(function () {});
   }
 
   function poll() {

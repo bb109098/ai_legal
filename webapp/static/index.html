@@ -54,7 +54,7 @@
               <input id="files" type="file" multiple accept=".pdf,.jpg,.jpeg,.png,.tif,.tiff" hidden>
             </div>
             <ul id="fileList" class="files"></ul>
-            <p class="note">In this version your files are kept with your case, but they are not yet read or used in the report. The report is based on official records only.</p>
+            <p class="note">Readable PDF land records (patta, chitta, A-Register or Town Survey Land Register) are read and cross-checked in the report. Other uploaded files (such as deed copies, ECs or image scans) are kept with your case only.</p>
           </div>
 
           <label class="check">
@@ -102,6 +102,12 @@
           <p class="muted">We read this from the registered document. Nothing more is fetched until you confirm.</p>
           <dl id="confirmFacts" class="facts"></dl>
           <div id="confirmProps"></div>
+          <div id="confirmCaptcha" class="confirm-captcha" hidden>
+            <h3>Security code</h3>
+            <p class="muted small">This is the official code from the government portal for the record check that follows. Type it here so the check can start without stopping again. It stays on this computer.</p>
+            <img id="confirmCaptchaImg" alt="Security code from the government portal" width="200">
+            <input id="confirmCaptchaCode" maxlength="8" autocapitalize="characters" autocomplete="off" spellcheck="false" placeholder="Code" aria-label="Security code">
+          </div>
           <div class="actions">
             <button class="btn primary" id="confirmYes" type="button">Yes, this is the property</button>
             <button class="btn" id="confirmNo" type="button">Something is wrong</button>

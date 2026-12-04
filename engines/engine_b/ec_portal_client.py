@@ -117,7 +117,418 @@ class ECPortalClient:
                 "session_obj_id": id(session) & 0xFFFFFF}
 
     @classmethod
-    def init_ec_session(cls, session: requests.Session, log_callback=None, max_attempts: int = 3, captcha_solver=None, ledger=None) -> Dict[str, Any]:
+    def open_ward_block_search_form(
+        cls,
+        session: requests.Session,
+        csrf_token: str,
+        log_callback=None,
+    ) -> List[Tuple[str, str]]:
+        """Switch the EC search session to TNREGINET's Ward Block Wise form (openBlockWardWiseSearch)
+        and harvest its form fields, matching loadBlockWardWiseSearch() in the browser."""
+        def log(m):
+            if log_callback:
+                log_callback(m)
+            else:
+                print(m)
+
+        url = (
+            f"{cls.BASE_URL}?requestType=ApplicationRH&actionVal=openBlockWardWiseSearch"
+            f"&screenId=8400001&divId=searchComponentSection&_csrf={csrf_token}"
+        )
+        headers = {
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": cls.EC_SEARCH_URL,
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        }
+        data = {
+            "_csrf": csrf_token,
+            "requestType": "ApplicationRH",
+            "actionVal": "openBlockWardWiseSearch",
+            "screenId": "8400001",
+            "divId": "searchComponentSection",
+        }
+        resp = session.post(url, data=data, headers=headers, verify=False, timeout=30)
+        if cls.is_daily_limit_page(getattr(resp, "text", "")):
+            raise PortalDailyLimitError("PORTAL_DAILY_LIMIT: 'Maximum Limit of 100 request' on Ward/Block form")
+        soup = BeautifulSoup(resp.text or "", "html.parser")
+        skip_names = {
+            "btn_SearchDoc", "btn_ResetForm", "btn_AddSurvey", "btn_UpdateSurvey",
+            "submitPersonalDetail", "btn_selectDoc", "btn_AddPlotDtl", "btn_AddFlatDtl",
+        }
+        fields: List[Tuple[str, str]] = []
+        seen_radios = set()
+        for inp in soup.find_all(["input", "select"]):
+            name = inp.get("name")
+            if not name or name in skip_names:
+                continue
+            if inp.name == "input" and (inp.get("type") or "").lower() == "radio":
+                if not inp.has_attr("checked") or name in seen_radios:
+                    continue
+                seen_radios.add(name)
+            val = inp.get("value", "")
+            if inp.name == "select":
+                opt = inp.find("option", selected=True)
+                val = opt.get("value", "-1") if opt else "-1"
+            fields.append((name, val))
+        if fields:
+            log("[+] Loaded TNREGINET Ward/Block EC search form (openBlockWardWiseSearch).")
+        return fields
+
+    @staticmethod
+    def _extract_ward_code_from_label(label: str) -> str:
+        """Extract the alphabetic/numeric ward identifier from a TNREGINET Ward dropdown label.
+
+        Handles all observed portal formats:
+          - 'AG K. ABISHEKAPURAM (P)' -> 'AG'
+          - 'A.L.Ward PIRATIYUR EAST (P)' -> 'AL'
+          - 'A.M WARD PIRATIYUR WEST' -> 'AM'
+          - 'A.A WARD KO. ABISHEKAPURAM (P)' -> 'AA'
+          - 'L.WARD PUTHUR (P)' -> 'L'
+          - 'Y Ward PUTHUR (P)' -> 'Y'
+          - 'Ward - AG' -> 'AG'
+        """
+        text = " ".join((label or "").strip().split())
+        if not text:
+            return ""
+        # Dotted letters before 'Ward' or space: 'A.L.Ward ...', 'A.A WARD ...', 'A.M WARD ...'
+        m = re.match(r"^((?:[A-Za-z]\.)+[A-Za-z])(?:\.?\s*ward\b|\b)", text, re.I)
+        if m:
+            return re.sub(r"[^A-Za-z0-9]", "", m.group(1)).upper()
+        # Single letter followed by '.Ward': 'L.WARD ...'
+        m = re.match(r"^([A-Za-z0-9]{1,4})\.?\s*ward\b", text, re.I)
+        if m:
+            return m.group(1).upper()
+        # 'Ward - AG' / 'WARD AG'
+        m = re.match(r"^ward\s*[-:.]?\s*([A-Za-z0-9]{1,4})\b", text, re.I)
+        if m:
+            return m.group(1).upper()
+        # Leading ward code token: 'AG K. ABISHEKAPURAM (P)', 'X K. ABISHEKAPURAM (P)'
+        m = re.match(r"^([A-Za-z]{1,3}|[0-9]{1,3})\b", text)
+        if m:
+            return m.group(1).upper()
+        return ""
+
+    @staticmethod
+    def _normalize_ward_target(ward_no: str) -> str:
+        s = re.sub(r"\bward\b", "", str(ward_no or ""), flags=re.I)
+        return re.sub(r"[^A-Za-z0-9]", "", s).upper()
+
+    @staticmethod
+    def _match_block_option(options: List[Tuple[str, str]], block_no: str) -> Optional[str]:
+        target = str(block_no or "").strip()
+        if not target:
+            return None
+        target_up = target.upper()
+        for val, txt in options:
+            if val.strip().upper() == target_up or txt.strip().upper() == target_up:
+                return val.strip()
+        if target.isdigit():
+            t_int = int(target)
+            for val, txt in options:
+                v = val.strip()
+                if v.isdigit() and int(v) == t_int:
+                    return v
+                t = txt.strip()
+                if t.isdigit() and int(t) == t_int:
+                    return v
+        return None
+
+    @classmethod
+    def resolve_ward_block_codes(
+        cls,
+        session: requests.Session,
+        csrf_token: str,
+        village_id: str,
+        ward_no: str,
+        block_no: str,
+        log_callback=None,
+    ) -> Dict[str, Any]:
+        """Execute TNREGINET's official Ward/Block cascading dropdown lookup (zero captchas):
+          1. loadMappedRevenueVillageThorughGuidelineVillage(regVillage)
+          2. getTownDetails(regVillage, isRevVilMappedToRegVillage) -> townCode + townId
+          3. checkTalukAndRevDistBasedTown(registrationVillage, townId, wardBlockFlag=true)
+          4. getRevWardDetails(revDist, taluk, townCode, talukMappingLoadedCase, regVillageId, townId) -> wardCode
+          5. getRevBlockDetails(..., wardCode, talukMappingLoadedCase=3) -> blockCode
+        """
+        def log(m):
+            if log_callback:
+                log_callback(m)
+            else:
+                print(m)
+
+        if not village_id:
+            return {"resolved": False, "reason": "MISSING_VILLAGE_ID"}
+
+        def _soup(raw: str) -> BeautifulSoup:
+            cleaned = re.sub(r"^\s*<\?xml[^>]*\?>", "", raw or "", flags=re.I)
+            return BeautifulSoup(cleaned, "html.parser")
+
+        hdrs = {
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": cls.EC_SEARCH_URL,
+        }
+        ward_target = cls._normalize_ward_target(ward_no)
+        ward_target_int = int(ward_target) if ward_target.isdigit() else None
+
+        try:
+            # Step 1: check whether registration village is mapped to a revenue village
+            r_map = session.post(
+                f"{cls.BASE_URL}?requestType=ApplicationRH&actionVal=loadMappedRevenueVillageThorughGuidelineVillage"
+                f"&screenId=8400001&regVillage={village_id}&_csrf={csrf_token}",
+                headers=hdrs, verify=False, timeout=20,
+            )
+            map_txt = getattr(r_map, "text", "") or ""
+            is_mapped = map_txt.split("<#>")[1].strip() if "<#>" in map_txt else "false"
+
+            # Step 2: load towns under this registration village
+            r_town = session.post(
+                f"{cls.BASE_URL}?requestType=ApplicationRH&actionVal=getTownDetails"
+                f"&screenId=8400001&regVillage={village_id}&townCode=-1&townName=-1&selectedTownId=-1"
+                f"&isRevVilMappedToRegVillage={is_mapped}&_csrf={csrf_token}",
+                headers=hdrs, verify=False, timeout=20,
+            )
+            town_html = getattr(r_town, "text", "") or ""
+            if cls.is_daily_limit_page(town_html):
+                return {"resolved": False, "reason": "PORTAL_DAILY_LIMIT", "daily_limit": True}
+            soup_t = _soup(town_html)
+            town_opts = [
+                (
+                    (o.get("value") or "").strip(),
+                    (o.get("townid") or o.get("townId") or "").strip(),
+                    o.get_text(" ", strip=True),
+                )
+                for o in soup_t.find_all("option")
+                if (o.get("value") or "").strip() not in ("", "-1")
+            ]
+            if not town_opts:
+                return {"resolved": False, "reason": "NO_TOWNS_FOR_VILLAGE", "village_id": village_id}
+
+            # Step 3 & 4: find the town whose ward list contains the requested ward_no
+            urban_service_failed = False
+            checked_wards: List[str] = []
+            for town_code, town_id, town_name in town_opts:
+                eff_town_id = town_id or town_code
+                r_chk = session.post(
+                    f"{cls.BASE_URL}?requestType=ApplicationRH&actionVal=checkTalukAndRevDistBasedTown"
+                    f"&screenId=8400001&guidelineVillage=-1&registrationVillage={village_id}"
+                    f"&townId={eff_town_id}&wardBlockFlag=true&_csrf={csrf_token}",
+                    headers=hdrs, verify=False, timeout=20,
+                )
+                chk_parts = (getattr(r_chk, "text", "") or "").split("<#>")
+                rev_dist = "-1"
+                taluk = "-1"
+                taluk_case = ""
+                if len(chk_parts) >= 2:
+                    sd = _soup(chk_parts[0])
+                    st = _soup(chk_parts[1])
+                    rev_dist = next(
+                        ((o.get("value") or "").strip() for o in sd.find_all("option") if (o.get("value") or "").strip() not in ("", "-1")),
+                        "-1",
+                    )
+                    sel_t = st.find("select")
+                    if sel_t:
+                        taluk_case = (sel_t.get("mappingloadedcase") or "").strip()
+                    taluk = next(
+                        ((o.get("value") or "").strip() for o in st.find_all("option") if (o.get("value") or "").strip() not in ("", "-1")),
+                        "-1",
+                    )
+
+                r_ward = session.post(
+                    f"{cls.BASE_URL}?requestType=ApplicationRH&actionVal=getRevWardDetails"
+                    f"&screenId=8400001&revDist={rev_dist}&taluk={taluk}&townCode={town_code}"
+                    f"&talukMappingLoadedCase={taluk_case}&regVillageId={village_id}&townId={eff_town_id}&_csrf={csrf_token}",
+                    headers=hdrs, verify=False, timeout=20,
+                )
+                ward_raw = getattr(r_ward, "text", "") or ""
+                if "<URBAN RESPONSE NULL>" in ward_raw:
+                    urban_service_failed = True
+                    ward_raw = ward_raw.replace("<URBAN RESPONSE NULL>", "")
+                meta_json: Dict[str, Any] = {}
+                if "##" in ward_raw:
+                    p1 = ward_raw.find("##")
+                    p2 = ward_raw.rfind("##")
+                    if p2 > p1:
+                        try:
+                            meta_json = json.loads(ward_raw[p1 + 2:p2])
+                        except Exception:
+                            meta_json = {}
+                        ward_raw = ward_raw[:p1] + ward_raw[p2 + 2:]
+
+                sw = _soup(ward_raw)
+                sel_w = sw.find("select")
+                ward_inactive = bool(sel_w and str(sel_w.get("towninactiveactivecase") or "").lower() == "true")
+                ward_opts = [
+                    ((o.get("value") or "").strip(), o.get_text(" ", strip=True))
+                    for o in sw.find_all("option")
+                    if (o.get("value") or "").strip() not in ("", "-1")
+                ]
+
+                matched_ward: Optional[Tuple[str, str]] = None
+                for w_val, w_lbl in ward_opts:
+                    checked_wards.append(f"{w_val}:{w_lbl}")
+                    lbl_code = cls._extract_ward_code_from_label(w_lbl)
+                    if ward_target and (
+                        w_val.upper() == ward_target
+                        or lbl_code == ward_target
+                        or (ward_target_int is not None and w_val.isdigit() and int(w_val) == ward_target_int)
+                    ):
+                        matched_ward = (w_val, w_lbl)
+                        break
+
+                if not matched_ward:
+                    continue
+
+                w_code, w_lbl = matched_ward
+                # Step 5: resolve block code under matched (town, ward)
+                r_blk = session.post(
+                    f"{cls.BASE_URL}?requestType=ApplicationRH&actionVal=getRevBlockDetails"
+                    f"&screenId=8400001&revDist={rev_dist}&taluk={taluk}&townCode={town_code}"
+                    f"&wardCode={w_code}&talukMappingLoadedCase=3&regVillageId={village_id}&townId={eff_town_id}&_csrf={csrf_token}",
+                    headers=hdrs, verify=False, timeout=20,
+                )
+                blk_raw = getattr(r_blk, "text", "") or ""
+                if "<URBAN RESPONSE NULL>" in blk_raw:
+                    urban_service_failed = True
+                    blk_raw = blk_raw.replace("<URBAN RESPONSE NULL>", "")
+                sb = _soup(blk_raw)
+                sel_b = sb.find("select")
+                block_inactive = bool(sel_b and str(sel_b.get("towninactiveactivecase") or "").lower() == "true")
+                blk_opts = [
+                    ((o.get("value") or "").strip(), o.get_text(" ", strip=True))
+                    for o in sb.find_all("option")
+                    if (o.get("value") or "").strip() not in ("", "-1")
+                ]
+                resolved_block = cls._match_block_option(blk_opts, block_no) if block_no else ""
+                if block_no and not resolved_block and not block_inactive and blk_opts:
+                    return {
+                        "resolved": False,
+                        "reason": "BLOCK_NOT_FOUND",
+                        "town_id": eff_town_id,
+                        "ward_code": w_code,
+                        "ward_label": w_lbl,
+                        "requested_block": block_no,
+                    }
+
+                return {
+                    "resolved": True,
+                    "town_code": town_code,
+                    "town_id": str(meta_json.get("townId") or eff_town_id),
+                    "town_name": town_name,
+                    "rev_dist": rev_dist,
+                    "taluk": taluk,
+                    "district_code": str(meta_json.get("districtCode") or rev_dist),
+                    "taluk_code": str(meta_json.get("talukCode") or ""),
+                    "ward_code": w_code,
+                    "ward_label": w_lbl,
+                    "block_code": resolved_block or str(block_no or ""),
+                    "ward_inactive": ward_inactive,
+                    "block_inactive": block_inactive,
+                }
+
+            return {
+                "resolved": False,
+                "reason": "URBAN_SERVICE_UNAVAILABLE" if urban_service_failed else "WARD_NOT_FOUND",
+                "transient": urban_service_failed,
+                "requested_ward": ward_no,
+                "checked_towns": [t[2] for t in town_opts],
+                "checked_wards_count": len(checked_wards),
+            }
+        except Exception as e:
+            log(f"      [!] Ward/Block dropdown lookup error: {e}")
+            return {"resolved": False, "reason": f"LOOKUP_ERROR: {e}", "transient": True}
+
+    @classmethod
+    def ward_block_unresolved_result(cls, reason: str, transient: bool = False) -> Dict[str, Any]:
+        """Structured non-nil result when Ward/Block portal dropdown codes cannot be resolved."""
+        return {
+            "success": False,
+            "is_nil": False,
+            "nil": False,
+            "transient": bool(transient),
+            "ward_block_unresolved": True,
+            "pdf_status": "WARD_BLOCK_UNRESOLVED",
+            "error": f"WARD_BLOCK_UNRESOLVED: {reason}",
+            "record_count": None,
+        }
+
+    @classmethod
+    def open_ec_page(cls, session: requests.Session, log_callback=None, is_ward_block: bool = False) -> Dict[str, Any]:
+        """GET the EC search page and read its tokens and base form fields. No captcha is solved here."""
+        def log(m):
+            if log_callback: log_callback(m)
+            else: print(m)
+
+        resp = session.get(cls.EC_SEARCH_URL, verify=False, timeout=30)
+        if cls.is_daily_limit_page(getattr(resp, "text", "")):
+            raise PortalDailyLimitError("PORTAL_DAILY_LIMIT: 'Maximum Limit of 100 request' on EC search page")
+
+        soup = BeautifulSoup(resp.text, 'html.parser')
+        auth_token_el = soup.find('input', {'name': 'authToken'}) or soup.find('input', {'id': 'authToken'})
+        auth_token = auth_token_el.get('value', '') if auth_token_el else ''
+
+        csrf_m = re.search(r"var\s+csrf\s*=\s*['\"]([a-f0-9\-]+)['\"]", resp.text)
+        csrf_token = csrf_m.group(1) if csrf_m else ''
+
+        log("[+] Session established (tokens held in this process only).")
+
+        # Harvest full base form fields from EncumbranceCertificateForm (or openBlockWardWiseSearch)
+        base_form_fields = []
+        if is_ward_block and csrf_token:
+            try:
+                base_form_fields = cls.open_ward_block_search_form(
+                    session, csrf_token, log_callback=log_callback
+                )
+            except PortalDailyLimitError:
+                raise
+            except Exception as e_wb:
+                log(f"      [!] Ward/Block form open notice: {e_wb}")
+        if not base_form_fields:
+            ec_form = soup.find('form', {'id': 'EncumbranceCertificateForm'})
+            if ec_form:
+                for inp in ec_form.find_all(['input', 'select']):
+                    name = inp.get('name')
+                    if not name or name in ['btn_SearchDoc', 'btn_ResetForm', 'btn_AddSurvey', 'btn_UpdateSurvey', 'submitPersonalDetail', 'btn_selectDoc']:
+                        continue
+                    val = inp.get('value', '')
+                    if inp.name == 'select':
+                        opt = inp.find('option', selected=True)
+                        val = opt.get('value', '') if opt else ''
+                    base_form_fields.append((name, val))
+        return {"auth_token": auth_token, "csrf_token": csrf_token, "base_form_fields": base_form_fields}
+
+    _primed_session: Optional[Dict[str, Any]] = None
+
+    @classmethod
+    def set_primed_session(cls, session, ss: Dict[str, Any]) -> None:
+        """Keep one captcha-verified website session (opened before the property card) for the first record count."""
+        cls.clear_primed_session()
+        cls._primed_session = {"session": session, "ss": ss}
+
+    @classmethod
+    def take_primed_session(cls) -> Optional[Dict[str, Any]]:
+        """Hand the primed session out once. Returns {'session', 'ss'} or None."""
+        primed, cls._primed_session = cls._primed_session, None
+        return primed
+
+    @classmethod
+    def clear_primed_session(cls) -> None:
+        primed, cls._primed_session = cls._primed_session, None
+        if primed:
+            try:
+                primed["session"].close()
+            except Exception:
+                pass
+
+    @classmethod
+    def init_ec_session(
+        cls,
+        session: requests.Session,
+        log_callback=None,
+        max_attempts: int = 3,
+        captcha_solver=None,
+        ledger=None,
+        is_ward_block: bool = False,
+    ) -> Dict[str, Any]:
         """Initializes the EC Search page, extracts tokens, and solves the captcha with network retry."""
         def log(m):
             if log_callback: log_callback(m)
@@ -127,32 +538,10 @@ class ECPortalClient:
         for attempt in range(1, max_attempts + 1):
             try:
                 log(f"[*] Initializing live TNREGINET EC Search session (attempt {attempt}/{max_attempts})...")
-                resp = session.get(cls.EC_SEARCH_URL, verify=False, timeout=30)
-                if cls.is_daily_limit_page(getattr(resp, "text", "")):
-                    raise PortalDailyLimitError("PORTAL_DAILY_LIMIT: 'Maximum Limit of 100 request' on EC search page")
-
-                soup = BeautifulSoup(resp.text, 'html.parser')
-                auth_token_el = soup.find('input', {'name': 'authToken'}) or soup.find('input', {'id': 'authToken'})
-                auth_token = auth_token_el.get('value', '') if auth_token_el else ''
-
-                csrf_m = re.search(r"var\s+csrf\s*=\s*['\"]([a-f0-9\-]+)['\"]", resp.text)
-                csrf_token = csrf_m.group(1) if csrf_m else ''
-
-                log("[+] Session established (tokens held in this process only).")
-
-                # Harvest full base form fields from EncumbranceCertificateForm
-                base_form_fields = []
-                ec_form = soup.find('form', {'id': 'EncumbranceCertificateForm'})
-                if ec_form:
-                    for inp in ec_form.find_all(['input', 'select']):
-                        name = inp.get('name')
-                        if not name or name in ['btn_SearchDoc', 'btn_ResetForm', 'btn_AddSurvey', 'btn_UpdateSurvey', 'submitPersonalDetail', 'btn_selectDoc']:
-                            continue
-                        val = inp.get('value', '')
-                        if inp.name == 'select':
-                            opt = inp.find('option', selected=True)
-                            val = opt.get('value', '') if opt else ''
-                        base_form_fields.append((name, val))
+                page = cls.open_ec_page(session, log_callback=log_callback, is_ward_block=is_ward_block)
+                auth_token = page["auth_token"]
+                csrf_token = page["csrf_token"]
+                base_form_fields = page["base_form_fields"]
 
                 # Device-side captcha: official image, user types the code (cookie jar stays here).
                 captcha_code = cls._solve_session_captcha(
@@ -1059,7 +1448,21 @@ class ECPortalClient:
                     return
             lst.append((key, val))
 
-        # Dynamically harvest base_form_fields if not supplied
+        # Dynamically harvest base_form_fields if not supplied (or switch to Ward/Block form if needed)
+        has_wb_form = bool(
+            base_form_fields
+            and any(k == "isWardBlockWise" and str(v).lower() == "true" for k, v in base_form_fields)
+        )
+        if is_ward_block and not has_wb_form and csrf_token:
+            try:
+                wb_fields = cls.open_ward_block_search_form(session, csrf_token, log_callback=log)
+                if wb_fields:
+                    base_form_fields = wb_fields
+            except PortalDailyLimitError:
+                return cls.daily_limit_result("openBlockWardWiseSearch")
+            except Exception as e_wb:
+                log(f"      [!] Ward/Block form load notice: {e_wb}")
+
         if not base_form_fields:
             try:
                 r_base = session.get(cls.EC_SEARCH_URL, verify=False, timeout=25)
@@ -1080,7 +1483,13 @@ class ECPortalClient:
                 pass
 
         if base_form_fields:
-            payload = [item for item in base_form_fields if item[0] not in ['multi_cmb_Village', 'multi_SurveyNo', 'multi_SubDivisionNo']]
+            payload = [
+                item for item in base_form_fields
+                if item[0] not in [
+                    'multi_cmb_Village', 'multi_SurveyNo', 'multi_SubDivisionNo',
+                    'multi_cmb_Town', 'multi_cmb_Town_Id', 'multi_ward', 'multi_ward_id', 'multi_block',
+                ]
+            ]
         else:
             payload = [
                 ('requestType', 'ApplicationRH'),
@@ -1133,31 +1542,72 @@ class ECPortalClient:
         update_or_add(payload, '_csrf', csrf_token)
 
         # Multi survey items (up to 3 unique villages allowed by portal)
+        effective_items: List[Dict[str, str]] = []
         if survey_items:
             for s_item in survey_items:
-                payload.append(('multi_cmb_Village', str(s_item.get('village_id', ''))))
-                payload.append(('multi_SurveyNo', str(s_item.get('survey_no', ''))))
-                payload.append(('multi_SubDivisionNo', str(s_item.get('subdivision_no', '') or '')))
+                effective_items.append({
+                    "village_id": str(s_item.get('village_id', '') or ''),
+                    "survey_no": str(s_item.get('survey_no', '') or ''),
+                    "subdivision_no": str(s_item.get('subdivision_no', '') or ''),
+                })
         else:
-            payload.append(('multi_cmb_Village', village_id))
-            payload.append(('multi_SurveyNo', survey_no))
-            payload.append(('multi_SubDivisionNo', subdivision_no or ''))
+            effective_items.append({
+                "village_id": str(village_id or ''),
+                "survey_no": str(survey_no or ''),
+                "subdivision_no": str(subdivision_no or ''),
+            })
+
+        for s_item in effective_items:
+            payload.append(('multi_cmb_Village', s_item["village_id"]))
+            payload.append(('multi_SurveyNo', s_item["survey_no"]))
+            payload.append(('multi_SubDivisionNo', s_item["subdivision_no"]))
 
         if is_ward_block:
+            eff_village_id = next((it["village_id"] for it in effective_items if it["village_id"]), str(village_id or ""))
+            wb_res = cls.resolve_ward_block_codes(
+                session=session,
+                csrf_token=csrf_token,
+                village_id=eff_village_id,
+                ward_no=ward_no,
+                block_no=block_no,
+                log_callback=log,
+            )
+            if wb_res.get("daily_limit"):
+                log("      [!] PORTAL DAILY LIMIT page during Ward/Block dropdown lookup. Stopping portal calls.")
+                return cls.daily_limit_result("getTownDetails")
+            if not wb_res.get("resolved"):
+                reason = str(wb_res.get("reason") or "UNRESOLVED")
+                log(f"      [!] Ward/Block dropdown resolution failed ({reason}) for village={eff_village_id}, ward='{ward_no}', block='{block_no}' (not treated as nil).")
+                return cls.ward_block_unresolved_result(reason, transient=bool(wb_res.get("transient")))
+
+            log(
+                f"      [+] Resolved TNREGINET Ward/Block: Town='{wb_res.get('town_name')}' "
+                f"(townId={wb_res.get('town_id')}, code={wb_res.get('town_code')}) | "
+                f"Ward='{wb_res.get('ward_label')}' (code={wb_res.get('ward_code')}) | "
+                f"Block={wb_res.get('block_code')}"
+            )
             update_or_add(payload, 'actionVal', 'searchWardBlockDetails')
             update_or_add(payload, 'DOC_SEARCH', '4')
             update_or_add(payload, 'isWardBlockWise', 'true')
             update_or_add(payload, 'isPlotFlatWise', 'false')
-            if ward_no:
-                update_or_add(payload, 'wardNo', ward_no)
-                payload.append(('multi_ward', ward_no))
-                payload.append(('multi_ward_id', ward_no))
-            if block_no:
-                update_or_add(payload, 'blockNo', block_no)
-                payload.append(('multi_block', block_no))
-            if village_id:
-                payload.append(('multi_cmb_Town', village_id))
-                payload.append(('multi_cmb_Town_Id', village_id))
+            update_or_add(payload, 'selectedTownId', str(wb_res.get('town_id') or ''))
+            if wb_res.get('district_code'):
+                update_or_add(payload, 'selectedDistrictCode', str(wb_res['district_code']))
+            if wb_res.get('taluk_code'):
+                update_or_add(payload, 'selectedTalukCode', str(wb_res['taluk_code']))
+            if wb_res.get('rev_dist') and wb_res.get('rev_dist') != '-1':
+                update_or_add(payload, 'cmb_revenue_dist', str(wb_res['rev_dist']))
+            if wb_res.get('taluk') and wb_res.get('taluk') != '-1':
+                update_or_add(payload, 'cmb_taluk', str(wb_res['taluk']))
+            # Match addMultipleSurvey(): grid hidden rows carry the resolved portal IDs/codes,
+            # while the visible combos reset to -1 after adding to the grid.
+            update_or_add(payload, 'cmb_reg_town_revenue', '-1')
+            update_or_add(payload, 'cmb_ward_no_revenue', '-1')
+            update_or_add(payload, 'cmb_block_revenue', '-1')
+            for _ in effective_items:
+                payload.append(('multi_cmb_Town', str(wb_res.get('town_id') or '')))
+                payload.append(('multi_ward', str(wb_res.get('ward_code') or '')))
+                payload.append(('multi_block', str(wb_res.get('block_code') or '')))
 
         # Official sequence: await getVillageDetails() before searchDocYearWise.
         village_ids: List[str] = []

@@ -289,22 +289,45 @@ class ECMatrixPlanner:
 
 
     @classmethod
+    def _lookup_official_sro_id(cls, sro_name: str) -> str:
+        name = str(sro_name or "").strip()
+        if not name:
+            return ""
+        try:
+            from sro_availability import official_sro_id
+        except ImportError:
+            try:
+                from engines.sro_availability import official_sro_id
+            except ImportError:
+                return ""
+        try:
+            return str(official_sro_id(name) or "").strip()
+        except Exception:
+            return ""
+
+    @classmethod
     def apply_portal_confirmed_pr_fetch(cls, extracted_deeds: List[Dict[str, Any]], portal_candidates: List[Dict[str, Any]]) -> None:
-        """If the PR/root deed was successfully downloaded from an SRO, that office is a sourced search SRO."""
+        """If the PR/root deed was successfully downloaded from an SRO, that office is a sourced search SRO.
+
+        Also attaches the portal ``sro_id`` to matching extracted deeds without
+        overwriting a ``deed_header`` SRO name.
+        """
         confirmed = []
+        id_by_doc: Dict[str, str] = {}
         for cand in portal_candidates or []:
+            fetch = cand.get("_portal_fetch") or {}
+            doc_id = (cand.get("registration_particulars") or {}).get("document_id") or cls.document_id_from_portal_summary(cand)
+            cand_sro_id = str(fetch.get("sro_id") or (cand.get("registration_particulars") or {}).get("sro_id") or "").strip()
+            ok = bool(fetch.get("official_pdf_saved")) or (fetch.get("success") and int(fetch.get("total_records_found") or 0) > 0)
+            if ok and doc_id and cand_sro_id and doc_id not in id_by_doc:
+                id_by_doc[doc_id] = cand_sro_id
             if cand.get("_portal_role") != "pr_root":
                 continue
-            fetch = cand.get("_portal_fetch") or {}
             sro = (fetch.get("sro_name") or (cand.get("registration_particulars") or {}).get("sro_name") or "").strip()
-            if not sro:
+            if not sro or not ok:
                 continue
-            ok = bool(fetch.get("official_pdf_saved")) or (fetch.get("success") and int(fetch.get("total_records_found") or 0) > 0)
-            if not ok:
-                continue
-            doc_id = (cand.get("registration_particulars") or {}).get("document_id") or cls.document_id_from_portal_summary(cand)
-            confirmed.append((doc_id, sro, fetch.get("sro_id") or ""))
-        if not confirmed:
+            confirmed.append((doc_id, sro, cand_sro_id))
+        if not confirmed and not id_by_doc:
             return
         # Prefer an explicit document id match; otherwise apply to entries tagged as root.
         by_id = {d: (s, i) for d, s, i in confirmed if d}
@@ -312,12 +335,27 @@ class ECMatrixPlanner:
             reg = entry.setdefault("registration_particulars", {})
             doc_id = reg.get("document_id") or ""
             is_root = entry.get("_deed_role") == "root" or doc_id in by_id
-            if not is_root:
+            meta = entry.setdefault("document_metadata", {})
+            if doc_id in id_by_doc:
+                matched_id = id_by_doc[doc_id]
+                if matched_id and not meta.get("sro_id"):
+                    meta["sro_id"] = matched_id
+                if matched_id and not reg.get("sro_id"):
+                    reg["sro_id"] = matched_id
+                if matched_id and not entry.get("sro_id"):
+                    entry["sro_id"] = matched_id
+            if not confirmed or not is_root:
                 continue
             sro, sro_id = by_id.get(doc_id) or (confirmed[0][1], confirmed[0][2])
+            if sro_id:
+                if not meta.get("sro_id"):
+                    meta["sro_id"] = sro_id
+                if not reg.get("sro_id"):
+                    reg["sro_id"] = sro_id
+                if not entry.get("sro_id"):
+                    entry["sro_id"] = sro_id
             if not sro:
                 continue
-            meta = entry.setdefault("document_metadata", {})
             # Do not override a deed-header SRO; do upgrade CLI fallback / blank.
             if (meta.get("sro_name_provenance") or "") == "deed_header" and (
                 (reg.get("sro_name") or "").strip() or (meta.get("sro_name") or "").strip()
@@ -325,10 +363,6 @@ class ECMatrixPlanner:
                 continue
             meta["sro_name"] = sro
             meta["sro_name_provenance"] = "portal_confirmed_pr_fetch"
-            if sro_id:
-                meta["sro_id"] = sro_id
-                reg["sro_id"] = sro_id
-                entry["sro_id"] = sro_id
 
     @classmethod
     def select_search_sro(cls, sros_by_era: List[Dict[str, Any]], timeline: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -344,7 +378,18 @@ class ECMatrixPlanner:
                 rec = next((s for s in (sros_by_era or []) if s.get("sro_name") == name), None)
                 if rec:
                     return rec
-                return {"sro_name": name, "first_seen_year": it.get("year") or 1975, "last_seen_year": it.get("year") or 1975}
+                entry = it.get("entry") or {}
+                sro_id = str(
+                    (entry.get("registration_particulars") or {}).get("sro_id")
+                    or (entry.get("document_metadata") or {}).get("sro_id")
+                    or entry.get("sro_id")
+                    or cls._lookup_official_sro_id(name)
+                    or ""
+                ).strip()
+                out = {"sro_name": name, "first_seen_year": it.get("year") or 1975, "last_seen_year": it.get("year") or 1975}
+                if sro_id:
+                    out["sro_id"] = sro_id
+                return out
         if sros_by_era:
             return max(sros_by_era, key=lambda s: (s.get("last_seen_year") or 0, s.get("first_seen_year") or 0))
         return {"sro_name": "", "first_seen_year": 1975, "last_seen_year": 1975}
@@ -778,6 +823,7 @@ class ECMatrixPlanner:
         primary_surveys = set()
         parent_surveys = set()
         layout_surveys = set()
+        remarks_surveys = set()
         bare_surveys = set()  # (survey_no, "") from schedule survey fields with no subdivision
         survey_sources = {}  # (survey, sub) -> list of deed citations (verbatim only)
         village_sources = {}  # village name -> citations
@@ -823,11 +869,13 @@ class ECMatrixPlanner:
                     provenance=sro_src.get("provenance") or "from_deed",
                 )
                 # Portal SRO id is a mapping of a deed-written name, not a second office.
-                sro_id = (
+                sro_id = str(
                     (d.get("registration_particulars") or {}).get("sro_id")
+                    or (d.get("document_metadata") or {}).get("sro_id")
                     or d.get("sro_id")
+                    or cls._lookup_official_sro_id(sro)
                     or ""
-                )
+                ).strip()
                 if sro and not any(s["sro_name"] == sro for s in sros_by_era):
                     rec_sro = {"sro_name": sro, "first_seen_year": yr, "last_seen_year": yr}
                     if sro_id:
@@ -1057,6 +1105,35 @@ class ECMatrixPlanner:
                                 source_field='layout_survey',
                                 raw_text=f'{ls_s}/{ls_sub}' if ls_sub else str(ls_s),
                             )
+
+            # Full remarks consumption across document_remarks + all schedule_remarks_full
+            try:
+                from remarks_intelligence import RemarksIntelligence
+                rem_intel = RemarksIntelligence.extract_from_entry(d, own_doc_id=item.get("document_id") or "")
+                explicit_ts_pairs = {
+                    (str(t.get("survey_or_ts") or "").strip(), str(t.get("subdiv") or "").strip().upper())
+                    for t in tslr_entries
+                    if str(t.get("survey_or_ts") or "").strip()
+                }
+                for rs in rem_intel.get("surveys") or []:
+                    rs_s = str(rs.get("survey") or "").strip()
+                    rs_sub = str(rs.get("subdivision") or "").strip().upper()
+                    if not rs_s or not rs_sub:
+                        continue
+                    if (rs_s, rs_sub) in explicit_ts_pairs:
+                        continue
+                    if (rs_s, rs_sub) in primary_surveys or (rs_s, rs_sub) in parent_surveys or (rs_s, rs_sub) in layout_surveys:
+                        continue
+                    remarks_surveys.add((rs_s, rs_sub))
+                    cls.note_survey_source(
+                        survey_sources, rs_s, rs_sub,
+                        document_id=item.get("document_id") or "",
+                        document_role="root" if is_root_deed else "parent",
+                        source_field="remarks_full",
+                        raw_text=str(rs.get("raw") or f"{rs_s}/{rs_sub}"),
+                    )
+            except Exception:
+                pass
 
         # 3. Construct the Search Jobs
         search_jobs = []
@@ -1347,7 +1424,9 @@ class ECMatrixPlanner:
         # Search rows are ONLY survey/subdivision pairs that appear verbatim on a
         # harvested deed. Do not invent ancestors (173/2H must not add 173/2 or 173
         # unless those strings themselves appear on a deed).
-        harvested_pairs = sorted(set(primary_surveys) | set(parent_surveys) | set(layout_surveys) | set(bare_surveys))
+        harvested_pairs = sorted(
+            set(primary_surveys) | set(parent_surveys) | set(layout_surveys) | set(remarks_surveys) | set(bare_surveys)
+        )
         survey_meta = cls.survey_meta_from_sources(survey_sources, harvested_pairs)
         union_pairs = list(harvested_pairs)
         hierarchy_expanded = []  # disabled for search rows; kept empty for plan compatibility
@@ -1355,13 +1434,20 @@ class ECMatrixPlanner:
         if union_pairs:
             for uq_idx, sro_info in enumerate(search_sro_list, start=1):
                 sro_name = sro_info["sro_name"]
+                uq_sro_id = str(
+                    sro_info.get("sro_id")
+                    or cls._lookup_official_sro_id(sro_name)
+                    or ""
+                ).strip()
+                if uq_sro_id and not sro_info.get("sro_id"):
+                    sro_info["sro_id"] = uq_sro_id
                 rationale = (
                     f"Count-first combined search: every verbatim deed survey and village "
                     f"in the current SRO {sro_name or '(unspecified)'}, {cls.SYSTEM_START_DATE} to {current_date_str}. "
                     f"Predecessor offices are not searched separately; the portal includes linked old SROs. "
                     f"Hierarchy expansion is not applied to search rows."
                 )
-                union_queries.append({
+                uq_entry: Dict[str, Any] = {
                     "query_id": f"UQ_{uq_idx:02d}_{sro_name.replace(' ', '_') or 'SRO'}",
                     "track": "COUNT_FIRST_UNION",
                     "sro_name": sro_name,
@@ -1376,7 +1462,10 @@ class ECMatrixPlanner:
                     "date_end": current_date_str,
                     "search_mode": "SURVEY_WISE",
                     "rationale": rationale,
-                })
+                }
+                if uq_sro_id:
+                    uq_entry["sro_id"] = uq_sro_id
+                union_queries.append(uq_entry)
 
         plan = {
             "created_at": datetime.now().isoformat(),
@@ -1395,6 +1484,7 @@ class ECMatrixPlanner:
                 "primary_surveys": [f"{s}/{sub}" if sub else s for s, sub in sorted(primary_surveys)],
                 "parent_surveys": [f"{s}/{sub}" if sub else s for s, sub in sorted(parent_surveys)],
                 "layout_surveys": [f"{s}/{sub}" if sub else s for s, sub in sorted(layout_surveys)],
+                "remarks_surveys": [f"{s}/{sub}" if sub else s for s, sub in sorted(remarks_surveys)],
                 "bare_surveys": sorted(s for s, _ in bare_surveys),
                 "survey_meta": survey_meta,
                 "hierarchy_expanded_surveys": [

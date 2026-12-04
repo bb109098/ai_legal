@@ -39,6 +39,7 @@ STEP_NAMES = {
     STEP_REPORT: "Prepare your report",
 }
 
+CONFIRM_IMAGE = "confirm_captcha.png"
 CONFIRM_YES = "yes"
 CONFIRM_NO = "no"
 CONFIRM_TIMEOUT = "timeout"
@@ -46,6 +47,7 @@ CONFIRM_TIMEOUT = "timeout"
 _lock = threading.Lock()
 _seq = {"n": 0}
 _captcha_context: Dict[str, str] = {}
+_confirm_extra: Dict[str, str] = {}
 
 
 def progress_path() -> str:
@@ -122,20 +124,33 @@ def _confirm_paths(directory: str):
     )
 
 
+def take_confirm_code() -> str:
+    """The security code typed on the confirmation card (read once, then cleared). Never logged."""
+    code = _confirm_extra.get("code", "")
+    _confirm_extra.clear()
+    return code
+
+
 def wait_for_confirmation(
     card: Dict[str, Any],
     timeout: float = CONFIRM_TIMEOUT_SECONDS,
     poll: float = 0.4,
+    captcha_png: Optional[bytes] = None,
 ) -> str:
     """Show the property card to the customer and wait for yes or no.
 
     Returns ``yes``, ``no`` or ``timeout``. With no relay folder (command line use) returns ``yes``.
     Only an explicit ``yes`` continues the case; a timeout or ``no`` must stop it.
+
+    ``captcha_png`` is the official website security-code image shown at the end of the card. The code
+    the customer types with their answer is returned once by ``take_confirm_code``.
     """
     directory = relay_dir()
+    _confirm_extra.clear()
     if not directory:
         return CONFIRM_YES
     request, answer = _confirm_paths(directory)
+    image_path = os.path.join(directory, CONFIRM_IMAGE)
     request_id = uuid.uuid4().hex
     os.makedirs(directory, exist_ok=True)
     for stale in (answer,):
@@ -144,9 +159,14 @@ def wait_for_confirmation(
         except OSError:
             pass
     try:
+        has_captcha = bool(captcha_png)
+        if has_captcha:
+            with open(image_path, "wb") as fh:
+                fh.write(captcha_png)
         tmp = request + ".tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"id": request_id, "created": time.time(), "card": card}, fh, ensure_ascii=False)
+            json.dump({"id": request_id, "created": time.time(), "card": card,
+                       "captcha": has_captcha}, fh, ensure_ascii=False)
         os.replace(tmp, request)
         emit("awaiting_confirmation", id=request_id)
         deadline = time.time() + float(timeout)
@@ -159,11 +179,14 @@ def wait_for_confirmation(
                     time.sleep(poll)
                     continue
                 if data.get("id") == request_id:
-                    return CONFIRM_YES if data.get("answer") == CONFIRM_YES else CONFIRM_NO
+                    if data.get("answer") == CONFIRM_YES:
+                        _confirm_extra["code"] = str(data.get("code") or "")
+                        return CONFIRM_YES
+                    return CONFIRM_NO
             time.sleep(poll)
         return CONFIRM_TIMEOUT
     finally:
-        for path in (request, answer, request + ".tmp"):
+        for path in (request, answer, request + ".tmp", image_path):
             try:
                 os.remove(path)
             except OSError:

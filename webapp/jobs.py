@@ -189,13 +189,22 @@ class JobStore:
             d = self.root / job["id"]
             tmp = d / "job.json.tmp"
             tmp.write_text(json.dumps(job, ensure_ascii=False, indent=1), encoding="utf-8")
-            os.replace(tmp, d / "job.json")
+            dst = d / "job.json"
+            for attempt in range(5):
+                try:
+                    os.replace(tmp, dst)
+                    break
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
 
     def load(self, job_id: str) -> Dict[str, Any]:
-        p = self.dir(job_id) / "job.json"
-        if not p.is_file():
-            raise KeyError(job_id)
-        return json.loads(p.read_text(encoding="utf-8"))
+        with self._lock:
+            p = self.dir(job_id) / "job.json"
+            if not p.is_file():
+                raise KeyError(job_id)
+            return json.loads(p.read_text(encoding="utf-8"))
 
     def update(self, job_id: str, **changes: Any) -> Dict[str, Any]:
         with self._lock:
@@ -330,6 +339,7 @@ class JobStore:
             "captcha_id": self.captcha_id(job["id"]) if status == "waiting_captcha" else "",
             "captcha": captcha,
             "confirm_id": str(confirm.get("id") or "") if status == "waiting_confirm" else "",
+            "confirm_captcha": bool(confirm.get("captcha")) if status == "waiting_confirm" else False,
             "progress": progress,
         }
 
@@ -551,8 +561,10 @@ class JobRunner:
         os.replace(tmp, relay / "captcha_answer.json")
         return "ok"
 
-    def submit_confirmation(self, job_id: str, answer: str, request_id: str = "") -> str:
-        """Record the customer's yes/no on the property card. Returns 'ok', 'invalid' or 'stale'."""
+    def submit_confirmation(self, job_id: str, answer: str, request_id: str = "", code: str = "") -> str:
+        """Record the customer's yes/no (and the security code typed on the card, if any).
+
+        Returns 'ok', 'invalid' or 'stale'. A blank code is allowed: the code is then asked later if needed."""
         answer = (answer or "").strip().lower()
         if answer not in ("yes", "no"):
             return "invalid"
@@ -561,9 +573,16 @@ class JobRunner:
             return "invalid"
         if request_id and request_id != req["id"]:
             return "stale"
+        clean = ""
+        if answer == "yes" and req.get("captcha") and (code or "").strip():
+            _ensure_engine_b_on_path()
+            from ec_captcha import sanitize_captcha_text  # noqa: WPS433
+            clean = sanitize_captcha_text(code)
+            if not clean:
+                return "invalid_code"
         relay = self.store.dir(job_id) / "relay"
         tmp = relay / "confirm_answer.json.tmp"
-        tmp.write_text(json.dumps({"id": req["id"], "answer": answer}), encoding="utf-8")
+        tmp.write_text(json.dumps({"id": req["id"], "answer": answer, "code": clean}), encoding="utf-8")
         os.replace(tmp, relay / "confirm_answer.json")
         return "ok"
 

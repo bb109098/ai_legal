@@ -285,6 +285,41 @@ def _count_pdf_serials(path: str) -> Optional[int]:
     return rec if isinstance(rec, int) else None
 
 
+_DEFAULT_COUNT_PDF_SERIALS = _count_pdf_serials
+
+
+def _count_pdf_entries(path: str) -> Optional[int]:
+    """REST PDF entry count matching the certificate's ``Number of Entries`` footer."""
+    if _count_pdf_serials is not _DEFAULT_COUNT_PDF_SERIALS:
+        return _count_pdf_serials(path)
+    try:
+        from ec_count_first import count_pdf_records
+        rec = count_pdf_records(path)
+    except Exception:
+        return None
+    if isinstance(rec, dict):
+        for key in ("entries", "unique", "rows"):
+            if rec.get(key) is not None:
+                return rec.get(key)
+    return rec if isinstance(rec, int) else None
+
+
+def _ledger_uses_merged_master_only(txns: List[Dict[str, Any]]) -> bool:
+    """True when ledger rows only name merged Master_*.pdf files (no individual window filenames)."""
+    seen_non_master = False
+    seen_master = False
+    for t in txns:
+        sources = [os.path.basename(s) for s in (t.get("source_pdfs") or []) if s]
+        if t.get("_source_pdf"):
+            sources.append(os.path.basename(t["_source_pdf"]))
+        for s in sources:
+            if s.startswith("Master_"):
+                seen_master = True
+            else:
+                seen_non_master = True
+    return seen_master and not seen_non_master
+
+
 def _json_count_for_window(ledger: Dict[str, Any], pdf_saved: str, date_start: str, date_end: str) -> int:
     """Ledger entries attributable to this window (by source PDF name, else by date)."""
     txns = ledger.get("transactions") or []
@@ -297,8 +332,10 @@ def _json_count_for_window(ledger: Dict[str, Any], pdf_saved: str, date_start: s
                 sources.append(os.path.basename(t["_source_pdf"]))
             if base in sources:
                 n += 1
-        if n or pdf_saved:
+        if n:
             return n
+        if not _ledger_uses_merged_master_only(txns):
+            return 0
     start, end = _parse_date(date_start), _parse_date(date_end)
     if not (start and end):
         return 0
@@ -390,12 +427,12 @@ def _collect_windows(plan: Optional[Dict[str, Any]], ledger: Dict[str, Any]) -> 
                     mapped_raw = CERTIFIED
                     pdf_count = w.get("pdf_record_count")
                     if pdf_count is None and pdf_saved and os.path.isfile(pdf_saved):
-                        pdf_count = _count_pdf_serials(pdf_saved)
+                        pdf_count = _count_pdf_entries(pdf_saved)
                 else:
                     mapped_raw = raw_w
                     pdf_count = w.get("pdf_record_count")
                     if pdf_count is None and pdf_saved and os.path.isfile(pdf_saved):
-                        pdf_count = _count_pdf_serials(pdf_saved)
+                        pdf_count = _count_pdf_entries(pdf_saved)
                 json_count = _json_count_for_window(ledger, pdf_saved, w.get("date_start") or "", w.get("date_end") or "")
                 rows.append({
                     "query_id": qid,
