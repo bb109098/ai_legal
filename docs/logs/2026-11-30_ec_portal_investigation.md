@@ -3939,3 +3939,10 @@ So `getDocument` with the official document-wise form body **does download a PDF
 - No change to Engine A `fetch_portal_document` or to the Engine B orchestrator in this pass.
 - The Cursor-ready helper patch (offline `document_wise_body` + `RestEcClient.get_document`, fixture tests, and the "do not treat this as a deed PDF" rule) is in `docs/CURSOR_REST_DOCUMENT_DOWNLOAD.md`. Full pipeline wire-up waits for an explicit go.
 
+## 46. TN Nilam one-entry calling method (4 Dec 2026, 13:15–13:26 IST)
+
+Owner (t154u / t156u) asked us to watch TN Nilam (not TNREGINET) on TN_API34_PLAY and say whether it calls TNGIS, another host, REST, or the web. Host pktmon (ports 53/80/443, 256-byte snapshot, no HTTP Toolkit, no Frida, no TLS decrypt) ran 13:15:24–13:26:20 IST. Files stay gitignored under captures/raw/.
+
+The only government host on the wire was **urbantamilnilam.tn.gov.in** (DNS 13:16:21, TLS SNI 13:16:28–13:19:51) at **164.100.134.41:443**. No TNGIS, no TNREGINET, no port 80. The app is Flutter (com.phonegap.TAMILNILAM 15.1.3). Bundled config.json lists REST-style paths under https://urbantamilnilam.tn.gov.in/mobileurbantamilnilam/… (including TSLR extract and captcha), a rural HTTP base http://tamilnilam.tn.gov.in:8080/tnilam_MobileApp_Captcha/… (not seen in this entry; port 8080 was not in the pktmon filter), and map-PDF hosts on collabland-tn.gov.in. Exact paths used in the live entry cannot be known without decryption, which was not done.
+
+Full write-up: docs/logs/2026-12-04_tn_nilam_calling_method.md.
