@@ -24,6 +24,10 @@ import pypdf
 warnings.filterwarnings('ignore')
 urllib3.disable_warnings()
 
+_EB = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "engine_b"))
+if _EB not in sys.path:
+    sys.path.insert(0, _EB)
+
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8')
 
@@ -38,6 +42,20 @@ class EngineACore:
         "&screenId=8400001&scenarioId=1&menuCode=8400008&auditUSFlag=true&UserLocaleID=en"
     )
     CAPTCHA_URL = "https://tnreginet.gov.in/portal/SimpleCaptcha"
+    # TNREGINET daily cap page. Process-wide: once seen, every later portal call is skipped
+    # (Engine A, PR lineage and Engine B), and the run is marked PORTAL_DAILY_LIMIT.
+    DAILY_LIMIT_RE = re.compile(r'Maximum\s*Limit\s*of\s*\d+\s*request', re.I)
+    DAILY_LIMIT_HIT = False
+
+    @classmethod
+    def is_daily_limit_page(cls, text) -> bool:
+        if isinstance(text, (bytes, bytearray)):
+            text = bytes(text[:200000]).decode("utf-8", errors="ignore")
+        return bool(text) and bool(cls.DAILY_LIMIT_RE.search(str(text)))
+
+    @classmethod
+    def mark_daily_limit(cls) -> None:
+        cls.DAILY_LIMIT_HIT = True
 
     @classmethod
     def create_session(cls) -> Tuple[requests.Session, str]:
@@ -56,7 +74,16 @@ class EngineACore:
 
     @classmethod
     def solve_captcha(cls, session: requests.Session, csrf: str, max_attempts: int = 10, log_callback=None) -> Optional[str]:
-        """Solves SimpleCaptcha using local RapidOCR and verifies with actionVal=checkCaptcha."""
+        """Solve the official captcha via the shared auto/ocr/manual loop.
+
+        Tests may patch this method. The RapidOCR implementation remains the
+        ImportError fallback and the single-shot OCR function inside the loop.
+        """
+        try:
+            from ec_captcha import solve_and_verify_session_captcha
+            return solve_and_verify_session_captcha(session, csrf, log_callback=log_callback)
+        except ImportError:
+            pass
         try:
             from rapidocr_onnxruntime import RapidOCR
             import cv2
@@ -96,7 +123,7 @@ class EngineACore:
                             )
                             c_res = session.post(check_url, data={'_csrf': csrf}, verify=False, timeout=8)
                             if '#true' in c_res.text:
-                                if log_callback: log_callback(f"[+] Captcha verified successfully: '{c}' (Attempt {attempt})")
+                                if log_callback: log_callback(f"[+] Captcha verified successfully (Attempt {attempt})")
                                 return c
             except Exception as e:
                 if log_callback: log_callback(f"[-] Captcha error: {e}")
@@ -141,6 +168,12 @@ class EngineACore:
             if log_callback: log_callback(msg)
             print(msg)
 
+        if cls.DAILY_LIMIT_HIT:
+            _log(f"[!] PORTAL_DAILY_LIMIT already reached in this run; not querying Doc {doc_no}/{year}.")
+            result["error"] = "PORTAL_DAILY_LIMIT"
+            result["daily_limit"] = True
+            return result
+
         _log(f"[*] Initializing TNREGINET session for Doc {doc_no}/{year} at SRO '{sro_name}' ({sro_id})...")
 
         try:
@@ -152,8 +185,8 @@ class EngineACore:
 
             captcha_code = cls.solve_captcha(session, csrf, log_callback=_log)
             if not captcha_code:
-                _log("[-] Captcha solving failed after maximum attempts.")
-                result["error"] = "CAPTCHA_SOLVE_FAILED"
+                _log("[-] CAPTCHA_UNSOLVED: official image was not accepted after OCR and/or a typed prompt.")
+                result["error"] = "CAPTCHA_UNSOLVED"
                 return result
 
             payload = {
@@ -200,6 +233,19 @@ class EngineACore:
             _log(f"[*] Submitting searchDocPropertyDtls (Book {book_no})...")
             post_resp = session.post(cls.BASE_URL, data=payload, verify=False, timeout=30)
             raw_html = post_resp.text
+            if cls.is_daily_limit_page(raw_html):
+                cls.mark_daily_limit()
+                if run_folder:
+                    os.makedirs(run_folder, exist_ok=True)
+                    raw_path = os.path.join(run_folder, "00_TNREGINET_Direct_Doc_Search_Result.html")
+                    with open(raw_path, "w", encoding="utf-8") as f:
+                        f.write(raw_html)
+                    result["raw_html_saved"] = raw_path
+                _log("[!] PORTAL_DAILY_LIMIT: TNREGINET returned 'Maximum Limit of 100 request'. "
+                     "This is NOT a zero-record result; stopping portal calls for this run.")
+                result["error"] = "PORTAL_DAILY_LIMIT"
+                result["daily_limit"] = True
+                return result
 
             # Check if records were found
             soup = BeautifulSoup(raw_html, 'html.parser')
@@ -212,6 +258,12 @@ class EngineACore:
                 payload['sub_book_no'] = '4'
                 payload['cmb_doc_type'] = '4'
                 post_resp_b4 = session.post(cls.BASE_URL, data=payload, verify=False, timeout=25)
+                if cls.is_daily_limit_page(post_resp_b4.text):
+                    cls.mark_daily_limit()
+                    _log("[!] PORTAL_DAILY_LIMIT on Book 4 fallback; not a zero-record result.")
+                    result["error"] = "PORTAL_DAILY_LIMIT"
+                    result["daily_limit"] = True
+                    return result
                 soup_b4 = BeautifulSoup(post_resp_b4.text, 'html.parser')
                 tables_b4 = soup_b4.find_all('table')
                 if tables_b4 and len(tables_b4[0].find_all('tr')) > 1:
@@ -335,25 +387,79 @@ class EngineACore:
                 timeout=30
             )
 
+            from ec_print_download import (
+                PORTAL_ERROR_AT_GENERATE, PORTAL_ERROR_AT_DOWNLOAD,
+                build_download_url, classify_step1_html, is_acknowledgement_html,
+                is_portal_error_html, parse_download_link,
+                save_download_href_pattern, save_sanitized_html, step1_debug_paths,
+            )
+            step_html = dl_resp.text or ""
+            debug_root = os.path.join(run_folder, "_debug", "deed") if run_folder else ""
+            debug_paths = step1_debug_paths(os.path.join(debug_root, "deed.pdf") if debug_root else "", "", 1)
+            if debug_paths.get("html"):
+                save_sanitized_html(debug_paths["html"], step_html)
+
             pdf_bytes = None
             if dl_resp.content.startswith(b'%PDF'):
                 pdf_bytes = dl_resp.content
             else:
-                m = re.search(r'href=[\'"]([^\'"]*actionVal=dwnLoadPdf[^\'"]*)[\'"]', dl_resp.text)
-                if m:
-                    pdf_rel = m.group(1).replace('&amp;', '&')
-                    pdf_full_url = f"https://tnreginet.gov.in/portal/{pdf_rel}"
-                    _log(f"[*] Downloading official government EC PDF binary from portal...")
-                    pdf_resp = session.get(pdf_full_url, verify=False, timeout=30)
+                kind = classify_step1_html(step_html)
+                link = parse_download_link(step_html)
+                pdf_full_url = ""
+                if link and link.get("href"):
+                    pdf_full_url = build_download_url(link["href"], cls.BASE_URL)
+                    if debug_paths.get("href"):
+                        save_download_href_pattern(debug_paths["href"], link, pdf_full_url)
+                if kind == PORTAL_ERROR_AT_GENERATE:
+                    _log("[-] Portal error at deed/PDF generate; not following a download link.")
+                elif is_acknowledgement_html(step_html):
+                    _log("[+] Acknowledgement received from TNREGINET: official PDF ready.")
+                    if pdf_full_url:
+                        _log("[*] Downloading official government document PDF binary from portal...")
+                        if (link or {}).get("method", "GET").upper() == "POST":
+                            pdf_resp = session.post(pdf_full_url, verify=False, timeout=30)
+                        else:
+                            pdf_resp = session.get(pdf_full_url, verify=False, timeout=30)
+                        if pdf_resp.content.startswith(b'%PDF'):
+                            pdf_bytes = pdf_resp.content
+                        else:
+                            body = (pdf_resp.content or b"").decode("utf-8", errors="ignore")
+                            if is_portal_error_html(body):
+                                _log("[-] Portal error at deed/PDF download (PORTAL_ERROR_AT_DOWNLOAD).")
+                            else:
+                                _log("[-] Government portal did not return a valid PDF binary after the acknowledgement link.")
+                elif pdf_full_url:
+                    _log("[i] Print response has a dwnLoadPdf link but not the official acknowledgement phrase; following the link.")
+                    if (link or {}).get("method", "GET").upper() == "POST":
+                        pdf_resp = session.post(pdf_full_url, verify=False, timeout=30)
+                    else:
+                        pdf_resp = session.get(pdf_full_url, verify=False, timeout=30)
                     if pdf_resp.content.startswith(b'%PDF'):
                         pdf_bytes = pdf_resp.content
+                    else:
+                        body = (pdf_resp.content or b"").decode("utf-8", errors="ignore")
+                        if is_portal_error_html(body):
+                            _log("[-] Portal error at deed/PDF download (PORTAL_ERROR_AT_DOWNLOAD).")
+                else:
+                    _log("[-] Government portal did not return a valid PDF binary.")
 
             if pdf_bytes:
                 os.makedirs(run_folder, exist_ok=True)
-                pdf_save_path = os.path.join(run_folder, "official_encumbrance_certificate.pdf")
+                # Never name a deed "official_encumbrance_certificate.pdf" — that label is reserved
+                # for a certified survey EC and confused every run folder (the 1579 deed was saved
+                # under that name five times).
+                doc_no = str(f_inputs.get("documentNo") or f_inputs.get("docNo") or "").strip()
+                year = str(f_inputs.get("year") or f_inputs.get("documentYear") or "").strip()
+                folder = os.path.basename(run_folder.rstrip("\\/"))
+                import re as _re
+                m = _re.search(r"Doc_(\d+)_(\d{4})", folder) or _re.search(r"(\d{1,7})[_/-](\d{4})", folder)
+                if not (doc_no and year) and m:
+                    doc_no, year = m.group(1), m.group(2)
+                name = f"Deed_{doc_no}_{year}.pdf" if doc_no and year else "deed.pdf"
+                pdf_save_path = os.path.join(run_folder, name)
                 with open(pdf_save_path, "wb") as f:
                     f.write(pdf_bytes)
-                _log(f"[+] Official Government EC PDF downloaded successfully: {pdf_save_path} ({len(pdf_bytes)} bytes)")
+                _log(f"[+] Deed PDF downloaded successfully: {pdf_save_path} ({len(pdf_bytes)} bytes)")
                 return pdf_save_path
             else:
                 _log("[-] Government portal did not return a valid PDF binary.")

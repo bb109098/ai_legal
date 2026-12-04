@@ -1,0 +1,65 @@
+{
+  "wp": "WP-5",
+  "run_ist": "2026-12-02 21:01–21:02 IST",
+  "approval": "t144u: combined surveyWise, both villages, one payload, no MailEC",
+  "output_folder": "D:\\\\ai_legal_clean\\\\output\\\\rest_wp5_1579_2021_20261202",
+  "output_folder_note": "Official PDFs live only in that folder (output/ is gitignored). They are not committed (personal title records).",
+  "request": {
+    "endpoint": "ECViewRest/surveyWise",
+    "shape": "combined",
+    "sroId": "20445",
+    "regSroName": "Trichy Joint 1",
+    "villages": [
+      "Ward -AG (K.Abishekapuram)",
+      "K-Abishekapuram"
+    ],
+    "surveys": [
+      [
+        "173",
+        "2"
+      ],
+      [
+        "173",
+        "2H"
+      ]
+    ],
+    "beans": 4,
+    "date_start": "01-Jan-1975",
+    "date_end": "01-Dec-2026",
+    "mail_ec_called": false
+  },
+  "new_outcome_empty_200": {
+    "description": "HTTP 200, Content-Type application/json;char=utf-8; charset=UTF-8, 0-byte body. Seen twice on the full-period combined query (21:01:13 and 21:02:29 IST). Not a JSON 1000002. Date-split of the same 4-bean body then returned PDFs, so this empty 200 is the full-period size overflow (MailEC was not used and must not be used)."
+  },
+  "windows": [
+    {
+      "date_start": "01-Jan-1975",
+      "date_end": "16-Dec-2000",
+      "kind": "pdf",
+      "footer_count": 83,
+      "pages": 40,
+      "file": "slice_01Jan1975_to_16Dec2000.pdf",
+      "village_crosscheck": "PASS",
+      "header_villages": "Ward -AG (K.Abishekapuram),K-Abishekapuram",
+      "header_surveys": "173/2,173/2H",
+      "date_window_honoured": true
+    },
+    {
+      "date_start": "17-Dec-2000",
+      "date_end": "01-Dec-2026",
+      "kind": "pdf",
+      "footer_count": 120,
+      "pages": 60,
+      "file": "slice_17Dec2000_to_01Dec2026.pdf",
+      "village_crosscheck": "PASS",
+      "header_villages": "Ward -AG (K.Abishekapuram),K-Abishekapuram",
+      "header_surveys": "173/2,173/2H",
+      "date_window_honoured": true,
+      "includes_1579_2021": true
+    }
+  ],
+  "merged_footer_sum": 203,
+  "website_union_count_206_note": "Website count-first for a similar union was 206 (as-on 02-Dec-2026, and the website envelope also listed a K.Abishekapuram spelling that is not a REST dropdown label). This REST run ended yesterday (01-Dec-2026) and used the two official labels only. 83+120=203. Not treated as a silent village drop: both PDFs list both villages in the header.",
+  "combined_payload_accepted": "Yes, once date-sliced. The mixed-village array is valid. The full-period call failed only on size (empty 200), not on payload shape.",
+  "mail_ec": "not called; permanently out of the product path"
+}

@@ -1,0 +1,6 @@
+pytest>=7.0
+
+# Optional: browser fetch mode on the PC (not required for unit tests).
+# playwright
+# After install: playwright install chromium
+

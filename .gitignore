@@ -16,6 +16,8 @@ ENV/
 .deed_cache/
 .ocr_cache/
 .tngis_cache/
+.ec_window_cache/
+.portal_cache/
 *.zip
 *.tar.gz
 
@@ -35,3 +37,42 @@ tests_and_sample_inputs/
 Thumbs.db
 Desktop.ini
 *.log
+
+# Manual HAR captures (may contain cookies / CSRF / captcha). Never commit raw files.
+_capture/*.har
+_capture/raw/
+_capture/**/*.har
+!_capture/README.md
+
+# Device-local SRO office-history cache (merged across runs; not a source of truth to commit)
+data/sro_history.json
+
+# Device-local captcha attempt stats (timings/outcomes, never captcha text) and opt-in labelled samples.
+data/captcha_stats.jsonl
+data/captcha_samples/
+
+# Local cleaned captcha debug images (AI_LEGAL_CAPTCHA_DEBUG=1). Never commit.
+data/captcha_debug/
+
+# Mobile-app HTTP Toolkit HAR captures (device IDs, tokens, OTPs).
+# Never commit raw or sanitized HAR files; only captures/README.md.
+captures/*.har
+captures/raw/
+captures/sanitized/
+captures/**/*.har
+!captures/README.md
+
+# Official app APK pull and decompile output (static analysis only). Never commit.
+captures/app_apk/
+captures/**/*.apk
+captures/**/*.dex
+
+# Local pip cache used when installing a D-drive venv. Never commit.
+.pip-cache/
+
+# Per-install official-app REST deviceUUID (not a login token). Never commit.
+data/rest_device_uuid
+data/rest_device_uuid.txt
+
+# Local pytest install used with system site-packages. Never commit.
+.pytest-libs/

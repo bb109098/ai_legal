@@ -1,0 +1,12 @@
+{
+  "source": "REST ECViewRest/loadVillage for sroId 20445, dry run 2 Dec 2026. Public dropdown labels/ids only.",
+  "sro_id": "20445",
+  "used_in_1579_chain": {
+    "K-Abishekapuram": "17908",
+    "Ward -AG (K.Abishekapuram)": "700545855"
+  },
+  "present_on_dropdown_but_not_in_chain_do_not_search": {
+    "WARD - AA (K.Abishekapuram)": "700546049",
+    "WARD -AK (K.Abhishekapuram)": "700546109"
+  }
+}

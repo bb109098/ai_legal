@@ -36,6 +36,41 @@ class ECDateSplitter:
         return dt.strftime(cls.DATE_FORMAT)
 
     @classmethod
+    def split_proportional(
+        cls,
+        start_date_str: str,
+        end_date_str: str,
+        count: int,
+        target: int = 160,
+    ) -> List[Tuple[str, str]]:
+        """Split [start, end] into k = ceil(count/target) date-proportional pieces.
+
+        Pieces are contiguous and cover every day. k is at least 2 (the caller
+        only splits when count is already over the overflow threshold). A piece
+        that still overflows is split again by the runner.
+        """
+        import math
+        dt_start = cls.parse_date(start_date_str)
+        dt_end = cls.parse_date(end_date_str)
+        if dt_start >= dt_end:
+            raise ValueError(f"Start date {start_date_str} must be strictly before end date {end_date_str}")
+        total_days = (dt_end - dt_start).days + 1
+        k = max(2, int(math.ceil(max(int(count), 1) / max(int(target), 1))))
+        k = min(k, total_days)  # can't have more pieces than days
+        if k <= 1:
+            return [(cls.format_date(dt_start), cls.format_date(dt_end))]
+        pieces: List[Tuple[str, str]] = []
+        # Allocate days as evenly as possible (first leftover days get +1).
+        base, rem = divmod(total_days, k)
+        cursor = dt_start
+        for i in range(k):
+            span = base + (1 if i < rem else 0)
+            piece_end = cursor + timedelta(days=span - 1)
+            pieces.append((cls.format_date(cursor), cls.format_date(piece_end)))
+            cursor = piece_end + timedelta(days=1)
+        return pieces
+
+    @classmethod
     def split_interval(cls, start_date_str: str, end_date_str: str) -> Tuple[Tuple[str, str], Tuple[str, str]]:
         """
         Splits a date interval into two contiguous, non-overlapping halves.

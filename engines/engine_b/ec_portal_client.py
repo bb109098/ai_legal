@@ -16,7 +16,13 @@ import re
 import json
 import time
 from datetime import datetime
+from ec_constants import (
+    overflow_threshold, print_backoffs, PRINT_MAX_ATTEMPTS as CONST_PRINT_MAX,
+    PRINT_TEMPLATE_ID,
+)
+from ec_print_payload import build_print_payload, build_print_url, print_ajax_headers, app_trans_id_is_usable
 from typing import Dict, List, Any, Optional, Tuple
+from urllib.parse import urlencode, quote
 import requests
 import urllib3
 from bs4 import BeautifulSoup
@@ -26,6 +32,11 @@ urllib3.disable_warnings()
 
 from engine_a_core import EngineACore
 from ec_date_splitter import ECDateSplitter
+from sro_availability import parse_sro_availability, persist_sro_periods  # noqa: E402
+
+
+class PortalDailyLimitError(RuntimeError):
+    """TNREGINET returned its daily request-cap page. Never a zero-record result; stop all portal calls."""
 
 
 class ECPortalClient:
@@ -40,6 +51,43 @@ class ECPortalClient:
 
     HIERARCHY_FILE = os.path.join(os.path.dirname(__file__), "sro_hierarchy.json")
 
+
+    # Per-cookie-jar search counter. A Phase 2 window may be the first (and only)
+    # search posted on a session; getVillageDetails is a prelude, not a search.
+    SESSION_SEARCH_ATTR = "_ai_legal_ec_search_count"
+
+    @classmethod
+    def session_search_count(cls, session) -> int:
+        try:
+            return int(getattr(session, cls.SESSION_SEARCH_ATTR, 0) or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    @classmethod
+    def mark_session_search(cls, session) -> int:
+        n = cls.session_search_count(session) + 1
+        try:
+            setattr(session, cls.SESSION_SEARCH_ATTR, n)
+        except Exception:
+            pass
+        return n
+
+    @classmethod
+    def session_already_searched_result(cls) -> dict:
+        return {
+            "success": False,
+            "overflow": False,
+            "split_needed": False,
+            "nil": False,
+            "transient": False,
+            "error": "SESSION_ALREADY_SEARCHED: a window search was refused because this session already had a search",
+            "pdf_saved": None,
+            "records": [],
+            "pdf_status": "SESSION_ALREADY_SEARCHED",
+            "portal_record_count": None,
+            "count_field_present": False,
+        }
+
     @classmethod
     def create_session(cls) -> requests.Session:
         """Creates a requests session configured with standard browser headers."""
@@ -52,8 +100,24 @@ class ECPortalClient:
         })
         return s
 
+    @staticmethod
+    def session_fingerprint(session) -> Dict[str, Any]:
+        """Cookie-NAME-only freshness trace (never values). `jsid_hash` is a short one-way hash of
+        JSESSIONID so two sessions can be compared without recording the cookie itself."""
+        import hashlib
+        names, jsid = [], None
+        try:
+            for c in session.cookies:
+                names.append(str(c.name))
+                if str(c.name).upper() == "JSESSIONID":
+                    jsid = hashlib.sha256(("fp:" + str(c.value)).encode("utf-8")).hexdigest()[:8]
+        except Exception:
+            pass
+        return {"n_cookies": len(names), "cookie_names": sorted(names), "jsid_hash": jsid,
+                "session_obj_id": id(session) & 0xFFFFFF}
+
     @classmethod
-    def init_ec_session(cls, session: requests.Session, log_callback=None, max_attempts: int = 3) -> Dict[str, Any]:
+    def init_ec_session(cls, session: requests.Session, log_callback=None, max_attempts: int = 3, captcha_solver=None, ledger=None) -> Dict[str, Any]:
         """Initializes the EC Search page, extracts tokens, and solves the captcha with network retry."""
         def log(m):
             if log_callback: log_callback(m)
@@ -64,7 +128,9 @@ class ECPortalClient:
             try:
                 log(f"[*] Initializing live TNREGINET EC Search session (attempt {attempt}/{max_attempts})...")
                 resp = session.get(cls.EC_SEARCH_URL, verify=False, timeout=30)
-                
+                if cls.is_daily_limit_page(getattr(resp, "text", "")):
+                    raise PortalDailyLimitError("PORTAL_DAILY_LIMIT: 'Maximum Limit of 100 request' on EC search page")
+
                 soup = BeautifulSoup(resp.text, 'html.parser')
                 auth_token_el = soup.find('input', {'name': 'authToken'}) or soup.find('input', {'id': 'authToken'})
                 auth_token = auth_token_el.get('value', '') if auth_token_el else ''
@@ -72,7 +138,7 @@ class ECPortalClient:
                 csrf_m = re.search(r"var\s+csrf\s*=\s*['\"]([a-f0-9\-]+)['\"]", resp.text)
                 csrf_token = csrf_m.group(1) if csrf_m else ''
 
-                log(f"[+] Session established (CSRF={csrf_token[:8]}..., AuthToken={auth_token[:8]}...)")
+                log("[+] Session established (tokens held in this process only).")
 
                 # Harvest full base form fields from EncumbranceCertificateForm
                 base_form_fields = []
@@ -88,10 +154,13 @@ class ECPortalClient:
                             val = opt.get('value', '') if opt else ''
                         base_form_fields.append((name, val))
 
-                # Solve captcha
-                captcha_code = EngineACore.solve_captcha(session, csrf_token, max_attempts=12, log_callback=log_callback)
+                # Device-side captcha: official image, user types the code (cookie jar stays here).
+                captcha_code = cls._solve_session_captcha(
+                    session, csrf_token, log_callback=log_callback,
+                    captcha_solver=captcha_solver, ledger=ledger,
+                )
                 if not captcha_code:
-                    raise RuntimeError("Failed to resolve live TNREGINET captcha after multiple attempts.")
+                    raise RuntimeError("CAPTCHA_UNSOLVED: Failed to resolve live TNREGINET captcha after multiple attempts.")
 
                 return {
                     "csrf_token": csrf_token,
@@ -99,6 +168,8 @@ class ECPortalClient:
                     "captcha_code": captcha_code,
                     "base_form_fields": base_form_fields
                 }
+            except PortalDailyLimitError:
+                raise
             except (ConnectionResetError, requests.exceptions.RequestException, Exception) as e:
                 last_err = e
                 log(f"      [!] Session init error (attempt {attempt}/{max_attempts}): {e}")
@@ -108,6 +179,23 @@ class ECPortalClient:
                     time.sleep(backoff)
                 else:
                     raise RuntimeError(f"Failed to initialize live TNREGINET EC session after {max_attempts} attempts: {last_err}")
+
+
+    @classmethod
+    def _solve_session_captcha(cls, session, csrf_token: str, log_callback=None, captcha_solver=None, ledger=None):
+        """OCR then typed prompt (mode auto), or ocr/manual only. Never log the code."""
+        def log(m):
+            if log_callback:
+                log_callback(m)
+            else:
+                print(m)
+
+        from ec_captcha import solve_and_verify_session_captcha
+        led = ledger if ledger is not None else getattr(cls, "_active_ledger", None)
+        return solve_and_verify_session_captcha(
+            session, csrf_token, log_callback=log,
+            captcha_solver=captcha_solver, ledger=led,
+        )
 
     # SRO City Aliases and Tamil Transliteration Mapping (Tier 1)
     SRO_ALIASES = {
@@ -546,6 +634,377 @@ class ECPortalClient:
             "total_options_available": len(all_portal_options)
         }
 
+    # Portal "busy" pages that are delivered as a (valid-looking) PDF instead of a certificate.
+    # Certificate print/download retries for transient portal errors ("Please try after sometime").
+    PRINT_MAX_ATTEMPTS = CONST_PRINT_MAX
+    TRANSIENT_BACKOFF_S = print_backoffs() or (0,)
+    EC_TRANSIENT_HTML_RE = re.compile(r'(?:Please\s*try\s*after\s*some\s*time|try\s*again\s*later)', re.I)
+    EC_ERROR_PAGE_RE = re.compile(r'(?:Please\s*try\s*after\s*some\s*time|HTML_CONTENT|try\s*again\s*later)', re.I)
+    EC_ERROR_COUNT_RE = re.compile(r'No\.?\s*Of\s*Records\s*:+\s*([0-9]+)', re.I)
+    EC_CERT_MARKER_RE = re.compile(r'(?:Encumbrance|வில்லங்க|Number\s*of\s*Entries|Document\s*No)', re.I)
+    # TNREGINET daily cap page ("Maximum Limit of 100 request for 1 day has been exceeded").
+    # It is NOT a zero-record answer: every portal call must stop and the run is PORTAL_DAILY_LIMIT.
+    DAILY_LIMIT_RE = re.compile(r'Maximum\s*Limit\s*of\s*\d+\s*request', re.I)
+    # Visible #incCaptcha text only. Do NOT run this against raw HTML: the page JS always
+    # contains the string "Please Enter Valid Captcha" as client-side validation source.
+    CAPTCHA_FAIL_RE = re.compile(r'(?:please\s*enter\s*valid\s*captcha|invalid\s*captcha|captcha\s*expired|captcha\s*mismatch|wrong\s*captcha)', re.I)
+    COUNT_VALUE_RE = re.compile(
+        r'name=["\']countNoRecords["\'][^>]*value=["\'](\d+)["\']'
+        r'|value=["\'](\d+)["\'][^>]*name=["\']countNoRecords["\']', re.I)
+    DEFAULT_MAX_RECORDS = overflow_threshold()  # 190
+
+    @staticmethod
+    def visible_captcha_error(html: str) -> Optional[str]:
+        """Return the visible #incCaptcha text if the server filled it; ignore the JS source string."""
+        soup = BeautifulSoup(html or "", "html.parser")
+        el = soup.find(id="incCaptcha")
+        if not el:
+            return None
+        text = re.sub(r"\s+", " ", el.get_text(" ", strip=True)).strip()
+        return text or None
+
+    @classmethod
+    def echoed_search_surveys(cls, html: str):
+        """Survey rows the portal echoed in #multiAddSurveyReadOnly after a search ran.
+
+        Official result pages and genuine nil pages both populate this table with the
+        surveys that were submitted. The pre-search / bounced blank form does not
+        (it may have an empty #multiAddSurvey editor table, which is ignored here).
+        """
+        soup = BeautifulSoup(html or "", "html.parser")
+        table = soup.find("table", id="multiAddSurveyReadOnly")
+        if not table:
+            return []
+        rows = []
+        for tr in table.find_all("tr"):
+            cols = [c.get_text(" ", strip=True) for c in tr.find_all(["th", "td"])]
+            if not cols:
+                continue
+            if any(re.search(r"survey\s*no", c, re.I) for c in cols):
+                continue
+            if cols[0]:
+                rows.append([cols[0], cols[1] if len(cols) > 1 else ""])
+        return rows
+
+    @classmethod
+    def nil_search_evidence(cls, html: str) -> dict:
+        """Structured evidence used to tell a verified nil from a failed search."""
+        soup = BeautifulSoup(html or "", "html.parser")
+        m = cls.COUNT_VALUE_RE.search(html or "")
+        rec_count = int(m.group(1) or m.group(2)) if m else None
+        doc = soup.find("table", id="DocPropertyDesc")
+        data_rows = 0
+        if doc:
+            data_rows = max(0, len(doc.find_all("tr")) - 1)
+        surveys = cls.echoed_search_surveys(html)
+        captcha = cls.visible_captcha_error(html or "")
+        daily = cls.is_daily_limit_page(html or "")
+        return {
+            "count_field_present": rec_count is not None,
+            "portal_record_count": rec_count,
+            "has_results_table": bool(doc) and data_rows > 0,
+            "doc_property_desc_present": bool(doc),
+            "doc_data_rows": data_rows,
+            "surveys_echoed": surveys,
+            "visible_captcha": bool(captcha),
+            "daily_limit": bool(daily),
+        }
+
+    @classmethod
+    def is_verified_nil_search_response(cls, html: str) -> bool:
+        """True when the portal executed the search and reported zero records.
+
+        Required evidence (all of):
+        - countNoRecords is present and equals 0 (a missing count is never a nil)
+        - no DocPropertyDesc data rows (a header-only table is still a nil)
+        - no visible #incCaptcha error
+        - not a daily-limit page
+        - and either the submitted surveys were echoed in #multiAddSurveyReadOnly,
+          or a DocPropertyDesc table is present (header-only empty table).
+
+        Confirmed 30 Nov 2026: a live search of 173/2H in K-Abishekapuram for
+        30-Jul-2019 to 20-May-2020 returned count 0, no DocPropertyDesc, and
+        multiAddSurveyReadOnly listing 173/2H. The user checked the same query
+        manually and found no registered documents. The 13 Nov HTML count of 98
+        was a different query (8396 MASTER, surveys 71/2+94/1+95/1, village
+        WARD -AJ / Piratiyur East, same dates).
+        """
+        ev = cls.nil_search_evidence(html)
+        if not ev["count_field_present"] or ev["portal_record_count"] != 0:
+            return False
+        if ev["has_results_table"]:
+            return False
+        if ev["visible_captcha"] or ev["daily_limit"]:
+            return False
+        return bool(ev["surveys_echoed"]) or ev["doc_property_desc_present"]
+
+    @classmethod
+    def is_unrendered_search_response(cls, html: str) -> bool:
+        """True when searchDocYearWise bounced back the blank EC form.
+
+        Official result pages and genuine nil pages both leave sroName/dates/survey
+        inputs empty, so blank form fields are not a failure signal. They differ
+        as follows:
+
+        - A real result page has a DocPropertyDesc table and a non-zero
+          countNoRecords (pagebanner may still say "No items found.").
+        - A genuine nil has countNoRecords present and equal to 0, no result
+          rows, and the portal echoes the submitted surveys in
+          #multiAddSurveyReadOnly (or returns a header-only DocPropertyDesc).
+        - A bounced / unrendered form has the default count 0 or a missing
+          count, no results table, and no echoed surveys. That is never a nil.
+        """
+        if cls.is_verified_nil_search_response(html):
+            return False
+        soup = BeautifulSoup(html or "", "html.parser")
+        if soup.find("table", id="DocPropertyDesc"):
+            return False
+        m = cls.COUNT_VALUE_RE.search(html or "")
+        rec_count = int(m.group(1) or m.group(2)) if m else None
+        if rec_count not in (None, 0):
+            return False
+        # No results table, count missing or 0, and no echoed surveys: the POST did not execute.
+        return True
+
+    @classmethod
+    def unrendered_search_result(cls) -> Dict[str, Any]:
+        return {
+            "success": False,
+            "overflow": False,
+            "split_needed": False,
+            "nil": False,
+            "transient": False,
+            "unrendered": True,
+            "session_rejected": False,
+            "session_suspect": True,
+            "error": "UNRENDERED_SEARCH: search POST returned a blank form, not a result page",
+            "pdf_saved": None,
+            "records": [],
+            "pdf_status": "UNRENDERED_SEARCH",
+            "portal_record_count": None,
+            "count_field_present": False,
+        }
+
+    @classmethod
+    def build_ec_search_url(cls, csrf_token: str, payload: List[Tuple[str, str]], is_ward_block: bool = False) -> str:
+        """Build the search URL the way the portal JS does.
+
+        searchDocDtlsYearWise() appends the serialized form to the query string and
+        calls updateContainer(url, "", 'searchComponentSection') — an empty body.
+        A 30 Nov 2026 validation search using this method on a known-positive
+        window (8396 MASTER, 71/2+94/1+95/1, WARD -AJ, 30-Jul-2019 to 20-May-2020)
+        returned countNoRecords=98 and a DocPropertyDesc table.
+        """
+        if is_ward_block:
+            url = (
+                f"{cls.BASE_URL}?requestType=ApplicationRH&actionVal=searchWardBlockDetails"
+                f"&screenId=8400001&divId=searchComponentSection&isWardBlockWise=true"
+                f"&_csrf={csrf_token}"
+            )
+        else:
+            url = (
+                f"{cls.BASE_URL}?requestType=ApplicationRH&actionVal=searchDocYearWise"
+                f"&screenId=8400001&divId=searchComponentSection&isPlotFlatWise=false"
+                f"&_csrf={csrf_token}"
+            )
+        pairs = [(k, "" if v is None else str(v)) for k, v in (payload or [])]
+        qs = urlencode(pairs, doseq=True, encoding="utf-8")
+        return url + (("&" + qs) if qs else "")
+
+    EC_SEARCH_HEADERS = {
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "X-Requested-With": "XMLHttpRequest",
+    }
+
+    @classmethod
+    def post_ec_search(cls, session, csrf_token: str, payload: List[Tuple[str, str]],
+                       is_ward_block: bool = False, timeout: int = 45):
+        """POST a search the way the official page does: fields on the query string, empty body."""
+        headers = dict(cls.EC_SEARCH_HEADERS)
+        headers["Referer"] = cls.EC_SEARCH_URL
+        url = cls.build_ec_search_url(csrf_token, payload, is_ward_block=is_ward_block)
+        return session.post(url, data=b"", headers=headers, verify=False, timeout=timeout)
+
+    @classmethod
+    def build_get_village_details_url(
+        cls,
+        csrf_token: str,
+        sro_id: str,
+        village_ids: List[str],
+        start_date: str,
+        end_date: str,
+        is_revenue_village: bool = False,
+    ) -> str:
+        """URL for the official getVillageDetails prelude (params on the query string).
+
+        searchDocDtlsYearWise() does `await getVillageDetails()` before the search POST.
+        For registration (non-revenue) villages the JS leaves surveyNumber and
+        subDivisionNumber at 0 and sends unique village ids as villageList (Array.toString).
+        """
+        unique: List[str] = []
+        for v in village_ids or []:
+            s = str(v or "").strip()
+            if s and s not in unique:
+                unique.append(s)
+        # Keep comma/colon/hyphen unescaped to match the official JS string concat.
+        def q(val: str) -> str:
+            return quote(str(val), safe=",:-")
+
+        return (
+            f"{cls.BASE_URL}?requestType=ApplicationRH&actionVal=getVillageDetails"
+            f"&screenId=8400001&villageList={q(','.join(unique))}"
+            f"&sroId={q(sro_id or '0')}"
+            f"&usrStartDt={q(start_date or '')}&usrEndDt={q(end_date or '')}"
+            f"&isRevenueVillage={str(bool(is_revenue_village)).lower()}"
+            f"&surveyNumber=0&subDivisionNumber=0"
+            f"&_csrf={csrf_token}"
+        )
+
+    @classmethod
+    def parse_village_details_response(cls, text: str) -> Dict[str, Any]:
+        """Mirror getReadyStateHandlerVillageDetails. Never treat a rejection as nil.
+
+        No `<#>` payload (or an empty second segment) => allowed, validVillage=1.
+        A non-empty payload allows the search only when it contains
+        'Data Availability Period for Village' (validVillage=2).
+        """
+        if cls.is_daily_limit_page(text or ""):
+            return {"allowed": False, "daily_limit": True, "valid_village": None, "message": ""}
+        parts = (text or "").split("<#>")
+        mid = parts[1] if len(parts) > 1 else ""
+        data = "".join(parts)
+        if mid is not None and str(mid).strip():
+            allowed = "Data Availability Period for Village" in data
+            periods = parse_sro_availability(data)
+            out = {
+                "allowed": allowed,
+                "daily_limit": False,
+                "valid_village": "2",
+                "message": re.sub(r"\s+", " ", data)[:300],
+            }
+            if periods.get("periods") or periods.get("search_period"):
+                out["sro_periods"] = periods
+            return out
+        return {"allowed": True, "daily_limit": False, "valid_village": "1", "message": "", "sro_periods": {}}
+
+    @classmethod
+    def village_details_rejected_result(cls, message: str = "") -> Dict[str, Any]:
+        return {
+            "success": False,
+            "overflow": False,
+            "split_needed": False,
+            "nil": False,
+            "transient": False,
+            "unrendered": False,
+            "error": "VILLAGE_DETAILS_REJECTED: getVillageDetails did not allow the search",
+            "pdf_saved": None,
+            "records": [],
+            "pdf_status": "VILLAGE_DETAILS_REJECTED",
+            "portal_record_count": None,
+            "count_field_present": False,
+            "village_details_message": message or "",
+        }
+
+    @classmethod
+    def post_get_village_details(
+        cls,
+        session,
+        csrf_token: str,
+        sro_id: str,
+        village_ids: List[str],
+        start_date: str,
+        end_date: str,
+        is_revenue_village: bool = False,
+        timeout: int = 20,
+    ):
+        """POST getVillageDetails the way the official XHR does: query string, empty body."""
+        headers = {
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": cls.EC_SEARCH_URL,
+        }
+        url = cls.build_get_village_details_url(
+            csrf_token, sro_id, village_ids, start_date, end_date, is_revenue_village
+        )
+        return session.post(url, data=b"", headers=headers, verify=False, timeout=timeout)
+
+    @classmethod
+    def is_daily_limit_page(cls, text: Any) -> bool:
+        if isinstance(text, (bytes, bytearray)):
+            text = bytes(text[:200000]).decode("utf-8", errors="ignore")
+        return bool(text) and bool(cls.DAILY_LIMIT_RE.search(str(text)))
+
+    @classmethod
+    def daily_limit_result(cls, where: str) -> Dict[str, Any]:
+        return {"success": False, "overflow": False, "split_needed": False, "nil": False,
+                "daily_limit": True, "transient": False, "pdf_saved": None, "records": [],
+                "pdf_status": "PORTAL_DAILY_LIMIT", "portal_record_count": None, "count_field_present": False,
+                "error": f"PORTAL_DAILY_LIMIT: 'Maximum Limit of 100 request' page at {where}"}
+
+    @classmethod
+    def health_get(cls, session=None, timeout: int = 15, log_callback=None) -> Dict[str, Any]:
+        """Cheap GET of the portal origin before opening a search session."""
+        import os
+        if (os.environ.get("AI_LEGAL_EC_SKIP_HEALTH") or "").strip() in ("1", "true", "yes"):
+            return {"ok": True, "status_code": 0, "skipped": True}
+        from ec_constants import PORTAL_ORIGIN
+        log = log_callback or (lambda m: None)
+        sess = session
+        if sess is None:
+            sess = requests.Session()
+        try:
+            r = sess.get(PORTAL_ORIGIN + "/", timeout=timeout, verify=False)
+            text = getattr(r, "text", "") or ""
+            transient = "try after sometime" in text.lower()
+            ok = 200 <= int(r.status_code) < 400 and not transient
+            if transient:
+                log("      [!] Portal health GET: 'try after sometime' (portal busy)")
+            elif not ok:
+                log(f"      [!] Portal health GET returned HTTP {r.status_code}")
+            return {"ok": ok, "status_code": int(r.status_code), "transient": transient}
+        except Exception as e:
+            log(f"      [!] Portal health GET failed: {e}")
+            return {"ok": False, "status_code": None, "error": str(e)}
+
+    @classmethod
+    def inspect_ec_pdf(cls, content: bytes) -> Dict[str, Any]:
+        """
+        Deterministically classifies downloaded bytes as an authentic EC certificate or not.
+        Byte-level checks alone miss error pages because PDF text streams are compressed,
+        so the text layer of the first pages is inspected.
+        Returns {"authentic", "reason", "pages", "error_record_count"}.
+        """
+        info = {"authentic": False, "reason": "", "pages": 0, "error_record_count": None}
+        if not content or not content.startswith(b'%PDF'):
+            info["reason"] = "NOT_A_PDF"
+            return info
+        if b'HTML_CONTENT' in content or b'Please try after sometime' in content:
+            info["reason"] = "PORTAL_ERROR_PAGE"
+            return info
+        try:
+            import io
+            import pypdf
+            reader = pypdf.PdfReader(io.BytesIO(content))
+            info["pages"] = len(reader.pages)
+            text = " ".join((reader.pages[i].extract_text() or "") for i in range(min(2, len(reader.pages))))
+        except Exception as e:
+            info["reason"] = f"UNREADABLE_PDF: {e}"
+            return info
+        cnt = cls.EC_ERROR_COUNT_RE.search(text)
+        if cls.EC_ERROR_PAGE_RE.search(text):
+            info["reason"] = "PORTAL_ERROR_PAGE"
+            if cnt:
+                info["error_record_count"] = int(cnt.group(1))
+            return info
+        if info["pages"] == 0 or not text.strip():
+            info["reason"] = "EMPTY_PDF"
+            return info
+        if not cls.EC_CERT_MARKER_RE.search(text):
+            info["reason"] = "NOT_AN_EC_CERTIFICATE"
+            return info
+        info["authentic"] = True
+        info["reason"] = "OK"
+        return info
+
     @classmethod
     def execute_ec_search(
         cls,
@@ -565,9 +1024,19 @@ class ECPortalClient:
         block_no: str = "",
         output_pdf_path: str = "",
         base_form_fields: Optional[List[Tuple[str, str]]] = None,
-        log_callback=None
+        log_callback=None,
+        max_records: Optional[int] = None,
+        count_only: bool = False,
+        print_attempts: Optional[int] = None,
+        rejected_pdf_dir: str = "",
+        request_hook=None,
+        identify: bool = True,
+        expected_count: Optional[int] = None,
+        require_fresh_session: bool = False,
     ) -> Dict[str, Any]:
         """
+        max_records: overflow threshold (count > max_records => split_needed, no PDF). Default 190. count_only=True returns right after the count is read.
+        print_attempts: certificate print/download attempts (default PRINT_MAX_ATTEMPTS).
         Submits searchDocYearWise to TNREGINET for the given SRO, villages, and survey numbers.
         Detects if email submission prompt appears (triggering binary date halving),
         downloads real official PDF if Acknowledgement / dwnLoadPdf link is returned,
@@ -578,6 +1047,9 @@ class ECPortalClient:
             else: print(m)
 
         desc = f"SF={survey_no}/{subdivision_no}" if not survey_items else f"{len(survey_items)} survey items"
+        if require_fresh_session and cls.session_search_count(session) > 0:
+            log("      [!] Refusing window search: this session already had a search (SESSION_ALREADY_SEARCHED).")
+            return cls.session_already_searched_result()
         log(f"[*] Querying EC: SRO={sro_info['sro_name']}, {desc}, Period={start_date} to {end_date}...")
 
         def update_or_add(lst, key, val):
@@ -686,19 +1158,53 @@ class ECPortalClient:
             if village_id:
                 payload.append(('multi_cmb_Town', village_id))
                 payload.append(('multi_cmb_Town_Id', village_id))
-            search_url = f"{cls.BASE_URL}?requestType=ApplicationRH&actionVal=searchWardBlockDetails&screenId=8400001&divId=searchComponentSection&isWardBlockWise=true&_csrf={csrf_token}"
-        else:
-            search_url = f"{cls.BASE_URL}?requestType=ApplicationRH&actionVal=searchDocYearWise&screenId=8400001&divId=searchComponentSection&isPlotFlatWise=false&_csrf={csrf_token}"
-        headers = {
-            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
-            'X-Requested-With': 'XMLHttpRequest',
-            'Referer': cls.EC_SEARCH_URL
-        }
+
+        # Official sequence: await getVillageDetails() before searchDocYearWise.
+        village_ids: List[str] = []
+        if survey_items:
+            village_ids = [str(s.get("village_id") or "") for s in survey_items]
+        elif village_id:
+            village_ids = [str(village_id)]
+        try:
+            vd_resp = cls.post_get_village_details(
+                session, csrf_token, sro_info.get("sro_id") or "", village_ids, start_date, end_date,
+                is_revenue_village=False, timeout=20,
+            )
+            if request_hook:
+                try:
+                    request_hook("getVillageDetails")
+                except Exception:
+                    pass
+        except (ConnectionResetError, requests.exceptions.RequestException, Exception) as e_vd:
+            log(f"      [!] getVillageDetails network error (not treated as nil): {e_vd}")
+            return cls.village_details_rejected_result(str(e_vd))
+        if cls.is_daily_limit_page(getattr(vd_resp, "text", "") or ""):
+            log("      [!] PORTAL DAILY LIMIT page on getVillageDetails. Stopping portal calls.")
+            return cls.daily_limit_result("getVillageDetails")
+        vd = cls.parse_village_details_response(getattr(vd_resp, "text", "") or "")
+        sro_periods = vd.get("sro_periods") or {}
+        if sro_periods.get("periods"):
+            try:
+                persist_sro_periods(
+                    sro_periods,
+                    district=(sro_info or {}).get("district") or (sro_info or {}).get("district_name") or "",
+                    village=(sro_info or {}).get("village") or sro_periods.get("village") or "",
+                    source_run=os.path.basename(os.path.dirname(output_pdf_path)) if output_pdf_path else "",
+                    source="getVillageDetails",
+                )
+            except Exception:
+                pass
+        if not vd.get("allowed"):
+            log("      [!] getVillageDetails did not allow the search (not a nil result).")
+            return cls.village_details_rejected_result(vd.get("message") or "")
+        if vd.get("valid_village"):
+            update_or_add(payload, "validVillage", vd["valid_village"])
 
         resp = None
         for attempt in range(1, 4):
             try:
-                resp = session.post(search_url, data=payload, headers=headers, verify=False, timeout=45)
+                # Fields go on the query string (official JS); do not log the URL (csrf/captcha).
+                resp = cls.post_ec_search(session, csrf_token, payload, is_ward_block=is_ward_block, timeout=45)
                 break
             except (ConnectionResetError, requests.exceptions.RequestException, Exception) as e_post:
                 log(f"      [!] searchDocYearWise network error (attempt {attempt}/3): {e_post}")
@@ -709,35 +1215,104 @@ class ECPortalClient:
                 else:
                     raise
 
+        if request_hook:
+            try:
+                request_hook("search")
+            except Exception:
+                pass
+        cls.mark_session_search(session)
         if output_pdf_path:
             with open(output_pdf_path + ".search_resp.html", "w", encoding="utf-8") as f:
                 f.write(resp.text)
 
+        if cls.is_daily_limit_page(resp.text):
+            log("      [!] PORTAL DAILY LIMIT page ('Maximum Limit of 100 request') on search step. Stopping portal calls.")
+            return cls.daily_limit_result("searchDocYearWise")
+
         # 1. Parse authoritative record count from TNREGINET form field
-        count_match = re.search(r'name=["\']countNoRecords["\'][^>]*value=["\'](\d+)["\']', resp.text, re.I)
-        rec_count = int(count_match.group(1)) if count_match else 0
+        count_match = cls.COUNT_VALUE_RE.search(resp.text or "")
+        rec_count = int(count_match.group(1) or count_match.group(2)) if count_match else 0
+        count_field_present = bool(count_match)
         # 2. Check if table rows are actually rendered
         soup_resp = BeautifulSoup(resp.text, 'html.parser')
         doc_table = soup_resp.find('table', id='DocPropertyDesc')
         has_table_rows = bool(doc_table and len(doc_table.find_all('tr')) > 1)
         has_items_banner = "items found" in resp.text and "0 items found" not in resp.text and "No items found" not in resp.text
         has_results = has_table_rows or has_items_banner
-        # 3. Universal Overflow Evaluation
+        # 2b. Transient portal error on the search step itself (no authoritative count rendered)
+        if not count_field_present and not has_results and cls.EC_TRANSIENT_HTML_RE.search(resp.text or ""):
+            log(f"      [!] Portal transient error on search step ('try after sometime'); no countNoRecords rendered.")
+            return {
+                "success": False,
+                "overflow": False,
+                "split_needed": False,
+                "nil": False,
+                "transient": True,
+                "error": "Portal transient error on search step",
+                "pdf_saved": None,
+                "records": [],
+                "pdf_status": "PORTAL_TRANSIENT_ERROR",
+                "portal_record_count": None,
+                "count_field_present": False
+            }
+        # 2c. Captcha / session rejected — only a visible #incCaptcha message, never the JS source string.
+        captcha_msg = cls.visible_captcha_error(resp.text or "")
+        if captcha_msg and not has_results:
+            log(f"      [!] Portal rejected the captcha / session on the search step (SESSION_REJECTED): {captcha_msg}")
+            return {"success": False, "overflow": False, "split_needed": False, "nil": False, "transient": False,
+                    "session_rejected": True, "error": "SESSION_REJECTED: captcha/session not accepted",
+                    "pdf_saved": None, "records": [], "pdf_status": "SESSION_REJECTED",
+                    "portal_record_count": None, "count_field_present": False}
+        # 2d. Bounced / unrendered form (no results table, no echoed surveys). Never a nil.
+        if cls.is_unrendered_search_response(resp.text or ""):
+            log("      [!] Search POST returned a blank EC form (UNRENDERED_SEARCH); not a zero-record result.")
+            return cls.unrendered_search_result()
+        # 3. Universal Overflow Evaluation (HTML countNoRecords / explicit overflow prompt only)
         is_overflow = False
-        if rec_count >= 200:
+        if max_records is None:
+            if rec_count > cls.DEFAULT_MAX_RECORDS:
+                is_overflow = True
+        elif rec_count > int(max_records):
             is_overflow = True
-        elif ECDateSplitter.is_overflow_message(resp.text):
+        if not is_overflow and ECDateSplitter.is_overflow_message(resp.text):
             is_overflow = True
         if is_overflow:
-            log(f"      [!] Alert: Query returned {rec_count or '>200'} records, exceeding portal 200-record threshold.")
+            _thr = cls.DEFAULT_MAX_RECORDS if max_records is None else int(max_records)
+            log(f"      [!] Alert: Query returned {rec_count or '>' + str(_thr)} records, exceeding the {_thr}-record threshold.")
             log(f"      [⇄] Triggering Adaptive Binary Date Halving...")
             return {
                 "success": False,
                 "overflow": True,
                 "split_needed": True,
-                "error": f"Portal overflow ({rec_count} records) - date halving required"
+                "error": f"Portal overflow ({rec_count} records) - date halving required",
+                "pdf_status": "OVERFLOW",
+                "portal_record_count": rec_count,
+                "count_field_present": count_field_present,
+                "sro_periods": sro_periods,
             }
-        if not has_results and rec_count == 0:
+        nil_evidence = cls.nil_search_evidence(resp.text or "")
+        if count_only:
+            is_nil = cls.is_verified_nil_search_response(resp.text or "") or (
+                count_field_present and rec_count == 0 and not has_results
+                and (nil_evidence["surveys_echoed"] or nil_evidence["doc_property_desc_present"])
+            )
+            return {"success": count_field_present, "count_only": True, "overflow": False, "split_needed": False,
+                    "nil": is_nil, "pdf_saved": None, "records": [],
+                    "pdf_status": "COUNT_ONLY" if count_field_present else "COUNT_NOT_RENDERED",
+                    "session_suspect": not count_field_present and not has_results,
+                    "portal_record_count": rec_count if count_field_present else None,
+                    "count_field_present": count_field_present,
+                    "nil_evidence": nil_evidence,
+                    # For experiment print-only (A then B then print) — not logged raw.
+                    "search_html": resp.text or "",
+                    "search_payload": list(payload),
+                    "sro_periods": sro_periods,
+                    }
+        if not has_results and count_field_present and rec_count == 0 and (
+            cls.is_verified_nil_search_response(resp.text or "")
+            or nil_evidence["surveys_echoed"]
+            or nil_evidence["doc_property_desc_present"]
+        ):
             log(f"      [i] Nil encumbrance: No documents registered during search period ({start_date} to {end_date}).")
             return {
                 "success": True,
@@ -746,57 +1321,254 @@ class ECPortalClient:
                 "nil": True,
                 "entries_found": 0,
                 "pdf_saved": None,
-                "records": []
+                "records": [],
+                "pdf_status": "NIL",
+                "session_suspect": False,
+                "portal_record_count": rec_count,
+                "count_field_present": True,
+                "nil_evidence": nil_evidence,
+                "sro_periods": sro_periods,
             }
 
-        # 3. Trigger official PDF generation on portal (directPrintDwnLoad screenId=700786)
+        identify_count = rec_count if expected_count is None else expected_count
+        if expected_count is not None and rec_count is not None and expected_count != rec_count:
+            log(f"      [!] Phase-2 HTML count {rec_count} != Phase-1 count {expected_count}; "
+                f"identity will use the Phase-1 count.")
+
+        # 3. Trigger official PDF generation (mirror printEC(): serialize search
+        #    payload + result-state fields, POST body, AJAX headers, template 8400004).
         pdf_downloaded_path = None
-        for p_attempt in range(1, 4):
+        pdf_status = "NOT_GENERATED"
+        pdf_inspection: Dict[str, Any] = {}
+        identity_info: Dict[str, Any] = {}
+        n_print = int(print_attempts) if print_attempts else cls.PRINT_MAX_ATTEMPTS
+        backoffs = print_backoffs()
+        print_payload, print_meta = build_print_payload(payload, resp.text or "", is_ward_block=is_ward_block)
+        log(
+            f"      [i] Print payload dates={print_meta.get('txt_PeriodStartDt') or ''}.."
+            f"{print_meta.get('txt_PeriodEndDt') or ''} countNoRecords={print_meta.get('count_no_records')!s} "
+            f"appTransId_usable={not print_meta.get('missing_app_trans_id')}"
+        )
+        if print_meta.get("missing_app_trans_id"):
+            log("      [!] Search result had no usable appTransId; a browser print would have sent the id assigned on the result page.")
+        for p_attempt in range(1, n_print + 1):
             try:
-                print_payload = list(payload)
-                update_or_add(print_payload, 'requestType', 'ApplicationRH')
-                update_or_add(print_payload, 'actionVal', 'directPrintDwnLoad')
-                update_or_add(print_payload, 'screenId', '700786')
-                # Primary Government portal template: 8400004 (770.91 pt width, fits cleanly in A4 Landscape)
-                update_or_add(print_payload, 'tmpltMstID', '8400004')
-                if is_ward_block:
-                    update_or_add(print_payload, 'backUrl', 'webHP?requestType=ApplicationRH&actionVal=openEncumbranceCertSearch&screenId=8400001&scenarioId=2&ECSrcJSP=searchWardBlockWise')
-                else:
-                    update_or_add(print_payload, 'backUrl', 'webHP?requestType=ApplicationRH&actionVal=openEncumbranceCertSearch&screenId=8400001&scenarioId=2&ECSrcJSP=SearchDocYearWise')
-                update_or_add(print_payload, '_csrf', csrf_token)
+                headers = print_ajax_headers(cls.EC_SEARCH_URL)
+                print_url = build_print_url(cls.BASE_URL, csrf_token)
+                if request_hook:
+                    try:
+                        request_hook("print")
+                    except Exception:
+                        pass
+                p_resp = session.post(print_url, data=print_payload, headers=headers, verify=False, timeout=120)
+                if cls.is_daily_limit_page(getattr(p_resp, "text", "")):
+                    log("      [!] PORTAL DAILY LIMIT page on certificate print step. Stopping portal calls.")
+                    out = cls.daily_limit_result("directPrintDwnLoad")
+                    out["portal_record_count"] = rec_count
+                    out["count_field_present"] = count_field_present
+                    out["print_meta"] = print_meta
+                    return out
 
-                print_url = f"{cls.BASE_URL}?requestType=ApplicationRH&actionVal=directPrintDwnLoad&screenId=700786&_csrf={csrf_token}"
-                p_resp = session.post(print_url, data=print_payload, verify=False, timeout=45)
+                # Two-step print: save sanitized step-1 HTML, classify, then follow
+                # dwnLoadPdf only when step-1 is not a clear portal error page.
+                # Do not fall back to template 8400003: printEC() never does.
+                from ec_print_download import (
+                    ACK_COUNT_MISMATCH,
+                    ACK_MISSING,
+                    PORTAL_ERROR_AT_DOWNLOAD,
+                    PORTAL_ERROR_AT_GENERATE,
+                    build_download_url,
+                    classify_step1_html,
+                    counts_disagree,
+                    is_acknowledgement_html,
+                    is_portal_error_html,
+                    parse_download_link,
+                    parse_generated_record_count,
+                    save_download_href_pattern,
+                    save_sanitized_html,
+                    step1_debug_paths,
+                    sanitize_html,
+                )
+                step_html = p_resp.text or ""
+                step_bytes = bytes(getattr(p_resp, "content", b"") or b"")
+                debug_paths = step1_debug_paths(output_pdf_path or "", rejected_pdf_dir or "", p_attempt)
+                if debug_paths.get("html"):
+                    save_sanitized_html(debug_paths["html"], step_html)
 
-                m_pdf = re.search(r'href=[\'"]([^\'"]*actionVal=dwnLoadPdf[^\'"]*)[\'"]', p_resp.text)
-                if not m_pdf:
-                    # Fallback to tmpltMstID 8400003 only if 8400004 is unavailable
-                    update_or_add(print_payload, 'tmpltMstID', '8400003')
-                    p_resp2 = session.post(print_url, data=print_payload, verify=False, timeout=45)
-                    m_pdf = re.search(r'href=[\'"]([^\'"]*actionVal=dwnLoadPdf[^\'"]*)[\'"]', p_resp2.text)
-                if not m_pdf:
-                    # Check original search response just in case
-                    m_pdf = re.search(r'href=[\'"]([^\'"]*actionVal=dwnLoadPdf[^\'"]*)[\'"]', resp.text)
+                kind = classify_step1_html(step_html)
+                link = parse_download_link(step_html)
+                pdf_url = ""
+                if link and link.get("href"):
+                    pdf_url = build_download_url(link["href"], cls.BASE_URL)
+                    if debug_paths.get("href"):
+                        save_download_href_pattern(debug_paths["href"], link, pdf_url)
 
-                if m_pdf:
-                    pdf_rel = m_pdf.group(1).replace('&amp;', '&')
-                    pdf_url = f"https://tnreginet.gov.in/portal/{pdf_rel}" if not pdf_rel.startswith('http') else pdf_rel
-                    log(f"      [✓] Acknowledgement received from TNREGINET: Official Government EC PDF ready at {pdf_url}")
-                    dl_resp = session.get(pdf_url, verify=False, timeout=60)
-                    is_error_pdf = b'HTML_CONTENT' in dl_resp.content or b'Please try after sometime' in dl_resp.content
-                    if dl_resp.content.startswith(b'%PDF') and len(dl_resp.content) > 10000 and not is_error_pdf and output_pdf_path:
-                        with open(output_pdf_path, 'wb') as pf:
-                            pf.write(dl_resp.content)
+                if kind == PORTAL_ERROR_AT_GENERATE:
+                    pdf_status = PORTAL_ERROR_AT_GENERATE
+                    log(f"      [!] Portal error at certificate generate (attempt {p_attempt}/{n_print}). Not following a download link.")
+                    if p_attempt < n_print:
+                        if backoffs:
+                            time.sleep(backoffs[min(p_attempt - 1, len(backoffs) - 1)])
+                        continue
+                    break
+
+                if is_acknowledgement_html(step_html):
+                    log("      [✓] Acknowledgement received from TNREGINET: Official Government EC PDF ready.")
+                elif kind == "LINK_WITHOUT_ACK_PHRASE":
+                    log("      [i] Print response has a dwnLoadPdf link but not the official acknowledgement phrase; following the link.")
+
+                # Abort before download if the generate page (or available info) shows a
+                # record count that is not this window's count — saves a wasted hit.
+                ack_count = parse_generated_record_count(step_html)
+                window_count = expected_count if expected_count is not None else rec_count
+                print_meta = dict(print_meta or {})
+                print_meta["ack_record_count"] = ack_count
+                if counts_disagree(ack_count, window_count):
+                    pdf_status = ACK_COUNT_MISMATCH
+                    log(
+                        f"      [!] Generate page count {ack_count} does not match window count "
+                        f"{window_count}. Aborting this window without downloading "
+                        f"(ACK_COUNT_MISMATCH)."
+                    )
+                    break
+
+                if step_bytes.startswith(b"%PDF"):
+                    content = step_bytes
+                    pdf_inspection = cls.inspect_ec_pdf(content)
+                    if pdf_inspection.get("authentic") and output_pdf_path:
+                        with open(output_pdf_path, "wb") as pf:
+                            pf.write(content)
                         pdf_downloaded_path = output_pdf_path
-                        log(f"      [✓] Successfully downloaded raw government EC PDF ({len(dl_resp.content)} bytes) -> {output_pdf_path}")
+                        pdf_status = "CERTIFIED"
+                        log(f"      [✓] directPrintDwnLoad returned the certificate body ({len(content)} bytes) -> {output_pdf_path}")
                         break
-                    elif is_error_pdf or len(dl_resp.content) < 10000:
-                        log(f"      [!] Notice: Received portal error/placeholder from portal ({len(dl_resp.content)} bytes). Discarding placeholder.")
-                        break
+                    pdf_status = "PORTAL_TRANSIENT_ERROR" if pdf_inspection.get("reason") == "PORTAL_ERROR_PAGE" else "ERROR_PAGE"
+                    log(f"      [!] directPrintDwnLoad returned a non-certificate PDF body ({pdf_inspection.get('reason')}).")
+                    if p_attempt < n_print:
+                        if backoffs:
+                            time.sleep(backoffs[min(p_attempt - 1, len(backoffs) - 1)])
+                        continue
+                    break
+
+                if not pdf_url:
+                    pdf_status = ACK_MISSING
+                    log(f"      [!] directPrintDwnLoad returned no acknowledgement and no dwnLoadPdf link (attempt {p_attempt}/{n_print}).")
+                    if p_attempt < n_print:
+                        if backoffs:
+                            time.sleep(backoffs[min(p_attempt - 1, len(backoffs) - 1)])
+                        continue
+                    break
+
+                if request_hook:
+                    try:
+                        request_hook("download")
+                    except Exception:
+                        pass
+                dl_headers = {"Referer": cls.EC_SEARCH_URL}
+                if (link or {}).get("method", "GET").upper() == "POST":
+                    dl_resp = session.post(pdf_url, headers=dl_headers, verify=False, timeout=120)
+                else:
+                    dl_resp = session.get(pdf_url, headers=dl_headers, verify=False, timeout=120)
+                content = bytes(getattr(dl_resp, "content", b"") or b"")
+                if not content.startswith(b"%PDF") and cls.is_daily_limit_page(content):
+                    log("      [!] PORTAL DAILY LIMIT page on PDF download step. Stopping portal calls.")
+                    out = cls.daily_limit_result("dwnLoadPdf")
+                    out["portal_record_count"] = rec_count
+                    out["count_field_present"] = count_field_present
+                    return out
+
+                download_html = ""
+                if not content.startswith(b"%PDF"):
+                    download_html = content.decode("utf-8", errors="ignore")
+
+                pdf_inspection = cls.inspect_ec_pdf(content)
+                if pdf_inspection.get("authentic") and output_pdf_path:
+                    with open(output_pdf_path, 'wb') as pf:
+                        pf.write(content)
+                    if identify:
+                        try:
+                            from ec_pdf_identity import identify_ec_pdf
+                            villages = []
+                            surveys = []
+                            if survey_items:
+                                villages = [str(s.get("village_name") or s.get("village_id") or "") for s in survey_items]
+                                surveys = [
+                                    f"{s.get('survey_no','')}/{s.get('subdivision_no','')}".rstrip("/")
+                                    for s in survey_items
+                                ]
+                            identity_info = identify_ec_pdf(
+                                output_pdf_path,
+                                sro_name=sro_info.get("sro_name") or "",
+                                villages=villages,
+                                surveys=surveys,
+                                date_start=start_date,
+                                date_end=end_date,
+                                portal_count=identify_count,
+                            )
+                        except Exception as e_id:
+                            identity_info = {"ok": False, "reason": f"IDENTITY_CHECK_FAILED: {e_id}", "mismatches": ["CHECK_FAILED"]}
+                        if not identity_info.get("ok"):
+                            log(f"      [!] Downloaded PDF failed identity check ({identity_info.get('reason')}). Not kept as certified.")
+                            rej_dir = rejected_pdf_dir or (os.path.dirname(output_pdf_path) if output_pdf_path else "")
+                            if rej_dir:
+                                os.makedirs(rej_dir, exist_ok=True)
+                                rej = os.path.join(rej_dir, os.path.basename(output_pdf_path) + ".identity_fail.pdf")
+                                try:
+                                    os.replace(output_pdf_path, rej)
+                                except OSError:
+                                    with open(rej, "wb") as rf:
+                                        rf.write(content)
+                            pdf_status = "IDENTITY_MISMATCH"
+                            pdf_downloaded_path = None
+                            if p_attempt < n_print:
+                                if backoffs:
+                                    time.sleep(backoffs[min(p_attempt - 1, len(backoffs) - 1)])
+                                continue
+                            break
+                    pdf_downloaded_path = output_pdf_path
+                    pdf_status = "CERTIFIED"
+                    log(f"      [✓] Successfully downloaded raw government EC PDF ({len(content)} bytes, {pdf_inspection.get('pages')} pages) -> {output_pdf_path}")
+                    break
+
+                if (not content.startswith(b"%PDF") and is_portal_error_html(download_html)) or pdf_inspection.get("reason") == "PORTAL_ERROR_PAGE":
+                    pdf_status = PORTAL_ERROR_AT_DOWNLOAD
+                else:
+                    pdf_status = "PORTAL_TRANSIENT_ERROR" if pdf_inspection.get("reason") == "PORTAL_ERROR_PAGE" else "ERROR_PAGE"
+                err_cnt = pdf_inspection.get("error_record_count")
+                rej_dir = rejected_pdf_dir or (os.path.dirname(output_pdf_path) if output_pdf_path else "")
+                if rej_dir and content:
+                    os.makedirs(rej_dir, exist_ok=True)
+                    if content.startswith(b"%PDF"):
+                        rej = os.path.join(rej_dir, os.path.basename(output_pdf_path or "print") + f".reject_{p_attempt}.pdf")
+                        with open(rej, "wb") as rf:
+                            rf.write(content)
+                    else:
+                        rej = os.path.join(rej_dir, os.path.basename(output_pdf_path or "print") + f".reject_{p_attempt}.html")
+                        with open(rej, "w", encoding="utf-8") as rf:
+                            rf.write(sanitize_html(download_html))
+                    log(f"      [i] Rejected print bytes saved under _debug ({len(content)} bytes).")
+                window_count = expected_count if expected_count is not None else rec_count
+                if counts_disagree(err_cnt, window_count):
+                    pdf_status = ACK_COUNT_MISMATCH
+                    log(
+                        f"      [!] Portal returned a non-certificate at download ({pdf_status}, "
+                        f"{pdf_inspection.get('reason')}, {len(content)} bytes, error-page text says "
+                        f"{err_cnt} records, window/HTML count={window_count}). Not saved as an EC. "
+                        f"Aborting this window without another download (ACK_COUNT_MISMATCH)."
+                    )
+                    break
+                log(f"      [!] Portal returned a non-certificate at download ({pdf_status}, {pdf_inspection.get('reason')}, {len(content)} bytes"
+                    f"{', error-page text says ' + str(err_cnt) + ' records (HTML count=' + str(rec_count) + ')' if err_cnt is not None else ''}). "
+                    f"Not saved as an EC. Retrying same window (attempt {p_attempt}/{n_print}).")
+                if p_attempt < n_print:
+                    if backoffs:
+                        time.sleep(backoffs[min(p_attempt - 1, len(backoffs) - 1)])
+                    continue
                 break
+
             except (ConnectionResetError, requests.exceptions.RequestException, Exception) as e_print:
-                log(f"      [!] directPrintDwnLoad network notice (attempt {p_attempt}/3): {e_print}")
-                if p_attempt < 3:
+                log(f"      [!] directPrintDwnLoad network notice (attempt {p_attempt}/{n_print}): {e_print}")
+                if p_attempt < n_print:
                     time.sleep(2 * p_attempt)
                 else:
                     log(f"      [!] directPrintDwnLoad ended: {e_print}")
@@ -862,6 +1634,31 @@ class ECPortalClient:
             with open(records_json_path, 'w', encoding='utf-8') as f:
                 json.dump(all_records, f, indent=2, ensure_ascii=False)
 
+        _PRINT_FAIL = (
+            "PORTAL_TRANSIENT_ERROR", "ERROR_PAGE", "PRINT_FAILED", "IDENTITY_MISMATCH",
+            "ACK_MISSING", "PORTAL_ERROR_AT_GENERATE", "PORTAL_ERROR_AT_DOWNLOAD",
+            "NOT_A_PDF", "NOT_GENERATED",
+            "ACK_COUNT_MISMATCH", "SESSION_ALREADY_SEARCHED",
+        )
+        if pdf_status in _PRINT_FAIL:
+            return {
+                "success": False,
+                "overflow": False,
+                "split_needed": False,
+                "nil": False,
+                "transient": pdf_status not in ("ACK_COUNT_MISMATCH", "SESSION_ALREADY_SEARCHED", "IDENTITY_MISMATCH"),
+                "error": f"Certificate print failed after {n_print} attempt(s) ({pdf_status})",
+                "entries_found": len(all_records),
+                "records": all_records,
+                "records_json": records_json_path,
+                "pdf_saved": None,
+                "pdf_status": pdf_status,
+                "pdf_inspection": pdf_inspection,
+                "identity": identity_info,
+                "print_meta": print_meta,
+                "portal_record_count": rec_count,
+                "count_field_present": count_field_present
+            }
         return {
             "success": True,
             "overflow": False,
@@ -870,7 +1667,14 @@ class ECPortalClient:
             "entries_found": len(all_records),
             "records": all_records,
             "records_json": records_json_path,
-            "pdf_saved": pdf_downloaded_path
+            "pdf_saved": pdf_downloaded_path,
+            "pdf_status": pdf_status,
+            "pdf_inspection": pdf_inspection,
+            "identity": identity_info,
+            "print_meta": print_meta,
+            "portal_record_count": rec_count,
+            "count_field_present": count_field_present,
+            "sro_periods": sro_periods,
         }
 
     @classmethod
