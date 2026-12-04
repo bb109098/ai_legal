@@ -1,10 +1,10 @@
 # Cursor note — Nilam rural↔urban survey correlation
 
-**Status:** contract mapped from the official app `config.json`, Dart strings, and the public Jersey WADL; light-probed 4 Dec 2026 (17:14–17:16 IST, Asia/Calcutta). **Do not wire a product helper in this pass.** No successful mapping payload was captured.
+**Status:** contract mapped; follow-up probed 4 Dec 2026 (17:14–17:16 and 17:25 IST, Asia/Calcutta). **Do not wire a product helper.** No successful mapping payload was captured (26 live calls across both passes).
 
 This note is for the person (or Cursor agent) working in `D:\ai_legal_clean` or `D:\Cursor_Workspace\ai_legal`, branch `fix/pr-lineage-citation-traversal-and-urban-tslr`.
 
-Evidence: `docs/logs/2026-12-04_tn_nilam_calling_method.md` §11. Raw probe bodies stay under the gitignored folder `output/nilam_correlation_probe_20261204/` and **must not be committed**.
+Evidence: `docs/logs/2026-12-04_tn_nilam_calling_method.md` §11–§12. Raw probe bodies stay under the gitignored folders `output/nilam_correlation_probe_20261204/` and `output/nilam_correlation_followup_20261204/` and **must not be committed**.
 
 ## 1. Goal
 
@@ -56,13 +56,13 @@ All paths are under the base URL above. `lang` is listed on every correlation me
 
 | Path | Role | POST fields (from WADL) | Captcha | Live result this pass |
 |---|---|---|---|---|
-| `getRuralTaluk` | Rural taluk list for the Rural→Urban form | `district`, `lang` | No | Empty body: HTTP 500 NPE. With `district=15` and `lang=en` or `lang=E`: HTTP 500, Postgres `column index is out of range: 1, number of columns: 0` at `GetServices.getRuralTaluk`. **Loader looks broken on the server right now.** |
+| `getRuralTaluk` | Rural taluk list for the Rural→Urban form | `district`, `lang` | No | Empty body: HTTP 500 NPE. With `district=15` and `lang=en` or `lang=E`: HTTP 500, Postgres `column index is out of range: 1, number of columns: 0`. **Loader looks broken on the server.** |
 | `getRuralVillage` | Rural village list | `district`, `taluk`, `lang` | No | Empty body: HTTP 500 NPE. No fielded call after the taluk loader failed. |
-| `getTalukCombine` | Combined-form taluk list | `district`, `lang` | No | Empty body and `district=15` without `lang`: HTTP 500 NPE. Not retried with `lang` (cap). |
+| `getTalukCombine` | Combined-form taluk list | `district`, `lang` | No | Empty / no `lang`: HTTP 500 NPE. With `district=15` + `lang=en` (17:25 IST): HTTP 500, Postgres `syntax error at or near "as"`. **Server SQL bug.** |
 | `getTownVillageCorrelation` | Town↔village pairing for the combined form | `district`, `taluk`, `lang` | No | Empty body and `district`+`taluk` without `lang`: HTTP 500 NPE. Not retried with `lang` (cap). |
 | `getTownVillage` | Related town/village combo (not in the correlation menu submit, but in the WADL) | `district`, `taluk`, `lang` | No | **Not probed.** |
-| `getCorrelation` | **Rural → urban** statement | `rdistrict`, `rtaluk`, `rvillage`, `rsurveyno`, `rsubdivno`, `lang` | No | Empty body: HTTP 200, `Result=-1`, `Server Error`. Fielded call with these exact keys **not made** (rural village was not resolved after the urban-host rural loaders failed). |
-| `getCorrelationUrban` | **Urban → rural** (and resurvey) | `district`, `taluk`, `town`, `ward`, `block`, `surveyno`, `subdivno`, `flag`, `lang` | No | Empty / missing `flag`+`lang`: HTTP 200, `Result=-1`, `Server Error`. Known Trichy sample + `flag=0` + `lang=en`: HTTP 200, `Result=0`, `Invalid Data Found`. `flag=1` not tried (cap). |
+| `getCorrelation` | **Rural → urban** statement | `rdistrict`, `rtaluk`, `rvillage`, `rsurveyno`, `rsubdivno`, `lang` | No | Empty body: HTTP 200, `Result=-1`, `Server Error`. Fielded 17:25 IST with `173`/`2H` + `lang=en` then `E`, but **`rvillage` was a false match** (`312` K.Sathanoor Osouth, not Abishekapuram): same `Result=-1`, `Server Error`. This parcel’s rural village was not found on `:8080`, so rural→urban is still unproven. |
+| `getCorrelationUrban` | **Urban → rural** (and resurvey) | `district`, `taluk`, `town`, `ward`, `block`, `surveyno`, `subdivno`, `flag`, `lang` | No | Empty / missing `flag`+`lang`: HTTP 200, `Result=-1`, `Server Error`. Known Trichy sample + `lang=en` and **`flag=0` or `flag=1`**: both HTTP 200, `Result=0`, `Invalid Data Found`. No mapping list. |
 | `getCorrelationCombine` | Combined statement | `district`, `taluk`, `townvillage` (not `town`), `ward`, `block`, `surveyno`, `subdivno`, `lang` | No | Empty body and urban sample **without** `townvillage` / `lang`: HTTP 200, `Result=-1`, `Server Error`. |
 
 Worked sample used on `getCorrelationUrban` (same parcel as the captcha-free TSLR PDF; old survey on that certificate is **173-2H**):
@@ -71,7 +71,7 @@ Worked sample used on `getCorrelationUrban` (same parcel as the captcha-free TSL
 
 ## 4. Can a survey resolve the other side's place codes?
 
-**No — not from a survey number alone.**
+**No — not from a survey number alone, and not for this sample with the inputs we could prove.**
 
 ### Rural survey → urban ward / block / town-survey
 
@@ -81,19 +81,21 @@ Minimum inputs, from the WADL and the app's Rural-to-Urban form:
 2. Rural **survey** and **sub-division** (`rsurveyno`, `rsubdivno`).
 3. `lang`.
 
-The form cascade is `getDistrict` → `getRuralTaluk` → `getRuralVillage`, then typed survey / subdiv, then `getCorrelation`. Because `getRuralTaluk` / `getRuralVillage` on this host 500'd, a practical stand-in already proven in §8 is the rural combo on `http://tamilnilam.tn.gov.in:8080/tnilam_MobileApp_Captcha/` (`DistrictEnglish` / `TalukEnglish` / `VillageEnglish`, keys `DistrictCode` / likely `TalukCode`). Those lists are captcha-free. Then POST the resolved codes to `getCorrelation` with the **`r*`** keys, not `district` / `DistrictCode`.
+Rural place codes should be resolved on the proven `:8080` cascade, not `getRuralTaluk` / `getRuralVillage` on the urban host (those 500). `VillageEnglish` keys are now live-proven: `DistrictCode` + `TalukCode`.
 
-A later short probe should do that one fielded `getCorrelation` (for this parcel, rural survey **173 / 2H** is the TSLR "old survey" guess). It was not done in this cap.
+For the known Trichy parcel (urban ward **AG K. ABISHEKAPURAM (P)**, old survey **173-2H**):
+
+- Tiruchirappalli East (`TalukCode=11`) returned only **Alathur (`047`)**.
+- Srirengam (`07`) returned 58 villages and **no Abishekapuram**.
+- The TSLR PDF names urban taluk **Tiruchirappalli West** and that ward; it does not print a rural village code. There is no rural “Tiruchirappalli West” taluk on `:8080`.
+
+Without a real `rvillage`, `getCorrelation` could not be tested on this parcel. A mistaken call with Srirengam village `312` + `173`/`2H` returned `Result=-1`, `Server Error` (`lang=en` and `lang=E`). That does not establish whether the endpoint would work with the correct village.
 
 ### Urban survey → rural village / rural survey
 
-Minimum inputs:
+Minimum inputs: full urban place chain (`district`…`subdivno`) plus **`flag`** and **`lang`**. An urban survey without ward / block still cannot jump to a rural village.
 
-1. Full urban place chain: **district, taluk, town, ward, block**.
-2. Urban **surveyno** and **subdivno**.
-3. **`flag`** and **`lang`**.
-
-Those are the same codes already required for `getTSLRExtractPdf`. An urban survey without ward / block still cannot jump straight to a rural village. One live try with the known Trichy chain and `flag=0` did **not** return rural codes (`Invalid Data Found`). Until `flag` is proven and a success XML is seen, treat urban→rural as **contract known, mapping unproven**.
+The known sample with `flag=0` and again with `flag=1` (both `lang=en`) returned `Result=0`, `Invalid Data Found`. No rural codes were returned. Either this parcel has no row in the correlation table, or some other unproven flag / format is required.
 
 ### SRO
 
@@ -112,19 +114,19 @@ The captcha-free urban TSLR PDF for this sample already prints old survey **173-
 
 ## 6. Open questions
 
-1. What `flag` values mean (`0` / `1` / something else) for Urban-to-Rural vs Resurvey?
-2. What does a successful `<UrbanCorrelation>` list look like (child tag names, codes vs names)?
-3. Are `getRuralTaluk` / `getRuralVillage` / `getTalukCombine` / `getTownVillageCorrelation` failing for everyone right now (server SQL bug), or only for some `lang` / district forms?
-4. Does posting `getCorrelation` with rural `:8080` codes + `173` / `2H` + `lang=en` return urban ward **017** / block **0014** / survey **13/0** for this parcel?
+1. What `flag` values other than `0` and `1` might mean (both of those returned `Invalid Data Found` on this sample).
+2. What does a successful `<UrbanCorrelation>` list look like (child tag names, codes vs names)? Still unseen.
+3. Are `getRuralTaluk` / `getTalukCombine` / `getTownVillageCorrelation` failing for everyone (server SQL bugs), or only for some `lang` / district forms? `getTalukCombine` with `lang=en` is a confirmed SQL syntax error.
+4. Where is the rural `rvillage` for a fully urbanised panchayat ward such as AG K. Abishekapuram — a historical code, a different taluk, or simply absent from current VillageEnglish?
 
 ## 7. Side observation (not probed, do not call in this pass)
 
 The same WADL also advertises captcha-less **GET path-style** extracts on this host, for example `getChittaExtract/{district}/{taluk}/{village}/{pattano}` and `getAregExtract_pojo/{district}/{taluk}/{village}/{surveyno}/{subdivno}`. These were **not** hit. They are a later inventory item only — do not treat them as proven just because they appear in the WADL.
 
-## 8. Suggested next probe (about 5 hits, explicit go)
+## 8. Suggested next step
 
-1. `POST getCorrelation` with `rdistrict` / `rtaluk` / `rvillage` resolved from the rural `:8080` combo (Trichy district `15` + the village that matches this parcel, if it can be identified) + `rsurveyno=173` + `rsubdivno=2H` + `lang=en`.
-2. `POST getCorrelationUrban` with the known urban sample, `lang=en`, `flag=1` (and stop if the result is still `Invalid Data Found`).
-3. Retry `getTalukCombine` and `getTownVillageCorrelation` with `lang=en` to see whether they share the `getRuralTaluk` SQL error.
+A helper is **not** worth wiring yet: we still have no success XML to parse, `getCorrelationUrban` rejected the known sample for both `flag=0` and `flag=1`, and this parcel has no current rural village on the `:8080` lists we checked.
 
-No captcha solving, no Frida / HTTP Toolkit / TLS decrypt, browser UA, keep a low call cap. Save XML under `output/` only.
+If correlation is still wanted later, pick a **different** parcel that still appears as a rural village on `VillageEnglish`, then send one `getCorrelation` with the real `r*` codes. Do not spray remaining Trichy taluks for this ward unless there is a new lead on `rvillage`. Re-read the WADL only if the contract may have changed. Same rules: no captcha solving, no Frida / HTTP Toolkit / TLS decrypt, browser UA, low call cap, save XML under `output/` only.
+
+Evidence of this follow-up: `docs/logs/2026-12-04_tn_nilam_calling_method.md` §12.

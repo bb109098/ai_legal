@@ -481,3 +481,38 @@ No captcha gate appeared. Call count: 20 (WADL + `getDistrict` sanity included).
 - The endpoints are **captcha-free and public**, but a **successful mapping XML was not captured**. `getCorrelationUrban` on the known sample with `flag=0` returned `Invalid Data Found`. Rural loaders on this host currently 500.
 - Practical workaround for rural place codes: the already-proven `:8080` `DistrictEnglish` / `TalukEnglish` / `VillageEnglish` cascade (§8), then `getCorrelation` with the `r*` keys. That fielded submit is the next short probe (`docs/CURSOR_NILAM_CORRELATION.md`).
 - **Do not wire a correlation helper** until a success payload is in hand. No application code was changed in this pass.
+
+
+## 12. Correlation follow-up (17:25 IST, 4 Dec 2026)
+
+Bala approved the short follow-up in `docs/CURSOR_NILAM_CORRELATION.md` §8. Six live POSTs, browser UA, no login, no captcha, no TLS decrypt. Raw bodies in gitignored `output/nilam_correlation_followup_20261204/`.
+
+### 12.1 Rural village lookup (`:8080` combo)
+
+Taluk codes were already proven (`TalukEnglish` + `DistrictCode=15`): Tiruchirappalli East `11`, Srirengam `07`. Those two `TalukEnglish` calls were not repeated.
+
+| # | Call | Result |
+|---|---|---|
+| 1 | `POST VillageEnglish` `DistrictCode=15` `TalukCode=11` | HTTP 200, `text/xml`, no cookie. Keys **confirmed**. Only one data row: `name='047' value='Alathur'`. No Abishekapuram. |
+| 2 | `POST VillageEnglish` `DistrictCode=15` `TalukCode=07` | HTTP 200, 58 villages, no cookie. **No Abishekapuram / AG K. name.** (A first-pass name matcher wrongly treated `312` `K.Sathanoor Osouth` as a hit because of the `K.` prefix; that is not this parcel.) |
+
+The saved TSLR certificate for urban `13/0` only names the **urban** taluk (Tiruchirappalli West) and ward **AG K. ABISHEKAPURAM (P)**. It does not print a rural village code. Rural `VillageEnglish` has no “Tiruchirappalli West” taluk (only East `11`, which now lists a single village). The panchayat-named ward is likely fully urbanised and is not on the current rural village lists for East or Srirengam.
+
+### 12.2 Submit and combine-loader results
+
+| # | Call | Result |
+|---|---|---|
+| 3 | `getCorrelation` with `rdistrict=15`, `rtaluk=07`, `rvillage=312`, `rsurveyno=173`, `rsubdivno=2H`, `lang=en` | HTTP 200 XML, `Result=-1`, `Server Error`. **Wrong village** (see above), so this is not a valid test of the 173-2H parcel. |
+| 4 | Same as #3 with `lang=E` | Same `Result=-1`, `Server Error`. |
+| 5 | `getCorrelationUrban` known Trichy sample + `flag=1` + `lang=en` | HTTP 200 XML, `Result=0`, `Invalid Data Found`. Same outcome as `flag=0` in §11. No mapping list. No captcha, no cookie. |
+| 6 | `getTalukCombine` `district=15` `lang=en` | HTTP 500. Postgres `syntax error at or near "as"` — a **server SQL bug**, not a missing-field NPE. Same family as the `getRuralTaluk` 500 in §11. |
+
+No captcha gate. Follow-up call count: **6** (under the 5–8 cap). No further village-taluk spray; Abishekapuram was not in the two most likely rural taluks and the TSLR gives no rural village code to chase.
+
+### 12.3 Takeaway
+
+- **No rural↔urban mapping list was returned.** Child tags of a success payload remain unknown.
+- `VillageEnglish` is captcha-free and uses `DistrictCode` + `TalukCode` (now live-proven). It did not yield a village for this parcel.
+- `flag=1` does not unlock `getCorrelationUrban` for this sample; both `0` and `1` return `Invalid Data Found`.
+- Rural-side urban-host loaders (`getTalukCombine`, and `getRuralTaluk` from §11) are failing in the database layer. Do not depend on them.
+- **Still do not wire a correlation helper.** A later pass would need a parcel whose rural village still appears on `:8080` VillageEnglish, or another way to obtain `rvillage`. No application code was changed in this pass.
