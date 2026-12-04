@@ -44,6 +44,22 @@ from .revenue_crosscheck_engine import (
     verify_revenue_records,
     write_revenue_verification_log,
 )
+from .nilam_tslr_query import (
+    NilamNameError,
+    NilamWardUnresolvedError,
+    cascade_body,
+    match_code_or_name,
+    parse_urban_xml,
+    resolve_codes,
+    split_survey,
+)
+from .nilam_tslr_http import (
+    NilamCaptchaRequiredError,
+    NilamPdfError,
+    NilamTslrClient,
+    RequestsTransport,
+    tslr_route,
+)
 from .cadastral_map_renderer import (
     CadastralMapRenderer,
     render_cadastral_visual,
