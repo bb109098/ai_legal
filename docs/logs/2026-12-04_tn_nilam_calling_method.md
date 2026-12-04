@@ -434,3 +434,50 @@ FMB and urban TSLR sketch (`formtype` `fmb` / `TSLR_map`) still POST `/api/getLa
 - **It is not captcha-free in the TNREGINET REST / urban TSLR-PDF sense.** ILR, FMB, and TSLR require a mobile OTP. Chitta and A-register require OTP and then a captcha. Master-data `/api/data` has no OTP/captcha in the JS but still needs the general Bearer and was not live-tested; it is not an extract.
 - **Do not wire these extract endpoints into the product** in this pass. Full field list, auth flow, and open questions: `docs/CURSOR_ESERVICES_ILR_API.md`.
 - No application code was changed in this pass.
+
+
+## 11. Rural↔urban correlation APIs (17:14–17:16 IST, 4 Dec 2026)
+
+Asked: can a revenue survey resolve urban ward / block (and the reverse) via the Nilam correlation endpoints that were listed but not probed in §8?
+
+Sources: official app `config.json` + Dart string table (`rural_urban.dart`, `urban_rural.dart`, `correlation.dart`, `resurvey.dart`); public `GET https://urbantamilnilam.tn.gov.in/mobileurbantamilnilam/application.wadl`; 20 live POSTs from the owner's PC with a browser User-Agent. No login, no captcha solved, no TLS decrypt. Raw bodies only in gitignored `output/nilam_correlation_probe_20261204/`.
+
+### 11.1 Contract (APK + WADL)
+
+All submits are `POST application/x-www-form-urlencoded` on `https://urbantamilnilam.tn.gov.in/mobileurbantamilnilam/`. No captcha parameter. Tamil menus use the **same** paths plus a `lang` field (no `*_t` twins for these submits).
+
+| Path | Role | POST fields |
+|---|---|---|
+| `getRuralTaluk` | Rural taluk combo | `district`, `lang` |
+| `getRuralVillage` | Rural village combo | `district`, `taluk`, `lang` |
+| `getTalukCombine` | Combined-form taluk combo | `district`, `lang` |
+| `getTownVillageCorrelation` | Town↔village pairing | `district`, `taluk`, `lang` |
+| `getCorrelation` | Rural → urban | `rdistrict`, `rtaluk`, `rvillage`, `rsurveyno`, `rsubdivno`, `lang` |
+| `getCorrelationUrban` | Urban → rural, and resurvey | `district`, `taluk`, `town`, `ward`, `block`, `surveyno`, `subdivno`, `flag`, `lang` |
+| `getCorrelationCombine` | Combined statement | `district`, `taluk`, `townvillage`, `ward`, `block`, `surveyno`, `subdivno`, `lang` |
+
+`flag` is the extra field that Urban-to-Rural and Resurvey share the same submit path. Only `flag=0` was tried. Observed wrapper: `<UrbanCorrelation><Result>…</Result><CorrelationList><Correlation>…</Correlation></CorrelationList></UrbanCorrelation>`. Combo responses are not this shape.
+
+### 11.2 Live results (20 calls, cap reached)
+
+Host sanity: `POST getDistrict` empty still returns the urban district list (HTTP 200 XML, no cookie). The WADL GET was HTTP 200, 33,787 bytes, no cookie.
+
+| Call | Result |
+|---|---|
+| Empty POST of the four loaders (`getRuralTaluk`, `getRuralVillage`, `getTalukCombine`, `getTownVillageCorrelation`) | HTTP 500, `NullPointerException` in `nic.otc.GetServices` (missing `lang` / fields) |
+| Those loaders with `district` / `DistrictCode` but no `lang` | Same HTTP 500 NPE (body ignored or still missing `lang`) |
+| `getRuralTaluk` + `district=15` + `lang=en` or `lang=E` | HTTP 500, Postgres: `The column index is out of range: 1, number of columns: 0` at `getRuralTaluk`. The method is reached; the server query looks broken. |
+| Empty POST `getCorrelation`, `getCorrelationUrban`, `getCorrelationCombine` | HTTP 200 XML, `Result=-1`, `Server Error` |
+| `getCorrelationUrban` with the known Trichy urban sample but **no** `flag` / `lang` | Same `Result=-1`, `Server Error` |
+| `getCorrelationUrban` with `district=15 taluk=01 town=002 ward=017 block=0014 surveyno=13 subdivno=0 flag=0 lang=en` | HTTP 200 XML, **`Result=0`, `Invalid Data Found`**. No captcha, no cookie. Fields are accepted; this row was not returned as a mapping. |
+| `getCorrelation` fielded with the `r*` keys | **Not sent** — rural village was not resolved after the urban-host rural loaders failed. |
+| `getCorrelationCombine` with the urban sample, no `townvillage` / `lang` | `Result=-1`, `Server Error` |
+
+No captcha gate appeared. Call count: 20 (WADL + `getDistrict` sanity included).
+
+### 11.3 Takeaway
+
+- **A survey number alone cannot resolve the other side's ward / block / village.** Rural→urban needs rural district + taluk + village + survey + subdiv + `lang`. Urban→rural needs the full urban chain already used for TSLR (`district`…`subdivno`) plus `flag` and `lang`. SRO is not an input.
+- The endpoints are **captcha-free and public**, but a **successful mapping XML was not captured**. `getCorrelationUrban` on the known sample with `flag=0` returned `Invalid Data Found`. Rural loaders on this host currently 500.
+- Practical workaround for rural place codes: the already-proven `:8080` `DistrictEnglish` / `TalukEnglish` / `VillageEnglish` cascade (§8), then `getCorrelation` with the `r*` keys. That fielded submit is the next short probe (`docs/CURSOR_NILAM_CORRELATION.md`).
+- **Do not wire a correlation helper** until a success payload is in hand. No application code was changed in this pass.
