@@ -348,7 +348,11 @@
     $('dlHtml').href = base + '/download';
     $('dlPdf').href = base + '/pdf'; $('dlPdf').classList.toggle('disabled', !state.health.pdf);
     $('incompleteNote').hidden = j.bundle_complete !== false;
-    $('uploadNote').hidden = !(j.uploads && j.uploads.length);
+    var ups = j.uploads || [], used = ups.filter(function (u) { return u.used_in_report; }).length;
+    $('uploadNote').hidden = !ups.length;
+    $('uploadNote').textContent = used
+      ? used + ' of your uploaded files were read as land records (patta, chitta, A-Register or town survey extract) and checked against the property. The rest were kept with this case but were not used.'
+      : 'Your uploaded files were kept with this case but were not used in this report.';
   }
 
   function route() {

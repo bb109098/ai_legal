@@ -44,9 +44,10 @@ LoadCombo = Callable[[str, Dict[str, str]], str]
 class NilamNameError(ValueError):
     """Zero or ambiguous matches. ``candidates`` is a list of (code, name)."""
 
-    def __init__(self, message: str, candidates: Optional[Sequence[Tuple[str, str]]] = None):
+    def __init__(self, message: str, candidates: Optional[Sequence[Tuple[str, str]]] = None, kind: str = ""):
         super().__init__(message)
         self.candidates: List[Tuple[str, str]] = list(candidates or [])
+        self.kind = kind
 
 
 class NilamWardUnresolvedError(NilamNameError):
@@ -86,7 +87,7 @@ def normalize_name(name: str) -> str:
     """Trim, collapse space, case-fold, drop hyphen/dot/comma and a trailing (P)."""
     text = " ".join(str(name or "").split()).casefold()
     text = re.sub(r"\(\s*p\s*\)\s*$", "", text)
-    text = re.sub(r"[-.,]", " ", text)
+    text = re.sub(r"[-.,()]", " ", text)
     return " ".join(text.split())
 
 
@@ -144,20 +145,20 @@ def match_code_or_name(
             if pad_code(kind, row["code"]) == wanted or row["code"] == str(code).strip():
                 return row
     if name in (None, ""):
-        raise NilamNameError("no %s code or name given, or the code is not in the list" % kind, _candidates(rows))
+        raise NilamNameError("no %s code or name given, or the code is not in the list" % kind, _candidates(rows), kind)
     target = normalize_name(name)
     exact = [r for r in rows if normalize_name(r["name"]) == target]
     if len(exact) == 1:
         return exact[0]
     if len(exact) > 1:
-        raise NilamNameError("more than one %s is called '%s'" % (kind, name), _candidates(exact))
+        raise NilamNameError("more than one %s is called '%s'" % (kind, name), _candidates(exact), kind)
 
     near = [r for r in rows if len(target) >= 4 and (target in normalize_name(r["name"]) or normalize_name(r["name"]) in target)
             and len(normalize_name(r["name"])) >= 4]
     if len(near) == 1:
         return near[0]
     if len(near) > 1:
-        raise NilamNameError("'%s' could be more than one %s" % (name, kind), _candidates(near))
+        raise NilamNameError("'%s' could be more than one %s" % (name, kind), _candidates(near), kind)
 
     scored = sorted(
         ((difflib.SequenceMatcher(None, target, normalize_name(r["name"])).ratio(), r) for r in rows),
@@ -169,9 +170,9 @@ def match_code_or_name(
     if kind == "ward":
         raise NilamWardUnresolvedError(
             message + "; the portal's ward list can be incomplete, so give the ward code. No ward is guessed.",
-            _candidates(rows),
+            _candidates(rows), kind,
         )
-    raise NilamNameError(message, _candidates(rows))
+    raise NilamNameError(message, _candidates(rows), kind)
 
 
 def _pick(inputs: Dict[str, Any], kind: str) -> Tuple[Optional[str], Optional[str]]:
@@ -227,19 +228,24 @@ def resolve_codes(inputs: Dict[str, Any], *, load_combo: LoadCombo) -> Dict[str,
 
     survey, subdiv = split_survey(str(inputs.get(FIELD_SURVEY) or ""), inputs.get(FIELD_SUBDIV))
     if not survey:
-        raise NilamNameError("a survey number is required")
-    if subdiv == "":
-        raise NilamNameError("a sub-division is required (use 0 when the survey has none); it is not assumed")
+        raise NilamNameError("a survey number is required", kind=FIELD_SURVEY)
     rows = step("getSurveyNo", cascade_body(**codes))
     hit = [r for r in rows if _unpadded(r["code"]) == survey]
     if not hit:
-        raise NilamNameError("survey %s is not listed for this block" % survey, _candidates(rows))
+        raise NilamNameError("survey %s is not listed for this block" % survey, _candidates(rows), FIELD_SURVEY)
     codes[FIELD_SURVEY] = _unpadded(hit[0]["code"])
 
     rows = step("getSubDivNo", cascade_body(**codes))
+    if subdiv == "":
+        if len(rows) != 1:
+            raise NilamNameError(
+                "a sub-division is required: the deed gives none and the portal lists %d for survey %s" % (len(rows), survey),
+                _candidates(rows), FIELD_SUBDIV)
+        subdiv = _unpadded(rows[0]["code"])
+        warnings.append("the deed gives no sub-division; the portal lists only %s for survey %s, so that was used" % (subdiv, survey))
     hit = [r for r in rows if _unpadded(r["code"]) == subdiv]
     if not hit:
-        raise NilamNameError("sub-division %s is not listed for survey %s" % (subdiv, survey), _candidates(rows))
+        raise NilamNameError("sub-division %s is not listed for survey %s" % (subdiv, survey), _candidates(rows), FIELD_SUBDIV)
     codes[FIELD_SUBDIV] = _unpadded(hit[0]["code"])
 
     return {"codes": codes, "names": names, "warnings": warnings}

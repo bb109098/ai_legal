@@ -825,6 +825,17 @@ def parse_revenue_file(
         return out
 
     if ext == ".pdf":
+        if record_type_hint.strip().upper() in ("", RecordType.TSLR_EXTRACT):
+            try:
+                from nilam_tslr_parse import parse_nilam_tslr_pdf
+
+                tslr = parse_nilam_tslr_pdf(abs_path)
+            except Exception:
+                tslr = {"ok": False}
+            if tslr.get("ok") and tslr.get("records"):
+                for rec in tslr["records"]:
+                    rec["source_file_sha256"] = sha
+                return list(tslr["records"])
         text = _extract_pdf_text(abs_path)
         return [parse_revenue_text(
             text,

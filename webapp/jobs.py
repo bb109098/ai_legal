@@ -108,6 +108,24 @@ def guess_document_kind(text: str, is_pdf: bool = True) -> str:
     return "Document (type not recognised)"
 
 
+REVENUE_INPUT_DIR = "revenue_inputs"
+_DEED_MARKERS = ("sale deed", "settlement deed", "sub registrar", "sub-registrar", "encumbrance", "வில்லங்க", "பதிவு")
+
+
+def revenue_hint(text: str) -> str:
+    """Engine R record type for an uploaded file that clearly is a revenue record, else ''."""
+    t = (text or "").lower()
+    if not t.strip() or any(m in t for m in _DEED_MARKERS):
+        return ""
+    if "town survey land register" in t:
+        return "TSLR_EXTRACT"
+    if "a-register" in t or "a register" in t:
+        return "A_REGISTER"
+    if "chitta" in t or "patta" in t or "பட்டா" in t or "சிட்டா" in t:
+        return "PATTA_CHITTA"
+    return ""
+
+
 def _sniff_ext(head: bytes) -> Optional[str]:
     if head.startswith(b"%PDF"):
         return ".pdf"
@@ -333,11 +351,17 @@ class JobStore:
             path = up_dir / name
             path.write_bytes(data)
             text = _pdf_text_sample(path) if ext == ".pdf" else ""
+            hint = revenue_hint(text) if ext == ".pdf" else ""
+            if hint:
+                rev_dir = self.dir(job_id) / REVENUE_INPUT_DIR
+                rev_dir.mkdir(exist_ok=True)
+                (rev_dir / f"{hint}__{name}").write_bytes(data)
             stored.append({
                 "name": safe_filename(it["filename"]), "stored_as": name, "size": len(data),
                 "sha256": hashlib.sha256(data).hexdigest(),
                 "looks_like": guess_document_kind(text, is_pdf=(ext == ".pdf")),
-                "used_in_report": False,
+                "revenue_hint": hint,
+                "used_in_report": bool(hint),
             })
         job = self.load(job_id)
         job["uploads"] = stored
@@ -397,6 +421,7 @@ class JobRunner:
             "AI_LEGAL_CAPTCHA_MODE": "manual",
             "AI_LEGAL_CAPTCHA_RELAY_DIR": str(job_dir / "relay"),
             "AI_LEGAL_PROGRESS_FILE": str(job_dir / PROGRESS_FILE),
+            "AI_LEGAL_REVENUE_INPUT_DIR": str(job_dir / REVENUE_INPUT_DIR),
         })
         return env
 

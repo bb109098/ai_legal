@@ -306,3 +306,25 @@ def test_log_hidden_outside_test_mode(tmp_path):
     jid = r.json()["id"]
     _wait(c, jid)
     assert c.get(f"/api/jobs/{jid}/log").status_code == 404
+
+
+def test_revenue_hint_only_for_clear_land_records():
+    assert J.revenue_hint("CERTIFICATE EXTRACT FROM THE TOWN SURVEY LAND REGISTER") == "TSLR_EXTRACT"
+    assert J.revenue_hint("Rural Chitta extract Patta No 41") == "PATTA_CHITTA"
+    assert J.revenue_hint("A-Register extract") == "A_REGISTER"
+    assert J.revenue_hint("SALE DEED between ... patta no 41 ... Sub Registrar") == ""
+    assert J.revenue_hint("ENCUMBRANCE CERTIFICATE patta") == ""
+    assert J.revenue_hint("") == ""
+
+
+def test_uploaded_land_record_is_kept_for_the_pipeline_and_marked_used(env, monkeypatch):
+    monkeypatch.setattr(J, "_pdf_text_sample", lambda path: "EXTRACT FROM THE TOWN SURVEY LAND REGISTER")
+    r = _post_live(env, files=[("files", ("tslr.pdf", b"%PDF-1.4\n%fake", "application/pdf"))])
+    assert r.status_code == 200, r.text
+    job = _wait(env, r.json()["id"])
+    up = job["uploads"][0]
+    assert up["revenue_hint"] == "TSLR_EXTRACT" and up["used_in_report"] is True
+    kept = list((env.app.state.store.dir(job["id"]) / "revenue_inputs").iterdir())
+    assert [p.name.split("__")[0] for p in kept] == ["TSLR_EXTRACT"]
+    envs = env.app.state.runner._env(env.app.state.store.dir(job["id"]))
+    assert envs["AI_LEGAL_REVENUE_INPUT_DIR"].endswith("revenue_inputs")

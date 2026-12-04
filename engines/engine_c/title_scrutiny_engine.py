@@ -1732,6 +1732,17 @@ class TitleScrutinyEngine:
                     if not any(os.path.abspath(p) == os.path.abspath(fpath) for p, _ in rev_inputs_files):
                         rev_inputs_files.append((fpath, ""))
 
+        rev_input_dir = (os.environ.get("AI_LEGAL_REVENUE_INPUT_DIR") or "").strip()
+        if rev_input_dir and os.path.isdir(rev_input_dir):
+            for fname in sorted(os.listdir(rev_input_dir)):
+                fpath = os.path.join(rev_input_dir, fname)
+                if not (os.path.isfile(fpath) and os.path.splitext(fname)[1].lower() in (".json", ".pdf", ".txt")):
+                    continue
+                if any(os.path.abspath(p) == os.path.abspath(fpath) for p, _ in rev_inputs_files):
+                    continue
+                m_hint = re.match(r"^(TSLR_EXTRACT|PATTA_CHITTA|NATHAM_PATTA|A_REGISTER|FMB_SKETCH)__", fname)
+                rev_inputs_files.append((fpath, m_hint.group(1) if m_hint else ""))
+
         if rev_inputs_files or revenue_records or revenue_overrides:
             log("\n[PHASE 4B] Engine R — Deterministic TN Revenue & Cadastral Verification (offline)...")
             _eng_r_dir = os.path.join(os.path.dirname(_HERE), "engine_r")

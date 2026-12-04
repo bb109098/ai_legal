@@ -975,3 +975,36 @@ def test_viewchitta_filler_js_never_touches_human_fields_and_make_plan_needs_liv
         pytest.skip("node not installed")
     n = subprocess.run([node, os.path.join(root, "tools", "viewchitta_filler", "filler_test.js")], capture_output=True, text=True)
     assert n.returncode == 0, n.stderr
+
+
+def test_revenue_input_dir_env_files_are_ingested_with_type_hint(tmp_path, monkeypatch):
+    parent, target = _base_chain()
+    parent = copy.deepcopy(parent)
+    target = copy.deepcopy(target)
+    target["registration_particulars"]["sro_name"] = "Trichy Joint 1"
+    target["schedules"][0].update({
+        "district": "Trichy", "taluk": "Tiruchirappalli West", "village": "Ward -AG (K.Abishekapuram)",
+        "raw_text": "Ward AG, Block 14, T.S.No 13, Old S.F.No 173/2H, Plot No. 26",
+    })
+    mort = _make_entry(
+        "1583/2021", "Deposit Of Title Deeds", ["B. Murugan"], ["Test Bank"],
+        date="11-Mar-2021", survey="173/2H", plot="26", pr_docs=["1579/2021"],
+    )
+    run = _write_run(tmp_path, [target, parent], [parent, target, mort])
+    (Path(run) / "ec_query_plan.json").write_text(json.dumps({"queries": [{"query_id": "Q1", "sro_name": "Woriyur", "windows": [{
+        "date_start": "01-Jan-1975", "date_end": "03-Dec-2026", "status": "MATCHED", "search_count": 3, "pdf_record_count": 3}]}]}),
+        encoding="utf-8")
+
+    inbox = tmp_path / "revenue_inputs"
+    inbox.mkdir()
+    (inbox / "TSLR_EXTRACT__01_extract.json").write_text(json.dumps({
+        "fixture_provenance": PROVISIONAL, "district": "Tiruchirappalli", "taluk": "Tiruchirappalli West",
+        "village_or_town": "K.Abishekapuram", "ward": "AG", "block": "14", "ts_no": "13",
+        "old_survey_numbers": ["173/2H"], "hectares": 0, "ares": 17, "sq_meters": 0,
+        "pattadars": ["R. Ganesan"], "land_classification": "Residential House Site", "poramboke_status": "Private",
+    }), encoding="utf-8")
+    monkeypatch.setenv("AI_LEGAL_REVENUE_INPUT_DIR", str(inbox))
+
+    out = run_analyze_only(run, plot="26", log_callback=lambda *_: None)
+    rv = out["report"]["title_scrutiny_audit"]["revenue_verification"]
+    assert rv["records_evaluated_count"] == 1 and rv["records_confirmed_count"] == 1

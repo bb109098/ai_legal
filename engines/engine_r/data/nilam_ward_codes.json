@@ -1,0 +1,11 @@
+{
+  "entries": [
+    {
+      "district": "Tiruchirappalli",
+      "taluk": "Tiruchirappalli West",
+      "ward_letters": "AG",
+      "village": "K.Abishekapuram",
+      "codes": {"district": "15", "taluk": "01", "town": "002", "ward": "017"}
+    }
+  ]
+}
