@@ -345,3 +345,92 @@ Earlier light probes (§8) of the bare ViewMap URL, the trailing-slash URL, a co
 - **FMB host:** `https://collabland-tn.gov.in:443` (`103.59.65.167`). **CollabLand: yes.** Path in the APK is `/CollabLandService/ApprovedMap/ViewMap/pdf/`; query/path params are not yet proven.
 - Rural combo loaders on :8080 are shared by Chitta and FMB and were visible on the wire. FMB then leaves that host and calls CollabLand over HTTPS.
 - No application code was changed in this pass.
+
+## 10. eservices.tn.gov.in public API map (16:07–16:45 IST, 4 Dec 2026)
+
+Status: observed from public HTML/JS only. Draft notes, not a live integration. No tokens, cookies, OTPs, phone numbers, captcha answers, or `secretKey` values are recorded here. No HTTP Toolkit, no Frida, no TLS decryption.
+
+Bala pointed at `eservices.tn.gov.in` (first mentioned as `tneservices.tn.gov.in/api`) as an integrated rural + urban patta platform and later shared a DevTools outline of `POST /api/getIlrLandDetails` (method, status 200, `text/plain;charset=UTF-8`, Bearer + XSRF + nonce + timestamp headers) plus the **field names** of the JSON body. Those live header/body values are **not** copied into this log. The work below is a static read of the public site, to list endpoints and gates.
+
+The typo host `tneservices.tn.gov.in` did not complete TLS (unexpected EOF). The live site is `https://eservices.tn.gov.in`.
+
+### 10.1 What was fetched
+
+- `GET /` → 302 `/login/CitizenServices.html` (citizen landing page).
+- Linked public JS/CSS, including `/login/js/common.js`, `/login/js/feesdetails.js` (~35 KB, fee pages), `/login/js/dropdown.js` (~117 KB, the extract client).
+- Related public pages: `/login/feedetails.html`, land-mutation stats pages, help.
+- `/login/ViewChitta.html` and `/eservices_demo/login/ViewChitta.html` (same length; only a server-rendered clock string differed). Title: “Patta / Chitta Form”. This is the single form used for ILR and the other extracts.
+- `ViewChitta.js` is referenced next to that HTML but returned **HTTP 404**. Live logic is in `dropdown.js`.
+- A few HEAD probes of likely paths (`/api/`, `/api/getIlrLandDetails`, `/csrf`, `/robots.txt`, guessed HTML names). `HEAD /api/getIlrLandDetails` without a session returned 403. `HEAD /api/` returned 403.
+- One unauthenticated `GET /api/menu/open?id=8` (no Bearer). HTTP 200 JSON with `data.redirectUrl` pointing at `null/eservices_demo/login/ViewChitta.html`. The `null` prefix is a missing server base URL. The working pages are `/login/ViewChitta.html` and `/eservices_demo/login/ViewChitta.html`.
+
+**Not called:** `/api/auth/token`, `/api/auth/otp-token`, `/api/getotp`, `/api/VerifyOtp`, captcha endpoints, `POST /api/data`, `POST /api/getIlrLandDetails`, the other extract POSTs, or any `/dashboard/` table/RPC.
+
+### 10.2 How the portal is organised
+
+Landing-page service cards call `GET /api/menu/open?id={1..11}`, then the browser follows `redirectUrl`. `ViewChitta.html` calls `GET /api/menu/current` (session cookie) and sets `#formType` / `#actionid`. Menu 8 is **Integrated Land Record**, `formType=ilr`, `actionid=AC08`, and is the only card that covers **both rural and urban** on one form. Menus 1–2 and 5 are rural/natham (Chitta, A-register, FMB). Menus 6–7 are urban TSLR extract / TSLR sketch. Apply Online Patta Transfer is a plain link to `https://tamilnilam.tn.gov.in/citizen/`, not this `/api` surface.
+
+The shared base in `common.js` is `var url = "https://eservices.tn.gov.in/"`.
+
+### 10.3 Auth pattern (high level)
+
+1. `GET /csrf` — JSON token, then the `XSRF-TOKEN` cookie is used as header `X-XSRF-TOKEN`.
+2. `GET /api/auth/token` with a **static `secretKey` header embedded in the public JS** (same value in `dropdown.js` and `feesdetails.js`) returns a short-lived general Bearer (`data.token`). **The key and any minted JWT stay out of this log and out of the repo.**
+3. Protected calls also send `timestamp` and `nonce` headers (`Date.now()` and `Date.now() + '-' + random base36`). Cookies are included.
+4. For OTP-gated extracts, `POST /api/auth/otp-token` (general Bearer + `mobileno`) mints an OTP-scoped token used only on `POST /api/getotp` and `POST /api/VerifyOtp`. After verify, extract POSTs go back to the general Bearer and put the OTP value in the body field **`ono`** (order-copy uses FormData **`otpno`**). `ono` is the OTP, not an order number.
+
+DevTools `Referer: https://eservices.tn.gov.in/` with no path matches the site’s `Referrer-Policy: strict-origin`.
+
+### 10.4 Endpoints found in the public JS
+
+Land extracts (all require a general Bearer). **None of these is both OTP-free and captcha-free:**
+
+| Method | Path | Used for | Gate in the UI |
+|---|---|---|---|
+| POST | `/api/getIlrLandDetails` | Menu 8 ILR, rural + urban, JSON body | **OTP, no captcha** |
+| POST | `/api/getLandDetails` | Chitta, Areg, FMB, TSLR, TSLR_map, Poramboke | Chitta/Areg: **OTP + captcha**. FMB/TSLR/TSLR_map: **OTP**. Poramboke: **captcha only** |
+| POST | `/api/getLandDetailsNameWise` | Chitta search-by-name pre-step | OTP |
+| POST | `/api/VerifyPattaChittaTSLR` | Menu 3 verify by ref no | **OTP, no captcha** |
+| POST | `/api/getOrderCopy` | Menu 10 patta order copy | **OTP + captcha** |
+| POST | `/api/getApplicationStatus` | Menu 9 | **Captcha, no OTP** |
+| POST | `/api/getFieldBoundaryMap` | Menu 11 F-line | **Captcha, no OTP** |
+
+Supporting:
+
+| Method | Path | Role | Gate in the JS |
+|---|---|---|---|
+| GET | `/csrf` | CSRF bootstrap | None |
+| GET | `/api/auth/token` | General Bearer | Static `secretKey` header |
+| POST | `/api/auth/otp-token` | OTP-scoped Bearer | Mobile number |
+| POST | `/api/getotp` | Send SMS | OTP-scoped Bearer |
+| POST | `/api/VerifyOtp` | Confirm OTP | OTP-scoped Bearer |
+| POST | `/api/CaptchaArith` | Arithmetic captcha image | After OTP for some menus; on load for others |
+| POST | `/api/getAudioCaptcha?identifier=` | Audio captcha | Captcha already loaded |
+| GET | `/api/menu/open?id=` | Service redirect | None in the JS |
+| GET | `/api/menu/current` | Current menu id | Session cookie |
+| POST | `/api/data` | District / taluk / village / ward / block / survey / subdiv lists | General Bearer + CSRF only (not live-tested) |
+| POST | `/api/getFeeDetails` | Fee table (`/login/feedetails.html`) | General Bearer; no OTP |
+| POST | `/api/getUrbanTaluks` | Urban taluks on the fees page | General Bearer; no OTP |
+| GET | `/api/downloadCircular?file=` | Circular PDF | Plain GET or Bearer GET, depending on the page |
+
+ILR JSON field names (menu 8): `district`, `taluk`, `village`, `ltype`, `opt_type`, `survey`, `subdiv`, `formtype` (`ilr`), `ward`, `block`, `area_flag` (`R`/`U`), `reg_flag`, `mobileno`, `lang`, `ono`. For ILR, village dropdown values look like `{code}/{R|U}`; `area_flag` is taken from that suffix. Urban subdiv values look like `{subdiv}:{reg_flag}`. Rural ILR sends `opt_type=sur` and a land-type radio; urban ILR sends ward + block and no land type. An owner-observed 200 on this endpoint confirmed that field set (body not copied here) and `content-type: text/plain;charset=UTF-8`. The UI treats a non-JSON success body as the extract and a JSON `{ statusCode: false }` as an error.
+
+### 10.5 CollabLand from this portal
+
+FMB and urban TSLR sketch (`formtype` `fmb` / `TSLR_map`) still POST `/api/getLandDetails` (OTP-gated). A success token is opened as:
+
+- Rural FMB: `https://collabland-tn.gov.in/APIServices/rest/Collabland/FMBReportToken?state=33&token=…`
+- Urban TSLR sketch: `https://collabland-tn.gov.in/CollabLandUrban/rest/Collabland/FMBReportToken?state=33&token=…`
+
+`state=33` is hard-coded. This is a **different** contract from the official TN Nilam app, which uses `/CollabLandService/ApprovedMap/ViewMap/pdf/` and does not call `FMBReportToken` (§9.4).
+
+### 10.6 Other host note
+
+`GET /dashboard/` returned a PostgREST OpenAPI document (swagger 2.0), not a citizen dashboard. The schema names an SMS/OTP log table and an RPC `gettaluk`. This is **not** the land-records API. No rows were fetched. Do not query it.
+
+### 10.7 Takeaway
+
+- **eservices.tn.gov.in is a real integrated rural + urban patta/ILR web API**, centred on `POST /api/getIlrLandDetails` for menu 8 and `POST /api/getLandDetails` for the older single-area extracts.
+- **It is not captcha-free in the TNREGINET REST / urban TSLR-PDF sense.** ILR, FMB, and TSLR require a mobile OTP. Chitta and A-register require OTP and then a captcha. Master-data `/api/data` has no OTP/captcha in the JS but still needs the general Bearer and was not live-tested; it is not an extract.
+- **Do not wire these extract endpoints into the product** in this pass. Full field list, auth flow, and open questions: `docs/CURSOR_ESERVICES_ILR_API.md`.
+- No application code was changed in this pass.
