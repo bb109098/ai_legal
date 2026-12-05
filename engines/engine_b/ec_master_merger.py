@@ -48,14 +48,24 @@ class ECMasterMerger:
 
     @staticmethod
     def _harvest_target_unit(pr_lineage_deeds: List[Dict[str, Any]]) -> str:
-        """Plot/flat id from structured fields or schedule remarks. Never invent a default (historically "26")."""
+        """Plot/flat id from structured fields or schedule remarks. Never invent a default (historically "26").
+
+        Structured ``plot_no`` / ``flat_no`` always win over remarks scraping. Remarks often
+        embed Boundary Details that name *neighbouring* plots (e.g. east: Plot 20 while the
+        deed itself is Plot 19) — preferring remarks first falsely retargets the whole ledger.
+        """
+        # 1) Authoritative schedule fields from the deed extract
+        for d in pr_lineage_deeds or []:
+            for s in d.get("schedules") or []:
+                for cand in (s.get("flat_no"), s.get("plot_no")):
+                    unit = normalize_unit(cand or "")
+                    if unit:
+                        return unit
+        # 2) Remarks fallback (parse_remarks_identity already strips Boundary Details)
         for d in pr_lineage_deeds or []:
             for s in d.get("schedules") or []:
                 ident = parse_remarks_identity(str(s.get("schedule_remarks_full") or ""))
-                for cand in (
-                    ident.get("flat"), ident.get("plot"), ident.get("unit"),
-                    s.get("flat_no"), s.get("plot_no"),
-                ):
+                for cand in (ident.get("flat"), ident.get("plot"), ident.get("unit")):
                     unit = normalize_unit(cand or "")
                     if unit:
                         return unit

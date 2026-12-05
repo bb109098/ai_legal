@@ -1309,6 +1309,19 @@ class TitleScrutinyEngine:
                 cat = cat_of.get(d_id) or T.classify_nature(cls._tx_nature(tx), cls._tx_text(tx))
                 tr = traces.get(d_id) or {}
                 f_entry = funnel_by_doc.get(d_id) or {}
+                # Funnel already proved this row is a companion / unrelated / road gift, etc.
+                # Never surface it as a post-target "doubt" on the customer report.
+                if f_entry.get("bucket") == "ELIMINATED":
+                    continue
+                if (f_entry.get("audit_code") or "") in (
+                    "EXCLUDED_COMPANION_PLOT",
+                    "EXCLUDED_COMPANION_FLAT",
+                    "EXCLUDED_UNRELATED_SURVEY",
+                    "EXCLUDED_DISJOINT_SUBDIVISION",
+                    "EXCLUDED_ROAD_OSR_GIFT",
+                    "EXCLUDED_BOUNDARY_RULE_OF_TWO",
+                ):
+                    continue
                 execs_raw = T.party_names(tx, "executants")
                 by_target_owner = any(T.parties_match(o, e)[0] for o in target_owners for e in execs_raw)
                 by_chain_owner = any(T.parties_match(c, e)[0] for c in chain_party_names for e in execs_raw)

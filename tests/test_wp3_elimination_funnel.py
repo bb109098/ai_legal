@@ -792,10 +792,39 @@ def test_missing_plot_number_with_shared_survey_is_parked():
     e = res["entries"][0]
     # May be Rule-of-Two eliminated only if all 6 conditions pass; with target plot present
     # and cand plot missing, disposition is INSUFFICIENT_EVIDENCE. Rule-of-Two can still
-    # eliminate when boundaries clearly differ — either PARKED or boundary-rule eliminate
+    # eliminate when boundaries clearly differ â€” either PARKED or boundary-rule eliminate
     # is acceptable, but NEVER companion-plot without an explicit plot number.
     assert e["audit_code"] != CODE_EXCLUDED_COMPANION_PLOT
     if e["bucket"] == BUCKET_ELIMINATED:
         assert e["audit_code"] == CODE_EXCLUDED_BOUNDARY_RULE_OF_TWO
     else:
         assert e["bucket"] == BUCKET_PARKED
+
+
+def test_smaller_uds_on_parent_survey_is_unrelated_not_parent():
+    """Doc 208-style: layout house plot must not treat apartment UDS on parent SF as PARENT."""
+    target_fp = _target_plot_fp()
+    uds = _make_tx(
+        "2297/2013",
+        "Sale",
+        survey="173/2",  # parent of target 173/2H
+        plot="",
+        extent_sqft=420.0,
+        property_type="Undivided Share",
+        executants=["UTHAMAN"],
+        claimants=["THIRD PARTY"],
+    )
+    # Force UDS extent kind like real apartment EC rows
+    uds["schedules"][0]["property_type"] = "Undivided Share"
+    cmp = T.compare_identity(target_fp, T.fingerprint(uds))
+    assert cmp["disposition"] == "UNRELATED_PARCEL"
+    assert cmp["survey_relation"] == "PARENT"
+    res = ECEliminationFunnel.run(
+        [uds],
+        target_fp,
+        pr_chain_doc_ids={"1579/2021"},
+        chain_parties=["B. Murugan"],
+    )
+    e = res["entries"][0]
+    assert e["bucket"] == BUCKET_ELIMINATED
+    assert e["audit_code"] == CODE_EXCLUDED_UNRELATED_SURVEY

@@ -828,9 +828,33 @@ def compare_identity(target: Dict[str, Any], cand: Dict[str, Any], cites_chain: 
     elif not t_plot or not cand["plot"]:
         # Target has an explicit plot/flat but candidate does not → never promote to SAME
         # on survey/extent alone (standard layout trap).
+        cand_is_uds_or_flat = (
+            cand.get("property_class") in ("FLAT_APARTMENT", "UNDIVIDED_SHARE")
+            or cand.get("extent_kind") == "UDS"
+            or bool(cand.get("flat"))
+        )
+        target_is_layout_plot = (
+            target_has_unit
+            and target.get("property_class") not in ("FLAT_APARTMENT", "UNDIVIDED_SHARE")
+            and target.get("extent_kind") != "UDS"
+        )
+
+        def _parent_ok() -> bool:
+            """Parent only when candidate looks like larger pre-subdivision land — never a
+            smaller UDS/flat sale that merely cites a parent SF number."""
+            if target_is_layout_plot and cand_is_uds_or_flat:
+                return False
+            if ext_ratio is not None and ext_ratio < 0.97:
+                return False
+            return True
+
         if target_has_unit and not cand["plot"] and not cand.get("flat"):
             if s_rel == "PARENT" or (s_rel == "SAME" and ext_ratio is not None and ext_ratio > 1.5):
-                disp = "PARENT_PARCEL" if (ext_ratio is None or ext_ratio > 1.03) else "INSUFFICIENT_EVIDENCE"
+                if _parent_ok():
+                    disp = "PARENT_PARCEL" if (ext_ratio is None or ext_ratio > 1.03) else "INSUFFICIENT_EVIDENCE"
+                else:
+                    # UDS / smaller unit on a parent SF list → not our parent tract
+                    disp = "UNRELATED_PARCEL"
             elif s_rel == "SIBLING":
                 disp = "SIBLING_OR_REMAINDER"
             elif s_rel == "DIFFERENT":
@@ -840,7 +864,10 @@ def compare_identity(target: Dict[str, Any], cand: Dict[str, Any], cites_chain: 
         elif strong_boundary and survey_ok and (ext_ratio is None or 0.97 <= ext_ratio <= 1.03):
             disp = "SAME_PARCEL"
         elif s_rel == "PARENT" or (s_rel == "SAME" and ext_ratio is not None and ext_ratio > 1.5):
-            disp = "PARENT_PARCEL" if (ext_ratio is None or ext_ratio > 1.03) else "INSUFFICIENT_EVIDENCE"
+            if _parent_ok():
+                disp = "PARENT_PARCEL" if (ext_ratio is None or ext_ratio > 1.03) else "INSUFFICIENT_EVIDENCE"
+            else:
+                disp = "UNRELATED_PARCEL" if cand_is_uds_or_flat else "INSUFFICIENT_EVIDENCE"
         elif s_rel == "SIBLING":
             disp = "SIBLING_OR_REMAINDER"
         elif names_target_plot:

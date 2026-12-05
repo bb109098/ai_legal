@@ -117,6 +117,39 @@ def test_parse_boundaries_prefix_variants(raw, expect):
     assert {s: b[s] for s in SIDES} == expect
 
 
+def test_mid_text_tamil_prefix_with_village_preamble_parses_four_sides():
+    """Doc 208/2005 style: village name then தெற்கில் X,, கிழக்கில் Y,, … (was UNPARSED)."""
+    raw = (
+        "கிருஷ்ணாபுரம் ெதற்கில் பிளாட் நம்பர் 18,, கிழக்கில் பிளாட் நம்பர் 20,, "
+        "ேமற்கில் 30அடி ேலஅவுட் ேராடு,, வடக்கில் 30அடி ேலஅவுட் ேராடு,"
+    )
+    b = X._parse_boundaries(raw)
+    assert b["layout_family"] == "PREFIX_LABEL"
+    assert b["south"] == "பிளாட் நம்பர் 18"
+    assert b["east"] == "பிளாட் நம்பர் 20"
+    assert "ரோடு" in b["west"] and "ரோடு" in b["north"]
+    # Idempotent on already-logical Unicode (JSON re-parse must not corrupt)
+    b2 = X._parse_boundaries(
+        "கிருஷ்ணாபுரம் தெற்கில் பிளாட் நம்பர் 18,, கிழக்கில் பிளாட் நம்பர் 20,, "
+        "மேற்கில் 30அடி லேஅவுட் ரோடு,, வடக்கில் 30அடி லேஅவுட் ரோடு,"
+    )
+    assert b2["layout_family"] == "PREFIX_LABEL" and all(b2[s] for s in SIDES)
+
+
+def test_trailing_paren_shorthand_parses_four_sides():
+    """Doc 124/1987 style: landmark (கி), landmark (மே), …"""
+    raw = (
+        "சர்வே 142/3A நிர் ஸ்தலத்துக்கும் (கி), ஆருளப்பிள்ளை நிலத்துக்கும் "
+        "சுப்பு போயன் நிலத்துக்கும் (மே), தென்வடல் ரோட்டுக்கும் (வ), "
+        "பெரியகுளம் கண்மாய் நீர் பிடிப்புக்கும் எம் அகரமுத்து நிலத்துக்கும் (தெ)"
+    )
+    b = X._parse_boundaries(raw)
+    assert b["layout_family"] == "SHORTHAND_TRAILING"
+    assert all(b[s] for s in SIDES)
+    assert "142/3A" in b["east"]
+    assert "தென்வடல்" in b["north"]
+
+
 def test_glued_direction_word_and_aforesaid_is_not_west():
     # 2436/2004 as printed: "...நிலத்திற்குவடக்கு" glued to the dative ending
     b = X._parse_boundaries("\u0b8e.\u0bc6\u0b95\u0bbe\u0b9f\u0bc1\u0baa\u0bcd\u0baa\u0bb5\u0bb0\u0bcd \u0ba8\u0bbf\u0bb2\u0ba4\u0bcd\u0ba4\u0bbf\u0bb1\u0bcd\u0b95\u0bc1\u0bb5\u0b9f\u0b95\u0bcd\u0b95\u0bc1, \u0bae\u0bc0\u0ba9\u0bbe\u0b9f\u0bcd\u0b9a\u0bbf \u0ba8\u0bbf\u0bb2\u0ba4\u0bcd\u0ba4\u0bbf\u0bb1\u0bcd\u0b95\u0bc1 \u0bc6\u0ba4\u0bb1\u0bcd\u0b95\u0bc1,\n\u0bc6\u0baa\u0bbe\u0ba4\u0bc1\u0baa\u0bbe\u0bc8\u0ba4\u0b95\u0bcd\u0b95\u0bc1 \u0bc7\u0bae\u0bb1\u0bcd\u0b95\u0bc1, \u0b9a\u0bbf\u0ba4\u0bae\u0bcd\u0baa\u0bb0\u0bae\u0bcd \u0ba8\u0bbf\u0bb2\u0ba4\u0bcd\u0ba4\u0bbf\u0bb1\u0bcd\u0b95\u0bc1 \u0b95\u0bbf\u0bb4\u0b95\u0bcd\u0b95\u0bc1")

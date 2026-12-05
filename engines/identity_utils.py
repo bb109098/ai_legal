@@ -165,9 +165,19 @@ def parse_remarks_identity(text: str) -> Dict[str, str]:
     """Pull explicit flat/plot/ward/block/TS/floor/apartment/UDS cues from remarks text.
 
     Searches remarks only (not boundary text: neighbouring plots live there).
+    When schedule_remarks_full has Boundary Details pasted in, that section is stripped
+    first so east/west neighbour plot numbers cannot override the deed's own plot.
     """
     t = _ws(text)
     out: Dict[str, str] = {}
+    if not t:
+        return out
+    # Drop appended boundary blocks — neighbour plot numbers are not the subject unit.
+    t = re.split(
+        r"(?i)Boundary\s*Details\s*:|எல்லை\s*விவர(?:ங்கள்)?\s*:",
+        t,
+        maxsplit=1,
+    )[0].strip()
     if not t:
         return out
 

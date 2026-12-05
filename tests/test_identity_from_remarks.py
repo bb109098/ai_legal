@@ -125,3 +125,19 @@ def test_merger_never_defaults_target_plot_to_26():
     assert ECMasterMerger._harvest_target_unit(deeds) == "C-1319"
     assert ECMasterMerger._harvest_target_unit([]) == ""
     assert ECMasterMerger._harvest_target_unit([{"schedules": [{}]}]) == ""
+
+
+def test_remarks_boundary_details_do_not_steal_neighbour_plot_as_target():
+    """Doc 208/2005: structured Plot 19 must win; Boundary Details Plot 20 must not."""
+    remarks = (
+        "Plot No./மனை எண் : 19 Boundary Details: கிருஷ்ணாபுரம் தெற்கில் பிளாட் நம்பர் 18,, "
+        "கிழக்கில் பிளாட் நம்பர் 20,, மேற்கில் 30அடி லேஅவுட் ரோடு,, வடக்கில் 30அடி லேஅவுட் ரோடு,"
+    )
+    ident = parse_remarks_identity(remarks)
+    assert ident.get("plot") == "19"
+    # Structured field always preferred over remarks
+    deeds = [{"schedules": [{"plot_no": "19", "schedule_remarks_full": remarks}]}]
+    assert ECMasterMerger._harvest_target_unit(deeds) == "19"
+    # Even remarks-only harvest must ignore neighbour Plot 20 inside Boundary Details
+    deeds2 = [{"schedules": [{"plot_no": "", "schedule_remarks_full": remarks}]}]
+    assert ECMasterMerger._harvest_target_unit(deeds2) == "19"

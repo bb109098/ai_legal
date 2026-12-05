@@ -176,18 +176,32 @@ class PDFDeterministicExtractor:
     def normalize_tamil_unicode(cls, text: str) -> str:
         """
         Normalizes raw visual-order Tamil font glyph sequences extracted from PDFs:
-        1. Swaps pre-vowel signs (\u0BC6, \u0BC7, \u0BC8) placed before consonants (\u0B95-\u0BB9)
-           so that standard Unicode ordering (consonant + vowel sign) is maintained.
-           e.g. 'ேமற்கு' -> 'மேற்கு', 'ெதற்கு' -> 'தெற்கு', 'ேராடு' -> 'ரோடு', 'மைன' -> 'மனை'.
-        2. Repairs displaced U+0BC0 ('ீ') combining marks and composes two-part vowel signs via NFC.
+        1. Swaps orphaned pre-vowel signs (\u0BC6, \u0BC7, \u0BC8) that appear BEFORE their
+           consonant (not already attached to a preceding consonant). Idempotent on logical
+           Unicode — must NOT corrupt already-correct words like 'தெற்கில்' / 'பெரியகுளம்'.
+           e.g. 'ேமற்கு' -> 'மேற்கு', 'ெதற்கு' -> 'தெற்கு', 'ேராடு' -> 'ரோடு'.
+        2. Repairs the common PDF glyph '…ைன' (visual) -> '…னை' (logical), e.g. 'மைன' -> 'மனை'.
+        3. Repairs displaced U+0BC0 ('ீ') combining marks and composes two-part vowels via NFC.
 
-        NOTE: Call this ONLY once on raw visual-order PDF text. For already-extracted logical
-        Unicode text (JSON/HTML), call ``repair_displaced_tamil_marks`` which is idempotent.
+        Safe to call on raw PDF text and on already-extracted JSON/HTML strings.
         """
         if not text:
             return ""
         text = re.sub('[​‌‍﻿]', '', text)
-        swapped = re.sub(r'([\u0BC6\u0BC7\u0BC8])([\u0B95-\u0BB9])', r'\2\1', text)
+        # Only swap pre-base vowels that are NOT already the vowel of the previous consonant.
+        # A blind V+C swap re-corrupts logical text: 'தெற்கில்' -> 'தறெ்கில்', 'பெரிய' -> 'பரெிய'.
+        swapped = re.sub(
+            r'(?<![\u0B95-\u0BB9])([\u0BC6\u0BC7\u0BC8])([\u0B95-\u0BB9])',
+            r'\2\1',
+            text,
+        )
+        # Visual-order 'ைன' (mai-na glyph order) -> logical 'னை' (e.g. மைன -> மனை).
+        # Scoped to ன so logical words like 'கைகள்' are not disturbed.
+        swapped = re.sub(
+            r'([\u0B95-\u0BB9])\u0BC8\u0BA9',
+            lambda m: m.group(1) + "\u0BA9\u0BC8",
+            swapped,
+        )
         return cls.repair_displaced_tamil_marks(swapped)
 
     @classmethod
@@ -1785,32 +1799,79 @@ class PDFDeterministicExtractor:
             dirs["layout_family"] = "EMPTY_ON_CERTIFICATE" if text else ""
             return dirs
 
-        # 1. Shorthand notation check: (வ), (தெ), (கி), (மே), (E), (W), (N), (S)
+        def _assign_cardinal(cardinal: str, val: str) -> None:
+            c = (cardinal or "").strip()
+            cu = c.upper()
+            if cu in ("கி", "கிழ", "E") or c.startswith("கி"):
+                dirs["east"] = val
+            elif cu in ("மே", "ேம", "W") or c.startswith("மே") or c.startswith("ேம"):
+                dirs["west"] = val
+            elif cu in ("வ", "வட", "N") or c.startswith("வ"):
+                dirs["north"] = val
+            elif cu in ("தெ", "ெத", "S") or c.startswith("தெ") or c.startswith("ெத"):
+                dirs["south"] = val
+
+        # 1a. Shorthand BEFORE landmark: (வ) X, (தெ) Y ...
         shorthands = list(re.finditer(r'\(\s*(வ|வட|ெத|தெ|கி|கிழ|ேம|மே|[EWNSewns])\s*\)[\s\-ல்:]*([^,(]+)', text))
         if shorthands:
             for m in shorthands:
-                cardinal = m.group(1).strip().upper()
                 val = _clean_val(m.group(2))
-                if cardinal in ['கி', 'கிழ', 'E']: dirs['east'] = val
-                elif cardinal in ['ேம', 'மே', 'W']: dirs['west'] = val
-                elif cardinal in ['வ', 'வட', 'N']: dirs['north'] = val
-                elif cardinal in ['ெத', 'தெ', 'S']: dirs['south'] = val
-            dirs["layout_family"] = "SHORTHAND"
+                if val:
+                    _assign_cardinal(m.group(1), val)
+            if any(dirs[s] for s in ("east", "west", "north", "south")):
+                dirs["layout_family"] = "SHORTHAND"
+                return dirs
+
+        # 1b. Trailing shorthand AFTER landmark (older deeds): "ஸ்தலத்துக்கும் (கி), ரோட்டுக்கும் (வ)"
+        trailing_hits = 0
+        for part in re.split(r'[,;]+', text):
+            part = part.strip()
+            if not part:
+                continue
+            tm = re.search(
+                r'^(.*?)\(\s*(வ|வட|ெத|தெ|கி|கிழ|ேம|மே|[EWNSewns])\s*\)\s*$',
+                part,
+            )
+            if not tm:
+                continue
+            val = _clean_val(tm.group(1))
+            if not val:
+                continue
+            _assign_cardinal(tm.group(2), val)
+            trailing_hits += 1
+        if trailing_hits >= 2 and any(dirs[s] for s in ("east", "west", "north", "south")):
+            dirs["layout_family"] = "SHORTHAND_TRAILING"
             return dirs
+        # Reset any partial trailing assignments before trying word-based families
+        if trailing_hits:
+            dirs["east"] = dirs["west"] = dirs["north"] = dirs["south"] = ""
 
         # a direction word starts a word, or is glued to a dative ending ("நிலத்திற்குவடக்கு")
         dir_any = r'(?:(?<![\u0B80-\u0BFFA-Za-z])|(?<=கு)|(?<=கும்))(?:' + '|'.join(f'(?P<{k}>{v})' for k, v in cls.BOUNDARY_DIR_WORDS.items()) + ')'
         dir_plain = r'(?<![\u0B80-\u0BFFA-Za-z])(?:' + '|'.join(cls.BOUNDARY_DIR_WORDS.values()) + ')'
 
+        # 2. PREFIX family: direction label THEN landmark
+        #    Also accepts a short preamble (village / layout name) before the first label —
+        #    e.g. "கிருஷ்ணாபுரம் தெற்கில் பிளாட் நம்பர் 18,, கிழக்கில் …"
+        labels = []
+        for m in re.finditer(r'(?:' + dir_any + r')(?![\u0B80-\u0BFFA-Za-z])', text, re.I):
+            before = text[:m.start()].rstrip()
+            after = text[m.end():]
+            # Suffix-style: direction ends the phrase (landmark BEFORE dir) — skip here
+            if re.match(r'^\s*([,;.]|$)', after):
+                continue
+            if (
+                not before
+                or before[-1] in ',;.'
+                or re.search(r'(?:\bAND|&|மற்றும்)$', before, re.I)
+                or re.match(r'\s*(?::|BY\b|-)', after, re.I)
+                or re.match(r'(?:\s+|[.:\-])+\S', after)
+            ):
+                labels.append(m)
 
-        # 2. PREFIX family: the text starts with a direction label
-        if re.match(r'^\s*' + dir_plain + r'(?![\u0B80-\u0BFFA-Za-z])', text, re.I):
-            labels = []
-            for m in re.finditer(r'(?:' + dir_any + r')(?![\u0B80-\u0BFFA-Za-z])', text, re.I):
-                before = text[:m.start()].rstrip()
-                if (not before or before[-1] in ',;.' or re.search(r'(?:\bAND|&|மற்றும்)$', before, re.I) or
-                        re.match(r'\s*(?::|BY\b|-)', text[m.end():], re.I)):
-                    labels.append(m)
+        starts_with_dir = bool(re.match(r'^\s*' + dir_plain + r'(?![\u0B80-\u0BFFA-Za-z])', text, re.I))
+        # Preamble + mid-text prefixes: need at least 2 directional labels with content after them
+        if starts_with_dir or len(labels) >= 2:
             raw_vals = []
             for i, m in enumerate(labels):
                 side = next(k for k in cls.BOUNDARY_DIR_WORDS if m.group(k))
@@ -1826,6 +1887,7 @@ class PDFDeterministicExtractor:
                     vv = raw_vals[j][1].strip(' ,;:-')
                 resolved.append((side, vv))
             relative_en = False
+            filled = 0
             for side, v in resolved:
                 ofm = re.match(r'^OF\b\s*', v, re.I)
                 if ofm:
@@ -1836,12 +1898,17 @@ class PDFDeterministicExtractor:
                 val = _clean_val(v)
                 if val and not dirs[side]:
                     dirs[side] = val
+                    filled += 1
                 elif val and val not in dirs[side]:
                     dirs[side] = dirs[side] + "; " + val
-            if relative_en:
-                dirs["direction_convention"] = "ENGLISH_OF_RELATIVE"
-            dirs["layout_family"] = "PREFIX_LABEL"
-        else:
+            if filled or any(dirs[s] for s in ("east", "west", "north", "south")):
+                if relative_en:
+                    dirs["direction_convention"] = "ENGLISH_OF_RELATIVE"
+                dirs["layout_family"] = "PREFIX_LABEL"
+            else:
+                # Labels found but no values — fall through to suffix
+                dirs["east"] = dirs["west"] = dirs["north"] = dirs["south"] = ""
+        if dirs["layout_family"] != "PREFIX_LABEL":
             # 3. SUFFIX family: "<landmark> <direction>" phrases, each ending at , ; . or end of text
             ends = list(re.finditer(r'(?:' + dir_any + r')(?=\s*(?:[,;\.]|$))', text, re.I))
             if ends:
