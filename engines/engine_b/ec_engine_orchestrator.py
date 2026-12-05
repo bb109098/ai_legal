@@ -753,6 +753,7 @@ class ECEngineOrchestrator:
                 # Live client: UUID stays in a gitignored local file and is not logged.
                 active_client = RestEcClient(device_uuid=load_or_create_device_uuid())
             count_source = None
+            _site_counter = None
             if rest_client is None and os.environ.get("AI_LEGAL_EC_COUNT_SOURCE", "website").strip().lower() != "rest":
                 from engines.engine_b.ec_website_counter import WebsiteCountSource
                 _site_counter = WebsiteCountSource(
@@ -771,6 +772,13 @@ class ECEngineOrchestrator:
                 ledger=ledger,
                 count_source=count_source,
             )
+            # Keep the Pass-1 captcha session available for a later Delta EC HTML count
+            # (new village/survey from a fetched PR). Village/survey still follow that later union.
+            if _site_counter is not None:
+                try:
+                    _site_counter.release_session_for_reuse()
+                except Exception:
+                    pass
             rest_summary["enabled"] = True
             plan["rest_ec"] = {k: v for k, v in rest_summary.items() if k != "enabled"}
             for path in rest_summary.get("pdf_paths") or []:

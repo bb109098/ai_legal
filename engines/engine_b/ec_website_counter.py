@@ -127,6 +127,29 @@ class WebsiteCountSource:
         if self._log:
             self._log(message)
 
+    def release_session_for_reuse(self) -> bool:
+        """Put the live captcha-verified session back so a later Delta EC HTML count can reuse it.
+
+        Village/survey for the next count still come from that later union; only the
+        security-code session is preserved (no second captcha when the jar is still valid).
+        """
+        if self._session is None or not self._ss:
+            return False
+        setter = getattr(self.portal, "set_primed_session", None)
+        if not callable(setter):
+            return False
+        try:
+            setter(self._session, self._ss)
+        except Exception as exc:
+            self.log("      [!] website count could not keep the captcha session for reuse: %s" % exc)
+            return False
+        self.log(
+            "      [website count] kept the captcha-verified website session for a later Delta EC "
+            "record-count check (village/survey will follow the new geography)."
+        )
+        self._session, self._ss = None, None
+        return True
+
     def _daily_limit_error(self) -> Exception:
         return WebsiteDailyLimit("the website search budget for today is used up")
 

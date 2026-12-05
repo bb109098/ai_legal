@@ -587,22 +587,49 @@ def _build_observations_and_requisitions(
                 f"verify the earlier root of title."
             )
 
-    # 5b. Rule-pruned prior deeds (30-year 3+ transfer cutoff / subsequent-sale layout fan-out)
+    # 5b. Prior deeds fetched but kept without Delta EC (older than 30y + 3 transfers), or legacy prune notes
     pruning = audit.get("pr_pruning_summary") if isinstance(audit.get("pr_pruning_summary"), dict) else {}
     pruned_list = pruning.get("pruned_pr_deeds") or []
-    cutoff_docs = [str(p.get("doc_id") or "") for p in pruned_list if p.get("reason_code") == "SKIPPED_30YR_TRANSFER_CUTOFF" and p.get("doc_id")]
+    kept_no_delta = [
+        str(p.get("doc_id") or "")
+        for p in pruned_list
+        if p.get("doc_id") and (
+            p.get("reason_code") in ("PR_DEED_KEPT_WITHOUT_DELTA_EC", "SKIPPED_30YR_TRANSFER_CUTOFF")
+            or p.get("legacy_reason_code") == "SKIPPED_30YR_TRANSFER_CUTOFF"
+        )
+    ]
     layout_skip_docs = [str(p.get("doc_id") or "") for p in pruned_list if p.get("reason_code") == "SKIPPED_LAYOUT_FANOUT_SUBSEQUENT_SALE" and p.get("doc_id")]
-    if cutoff_docs:
+    if kept_no_delta:
         observations.append(
-            f"Earlier prior deed(s) older than 30 years ({', '.join(_fmt_doc_prose(d) for d in cutoff_docs[:6])}) "
-            "were not separately fetched because three or more registered title transfers were already verified "
-            "within the last 30 years."
+            f"Earlier prior deed(s) older than 30 years ({', '.join(_fmt_doc_prose(d) for d in kept_no_delta[:6])}) "
+            "were fetched and kept in the chain, but encumbrance search was not re-run for that older geography "
+            "because three or more registered title transfers were already verified within the last 30 years."
         )
     if layout_skip_docs:
         observations.append(
             f"Layout land-assembly prior deed(s) ({len(layout_skip_docs)} document(s) not reflected in the "
-            "subject survey EC) were not separately fetched because the subject deed is a subsequent plot resale "
-            "rather than the direct first sale from layout formation; any prior deeds present in the EC were examined."
+            "subject survey EC) were noted under a legacy subsequent-resale layout rule; current policy fetches "
+            "cited missing prior deeds whenever possible."
+        )
+
+    # 5b2. Cited prior deeds that could not be fetched — honest named gaps (never silent)
+    missing_prs = list(pruning.get("missing_pr_deeds") or []) if isinstance(pruning.get("missing_pr_deeds"), list) else []
+    for mp in missing_prs[:8]:
+        if not isinstance(mp, dict):
+            continue
+        did = str(mp.get("doc_id") or "").strip()
+        gap = str(mp.get("report_gap") or "").strip()
+        if not did:
+            continue
+        observations.append(
+            gap or (
+                f"Could not verify linked prior Document No. {_fmt_doc_prose(did)} — "
+                "manual check required at the Sub-Registrar's Office."
+            )
+        )
+        requisitions.append(
+            f"Obtain and inspect a certified copy of prior Document No. {_fmt_doc_prose(did)}; "
+            "automated fetch did not succeed."
         )
 
     # 5c. Full-remarks highlights (DTCP/LPA/CMDA layout approvals & road/park gift deeds)

@@ -1,31 +1,31 @@
 """
-ec_first_pr_resolver.py - EC-First Lazy PR Resolution, Pruning & Delta EC Controller
-====================================================================================
-Reduces TNREGINET portal hits by reversing the upfront PR crawl:
+ec_first_pr_resolver.py - EC-First Lazy PR Resolution & Delta EC Controller
+===========================================================================
+Reduces TNREGINET portal hits by reversing the upfront PR crawl, without
+silently treating "not in this EC" as proof a cited PR is safe to skip:
 
 1. Start with ONLY the confirmed Root (Main) Deed -> build root-only lineage.
 2. Run Pass-1 Engine B EC immediately using the Main Deed's SRO, village(s), verbatim
    surveys (schedule + full remarks), and urban TSLR identity.
 3. Walk the PR citation chain inside the downloaded EC ledger first (0 portal hits for
    any cited PR deed already present in the EC!).
-4. Only when a cited PR deed is NOT in the EC ledger:
-   - Rule A (3+ title transfers within 30 years & PR > 30 years old):
-     Count genuine title transfers (Sale/Gift/Settlement/Partition/Exchange/Will —
-     excluding Mortgage/MOD/MODTD, Discharge Receipt, Release, POA, Lease, Agreement)
-     registered within 30 years along the chain. If count >= 3 and the missing PR is
-     older than 30 years, skip fetching it (`SKIPPED_30YR_TRANSFER_CUTOFF`).
-   - Rule B (Layout multi-PR fan-out, >= 3 cited PRs on one record):
-     * If the main deed is a SUBSEQUENT resale (not the direct first sale from layout
-       formation): consume any cited PRs already present in the EC, and skip fetching
-       the missing ones (`SKIPPED_LAYOUT_FANOUT_SUBSEQUENT_SALE`).
-     * If the main deed IS the direct FIRST SALE from layout formation: check/fetch
-       ALL cited parent PR deeds and compute every parent PR's extent + combined total
-       area for Engine C and the customer report.
-   - Otherwise, fetch that single missing PR deed via TNREGINET `getDocument`, consume
-     its full remarks, and check if it reveals any NEW geography (SRO, village, rural
-     survey/subdivision, or urban TSLR ward/block/TS) not yet searched.
-5. If new geography is discovered, run a targeted Delta EC pass for ONLY that new
-   geography, merge into the Master Ledger, and continue walking PR links.
+4. When a cited PR deed is NOT in the EC ledger:
+   - ALWAYS fetch that PR deed via TNREGINET `getDocument` (same path as the main deed).
+     "Not found in Pass-1 EC" is never treated as proof the deed does not exist.
+   - Layout first-sale fan-out still fetches every cited parent so extents can be verified.
+   - Layout subsequent-sale fan-out also fetches missing cited PRs (no silent skip).
+   - If fetch fails / cannot be resolved: record an honest named gap (`missing_pr_deeds`)
+     for the final report — never drop silently.
+5. After a successful fetch, decide whether to run Delta EC for any NEW geography
+   (old village split, old survey number, etc.):
+   - Within 30 years: always Delta EC when new geography appears.
+   - Immediate / first PR (cited directly by the root deed), even if older than 30 years:
+     still Delta EC when new geography appears.
+   - Older than 30 years AND already 3+ title transfers within 30 years AND not the
+     immediate PR: keep the fetched PR deed for the chain, but do NOT re-run EC for that
+     older geography (`PR_DEED_KEPT_WITHOUT_DELTA_EC`).
+6. Delta EC searches the new village/survey set (main-deed surveys + PR-deed surveys as
+   planned) and may reuse the captcha-verified website count session from Pass-1.
 """
 from __future__ import annotations
 
@@ -71,7 +71,10 @@ except Exception:
     progress_events = _NoopProgress()
 
 
+# Legacy alias kept for report/audit compatibility; now means "fetched PR kept, no Delta EC".
 SKIP_30YR_TRANSFER_CUTOFF = "SKIPPED_30YR_TRANSFER_CUTOFF"
+KEEP_PR_DEED_WITHOUT_DELTA_EC = "PR_DEED_KEPT_WITHOUT_DELTA_EC"
+# Deprecated as a fetch-skip reason (fetch is always attempted); retained for old fixtures/reports.
 SKIP_LAYOUT_FANOUT_SUBSEQUENT = "SKIPPED_LAYOUT_FANOUT_SUBSEQUENT_SALE"
 SKIP_PRE_1975_HORIZON = "PRE_1975_ANCESTRAL_ROOT"
 
@@ -212,9 +215,12 @@ def should_skip_30yr_transfer_cutoff(
     max_pr_age_years: int = DEFAULT_PR_MAX_AGE_YEARS,
 ) -> Tuple[bool, Dict[str, Any]]:
     """
-    Rule A: If >= 3 genuine title transfers (excluding MOD/mortgage, discharge, release)
-    occurred within the last 30 years AND the missing prior PR is older than 30 years,
-    do not separately fetch it from TNREGINET.
+    Narrow Rule A for Delta EC only (never for skipping the PR deed fetch).
+
+    If >= 3 genuine title transfers (excluding MOD/mortgage, discharge, release)
+    occurred within the last 30 years AND the prior PR is older than 30 years,
+    the PR deed is still fetched and kept, but Delta EC for that older geography
+    may be skipped — unless the PR is the immediate parent of the root deed.
     """
     ref_yr = int(reference_year or datetime.date.today().year)
     pr_age = ref_yr - int(pr_year)
@@ -246,6 +252,40 @@ def should_skip_30yr_transfer_cutoff(
     }
 
 
+def should_run_delta_ec_for_fetched_pr(
+    pr_year: int,
+    chain_entries: Sequence[Dict[str, Any]],
+    *,
+    is_immediate_pr: bool,
+    reference_year: Optional[int] = None,
+    min_transfers: int = DEFAULT_MIN_TITLE_TRANSFERS,
+    window_years: int = DEFAULT_TRANSFER_WINDOW_YEARS,
+    max_pr_age_years: int = DEFAULT_PR_MAX_AGE_YEARS,
+) -> Tuple[bool, Dict[str, Any]]:
+    """Return whether a successfully fetched missing PR should trigger Delta EC on new geography."""
+    skip_delta, info = should_skip_30yr_transfer_cutoff(
+        pr_year,
+        chain_entries,
+        reference_year=reference_year,
+        min_transfers=min_transfers,
+        window_years=window_years,
+        max_pr_age_years=max_pr_age_years,
+    )
+    info = dict(info)
+    info["is_immediate_pr"] = bool(is_immediate_pr)
+    if is_immediate_pr:
+        info["delta_decision"] = "RUN_DELTA_IMMEDIATE_PR"
+        return True, info
+    if int(info.get("pr_age_years") or 0) <= int(max_pr_age_years):
+        info["delta_decision"] = "RUN_DELTA_WITHIN_30Y"
+        return True, info
+    if skip_delta:
+        info["delta_decision"] = KEEP_PR_DEED_WITHOUT_DELTA_EC
+        return False, info
+    info["delta_decision"] = "RUN_DELTA_OLD_PR_FEWER_THAN_3_TRANSFERS"
+    return True, info
+
+
 def classify_layout_multi_pr(
     curr_entry: Dict[str, Any],
     depth: int,
@@ -267,8 +307,9 @@ def classify_layout_multi_pr(
       -> Must fetch/check ALL cited parent PR deeds and report individual + combined extents.
 
     - Subsequent resale (`is_direct_layout_first_sale=False`):
-      * Read any cited PR deeds already available in the EC ledger (0 portal hits),
-        and skip fetching the missing ones from TNREGINET.
+      * Read any cited PR deeds already available in the EC ledger (0 portal hits).
+      * Missing cited PRs are still fetched via getDocument (never silently skipped);
+        Delta EC for their geography follows the 30-year / immediate-PR rules.
     """
     pr_count = len(cited_pr_list or [])
     if pr_count < fanout_threshold:
@@ -849,71 +890,13 @@ class ECFirstPRResolver:
                         continue
 
                     # ----------------------------------------------------------
-                    # CASE 2: PR deed NOT in EC ledger -> evaluate pruning rules
-                    # ----------------------------------------------------------
-                    # Rule B (subsequent sale layout fan-out): skip missing PRs
-                    if layout_cls.get("mode") == "SUBSEQUENT_SALE_LAYOUT_FANOUT":
-                        visited_pr_keys.add(pr_key)
-                        savings["pruned_count"] += 1
-                        source_by_id[pr_key] = SKIP_LAYOUT_FANOUT_SUBSEQUENT
-                        pruned_pr_deeds.append({
-                            "doc_id": pr_key,
-                            "cited_by": curr_key,
-                            "depth": curr_depth + 1,
-                            "pr_year": pr_year_int,
-                            "reason_code": SKIP_LAYOUT_FANOUT_SUBSEQUENT,
-                            "cited_pr_count": layout_cls["cited_pr_count"],
-                            "target_extent_sqft": target_extent_sqft,
-                            "reason": (
-                                f"Skipped fetching missing layout parent PR {pr_key}: cited in a "
-                                f"{layout_cls['cited_pr_count']}-PR layout reference on {curr_key}, and "
-                                "target deed is a subsequent plot resale (not the direct first sale from layout)."
-                            ),
-                        })
-                        log(f"  [⊘] [PRUNED-LAYOUT] Skipped missing layout PR {pr_key} (subsequent resale, {layout_cls['cited_pr_count']} PRs on {curr_key}).")
-                        continue
-
-                    # Rule A (3+ title transfers within 30 years & PR > 30 years old)
-                    # Note: Direct layout first sale overrides pruning so all layout parent extents are verified.
-                    if not is_direct_first_sale:
-                        skip_30, info_30 = should_skip_30yr_transfer_cutoff(
-                            pr_year_int,
-                            chain_entries,
-                            reference_year=ref_yr,
-                            min_transfers=min_transfers,
-                            window_years=window_years,
-                            max_pr_age_years=max_pr_age_years,
-                        )
-                        if skip_30:
-                            visited_pr_keys.add(pr_key)
-                            savings["pruned_count"] += 1
-                            source_by_id[pr_key] = SKIP_30YR_TRANSFER_CUTOFF
-                            pruned_pr_deeds.append({
-                                "doc_id": pr_key,
-                                "cited_by": curr_key,
-                                "depth": curr_depth + 1,
-                                "pr_year": pr_year_int,
-                                "reason_code": SKIP_30YR_TRANSFER_CUTOFF,
-                                "pr_age_years": info_30["pr_age_years"],
-                                "conveyance_transfers_within_30y": info_30["conveyance_transfers_within_30y"],
-                                "transfer_doc_ids_within_30y": info_30["transfer_doc_ids_within_30y"],
-                                "reason": (
-                                    f"Skipped fetching missing PR {pr_key} ({info_30['pr_age_years']} years old): "
-                                    f"{info_30['conveyance_transfers_within_30y']} registered title transfers "
-                                    f"(excluding MOD/mortgage/release) already verified within the last {window_years} years."
-                                ),
-                            })
-                            log(
-                                f"  [⊘] [PRUNED-30YR] Skipped missing PR {pr_key} (age {info_30['pr_age_years']}y > {max_pr_age_years}y; "
-                                f"{info_30['conveyance_transfers_within_30y']} title transfers within {window_years}y)."
-                            )
-                            continue
-
-                    # ----------------------------------------------------------
-                    # CASE 3: Not in EC & not pruned -> fetch this PR deed alone
+                    # CASE 2: PR deed NOT in EC ledger -> ALWAYS fetch the deed.
+                    # "Not in this EC" is never treated as safe to skip.
+                    # Delta EC eligibility is decided only AFTER a successful fetch.
                     # ----------------------------------------------------------
                     visited_pr_keys.add(pr_key)
                     deed_counter += 1
+                    is_immediate_pr = curr_depth == 0
                     progress_events.note(f"Prior deed {pr_key} was not in the EC; fetching it separately")
                     portal_res, pdf_res, resolved_sro, tried_sros, daily_limit = cls._fetch_single_missing_pr(
                         pr_doc_no=pr_doc_no,
@@ -933,6 +916,10 @@ class ECFirstPRResolver:
                             "doc_id": pr_key,
                             "cited_by": curr_key,
                             "reason": "PORTAL_DAILY_LIMIT",
+                            "report_gap": (
+                                f"Could not verify linked prior Document No. {pr_key} — portal daily limit reached; "
+                                "manual check required."
+                            ),
                             "tried_sros": tried_sros,
                         })
                         log(f"  [!] PORTAL_DAILY_LIMIT while fetching missing PR {pr_key}; stopping further fetches.")
@@ -944,9 +931,13 @@ class ECFirstPRResolver:
                             "doc_id": pr_key,
                             "cited_by": curr_key,
                             "reason": "NOT_FOUND_ON_PORTAL",
+                            "report_gap": (
+                                f"Could not verify linked prior Document No. {pr_key} — "
+                                "manual check required at the Sub-Registrar's Office."
+                            ),
                             "tried_sros": tried_sros,
                         })
-                        log(f"  [-] Missing PR {pr_key} could not be fetched from portal.")
+                        log(f"  [-] Missing PR {pr_key} could not be fetched from portal (named gap recorded).")
                         continue
 
                     pr_entry = pdf_res["entries"][0]
@@ -962,6 +953,15 @@ class ECFirstPRResolver:
                     with open(os.path.join(pr_folder, "02_pdf_detailed_extraction.json"), "w", encoding="utf-8") as fp:
                         json.dump(pdf_res, fp, indent=2, ensure_ascii=False)
 
+                    run_delta, delta_info = should_run_delta_ec_for_fetched_pr(
+                        pr_year_int,
+                        chain_entries,
+                        is_immediate_pr=is_immediate_pr,
+                        reference_year=ref_yr,
+                        min_transfers=min_transfers,
+                        window_years=window_years,
+                        max_pr_age_years=max_pr_age_years,
+                    )
                     master_deeds[pr_key] = {
                         "doc_id": pr_key,
                         "depth": curr_depth + 1,
@@ -976,11 +976,40 @@ class ECFirstPRResolver:
                         "remarks_intelligence": pr_intel,
                         "deed_folder": pr_folder,
                         "tried_sros": tried_sros,
+                        "delta_ec_eligible": bool(run_delta),
+                        "delta_ec_decision": delta_info.get("delta_decision"),
+                        "is_immediate_pr": bool(is_immediate_pr),
                     }
                     entries_by_id[pr_key] = pr_entry
                     source_by_id[pr_key] = "PORTAL_DOCWISE_FALLBACK"
                     savings["fetched_via_portal_count"] += 1
-                    next_wave_fetched_ids.append(pr_key)
+                    if run_delta:
+                        next_wave_fetched_ids.append(pr_key)
+                    else:
+                        savings["pruned_count"] += 1
+                        pruned_pr_deeds.append({
+                            "doc_id": pr_key,
+                            "cited_by": curr_key,
+                            "depth": curr_depth + 1,
+                            "pr_year": pr_year_int,
+                            "reason_code": KEEP_PR_DEED_WITHOUT_DELTA_EC,
+                            "legacy_reason_code": SKIP_30YR_TRANSFER_CUTOFF,
+                            "pr_age_years": delta_info.get("pr_age_years"),
+                            "conveyance_transfers_within_30y": delta_info.get("conveyance_transfers_within_30y"),
+                            "transfer_doc_ids_within_30y": delta_info.get("transfer_doc_ids_within_30y"),
+                            "fetched": True,
+                            "reason": (
+                                f"Fetched prior deed {pr_key} and kept it in the chain, but did not re-run EC "
+                                f"for its older geography ({delta_info.get('pr_age_years')} years old; "
+                                f"{delta_info.get('conveyance_transfers_within_30y')} title transfers already "
+                                f"verified within the last {window_years} years)."
+                            ),
+                        })
+                        log(
+                            f"  [+] [LAZY-FETCH / NO-DELTA] Fetched {pr_key} at '{res_sname}' and kept the deed; "
+                            f"skipped Delta EC for older geography (age {delta_info.get('pr_age_years')}y, "
+                            f"{delta_info.get('conveyance_transfers_within_30y')} transfers within {window_years}y)."
+                        )
                     lineage_changed_since_last_ec = True
                     lineage_edges.append({
                         "from_child": curr_key,
@@ -989,7 +1018,8 @@ class ECFirstPRResolver:
                         "concordance_score": 100.0,
                         "reasons": ["Not present in Pass-1 EC; fetched separately via getDocument"],
                     })
-                    log(f"  [+] [LAZY-FETCH] Fetched missing PR {pr_key} at '{res_sname}' (full remarks consumed).")
+                    if run_delta:
+                        log(f"  [+] [LAZY-FETCH] Fetched missing PR {pr_key} at '{res_sname}' (full remarks consumed; Delta EC eligible).")
                     expand_queue.append((pr_key, pr_entry, curr_depth + 1, chain_entries + [pr_entry]))
 
                 if lineage.get("portal_daily_limit"):

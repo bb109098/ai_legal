@@ -22,11 +22,12 @@ for p in (
 from remarks_intelligence import RemarksIntelligence
 from ec_first_pr_resolver import (
     ECFirstPRResolver,
+    KEEP_PR_DEED_WITHOUT_DELTA_EC,
     SKIP_30YR_TRANSFER_CUTOFF,
-    SKIP_LAYOUT_FANOUT_SUBSEQUENT,
     classify_layout_multi_pr,
     compute_layout_parent_extents,
     is_title_transfer_deed,
+    should_run_delta_ec_for_fetched_pr,
     should_skip_30yr_transfer_cutoff,
 )
 from ec_matrix_planner import ECMatrixPlanner
@@ -337,17 +338,23 @@ def test_ec_first_fetches_missing_pr_and_triggers_delta_ec_for_new_parent_survey
     assert ("173", "2H") not in delta_surveys
 
 
-def test_ec_first_prunes_30yr_missing_pr_and_subsequent_layout_fanout(tmp_path):
-    # Chain: 500/2024 (Sale) -> 300/2016 (Sale, in EC) -> 120/2004 (Sale, in EC) -> 88/1990 (missing, >30y)
-    # Plus 300/2016 is also a subsequent resale citing 4 layout PRs (10/2008 in EC; 11..13/2008 missing)
+def test_ec_first_fetches_old_pr_but_skips_delta_when_3_transfers_within_30y(tmp_path):
+    # Chain: 500/2024 -> 300/2016 (EC) -> 120/2004 (EC) -> 88/1990 (missing, >30y, new village)
+    # Blueprint: ALWAYS fetch 88/1990; keep deed; do NOT Delta-EC its older geography.
+    # Layout missing PRs 11/2008 & 12/2008 are also fetched (no silent skip).
     root = _make_entry("500", "2024", nature="Sale deed", extent_sqft=2400.0, pr_docs=[("300", "2016")])
     pr1 = _make_entry("300", "2016", nature="Sale deed", extent_sqft=2400.0, pr_docs=[("120", "2004"), ("10", "2008"), ("11", "2008"), ("12", "2008")])
     pr2 = _make_entry("120", "2004", nature="Sale deed", extent_sqft=2400.0, pr_docs=[("88", "1990")])
     pr_ec_layout = _make_entry("10", "2008", nature="Sale deed", extent_sqft=21780.0, pr_docs=[])
+    missing_old = _make_entry("88", "1990", village="OldPiratiyur", survey_raw="100/1", extent_sqft=2400.0, pr_docs=[])
+    missing_l11 = _make_entry("11", "2008", village="K-Abishekapuram", survey_raw="173/2H", extent_sqft=21780.0, pr_docs=[])
+    missing_l12 = _make_entry("12", "2008", village="K-Abishekapuram", survey_raw="173/2H", extent_sqft=21780.0, pr_docs=[])
 
     doc_calls = []
+    ec_calls = []
 
     def fake_ec_runner(engine_a_run_dir, delta_filter=None):
+        ec_calls.append(delta_filter)
         plan = ECMatrixPlanner.plan_from_engine_a_run(engine_a_run_dir)
         return {
             "success": True,
@@ -359,7 +366,9 @@ def test_ec_first_prunes_30yr_missing_pr_and_subsequent_layout_fanout(tmp_path):
 
     def fake_doc_fetcher(**kwargs):
         doc_calls.append((kwargs["doc_no"], kwargs["year"]))
-        return {"success": False, "error": "SHOULD_NOT_FETCH_PRUNED"}
+        by = {("88", "1990"): missing_old, ("11", "2008"): missing_l11, ("12", "2008"): missing_l12}
+        ent = by.get((kwargs["doc_no"], kwargs["year"]))
+        return _make_portal_res(ent) if ent else {"success": False, "error": "NO_RECORDS_FOUND"}
 
     lineage, _ = ECFirstPRResolver.run_ec_first_pipeline(
         root_doc_no="500",
@@ -375,14 +384,117 @@ def test_ec_first_prunes_30yr_missing_pr_and_subsequent_layout_fanout(tmp_path):
         reference_year=2026,
     )
 
-    # Zero portal getDocument hits: 10/2008 came from EC, 11/2008 & 12/2008 skipped as subsequent-resale layout fanout,
-    # and 88/1990 skipped by 3-transfer 30-year cutoff!
-    assert doc_calls == []
-    codes_by_doc = {p["doc_id"]: p["reason_code"] for p in lineage["pruned_pr_deeds"]}
-    assert codes_by_doc["11/2008"] == SKIP_LAYOUT_FANOUT_SUBSEQUENT
-    assert codes_by_doc["12/2008"] == SKIP_LAYOUT_FANOUT_SUBSEQUENT
-    assert codes_by_doc["88/1990"] == SKIP_30YR_TRANSFER_CUTOFF
+    assert ("88", "1990") in doc_calls
+    assert ("11", "2008") in doc_calls
+    assert ("12", "2008") in doc_calls
+    assert "88/1990" in lineage["master_deeds"]
     assert "10/2008" in lineage["master_deeds"]
+    codes_by_doc = {p["doc_id"]: p["reason_code"] for p in lineage["pruned_pr_deeds"]}
+    assert codes_by_doc["88/1990"] == KEEP_PR_DEED_WITHOUT_DELTA_EC
+    assert lineage["master_deeds"]["88/1990"]["delta_ec_eligible"] is False
+    # OldPiratiyur from 88/1990 must NOT trigger Delta EC under the 3-transfer / >30y rule.
+    assert all(c is None or not isinstance(c, dict) for c in ec_calls) or lineage["portal_hit_savings"]["delta_ec_passes"] == 0
+
+
+def test_immediate_old_pr_with_new_survey_still_runs_delta_ec(tmp_path):
+    # Root cites only one PR from 1985 (>30y) with a different survey — still Delta EC (immediate PR).
+    root = _make_entry("208", "2005", village="Piratiyur", survey_raw="274/1A3A", pr_docs=[("3292", "1985")])
+    missing_pr = _make_entry("3292", "1985", village="OldPiratiyur", survey_raw="50/1", extent_sqft=3205.0, pr_docs=[])
+    ec_calls = []
+    doc_calls = []
+
+    def fake_ec_runner(engine_a_run_dir, delta_filter=None):
+        ec_calls.append(delta_filter)
+        plan = ECMatrixPlanner.plan_from_engine_a_run(engine_a_run_dir)
+        txns = [root] if delta_filter is None else [root, missing_pr]
+        return {
+            "success": True,
+            "audit_status": "VERIFIED_EXHAUSTIVE",
+            "audit_blockers": [],
+            "plan": plan,
+            "master_ledger": {"transactions": txns},
+        }
+
+    def fake_doc_fetcher(**kwargs):
+        doc_calls.append((kwargs["doc_no"], kwargs["year"]))
+        if kwargs["doc_no"] == "3292":
+            return _make_portal_res(missing_pr)
+        return {"success": False}
+
+    lineage, _ = ECFirstPRResolver.run_ec_first_pipeline(
+        root_doc_no="208",
+        root_year="2005",
+        root_sro_id="20445:1",
+        root_sro_name="Trichy Joint 1",
+        district_id="20034",
+        run_folder=str(tmp_path),
+        prefetched_root_portal=_make_portal_res(root),
+        prefetched_root_pdf_res=_make_pdf_res(root),
+        ec_runner=fake_ec_runner,
+        doc_fetcher=fake_doc_fetcher,
+        reference_year=2026,
+    )
+
+    assert doc_calls == [("3292", "1985")]
+    assert lineage["portal_hit_savings"]["delta_ec_passes"] == 1
+    assert lineage["master_deeds"]["3292/1985"]["delta_ec_eligible"] is True
+    assert isinstance(ec_calls[1], dict) and ec_calls[1]["pass_no"] == 2
+
+
+def test_unfetchable_missing_pr_is_named_gap_not_silent(tmp_path):
+    root = _make_entry("208", "2005", pr_docs=[("3292", "1991")])
+    doc_calls = []
+
+    def fake_ec_runner(engine_a_run_dir, delta_filter=None):
+        plan = ECMatrixPlanner.plan_from_engine_a_run(engine_a_run_dir)
+        return {
+            "success": True,
+            "audit_status": "VERIFIED_EXHAUSTIVE",
+            "audit_blockers": [],
+            "plan": plan,
+            "master_ledger": {"transactions": [root]},
+        }
+
+    def fake_doc_fetcher(**kwargs):
+        doc_calls.append((kwargs["doc_no"], kwargs["year"]))
+        return {"success": False, "error": "NO_RECORDS_FOUND"}
+
+    lineage, _ = ECFirstPRResolver.run_ec_first_pipeline(
+        root_doc_no="208",
+        root_year="2005",
+        root_sro_id="20445:1",
+        root_sro_name="Trichy Joint 1",
+        district_id="20034",
+        run_folder=str(tmp_path),
+        prefetched_root_portal=_make_portal_res(root),
+        prefetched_root_pdf_res=_make_pdf_res(root),
+        ec_runner=fake_ec_runner,
+        doc_fetcher=fake_doc_fetcher,
+        reference_year=2026,
+    )
+
+    assert doc_calls == [("3292", "1991")]
+    gaps = {m["doc_id"]: m for m in lineage["missing_pr_deeds"]}
+    assert "3292/1991" in gaps
+    assert gaps["3292/1991"]["reason"] == "NOT_FOUND_ON_PORTAL"
+    assert "manual check required" in gaps["3292/1991"]["report_gap"].lower()
+    assert "3292/1991" not in lineage["master_deeds"]
+
+
+def test_should_run_delta_ec_immediate_overrides_30yr_cutoff():
+    chain = [
+        _make_entry("500", "2024"),
+        _make_entry("300", "2016"),
+        _make_entry("120", "2004"),
+    ]
+    run, info = should_run_delta_ec_for_fetched_pr(1990, chain, is_immediate_pr=True, reference_year=2026)
+    assert run is True
+    assert info["delta_decision"] == "RUN_DELTA_IMMEDIATE_PR"
+    skip, _ = should_skip_30yr_transfer_cutoff(1990, chain, reference_year=2026)
+    assert skip is True  # cutoff fires, but immediate PR still runs Delta
+    run2, info2 = should_run_delta_ec_for_fetched_pr(1990, chain, is_immediate_pr=False, reference_year=2026)
+    assert run2 is False
+    assert info2["delta_decision"] == KEEP_PR_DEED_WITHOUT_DELTA_EC
 
 
 def test_direct_layout_first_sale_checks_all_prs_and_reports_combined_extent(tmp_path):
@@ -466,15 +578,16 @@ def test_direct_layout_first_sale_checks_all_prs_and_reports_combined_extent(tmp
     assert "DTCP No. 88/2023" in html
 
 
-def test_engine_c_does_not_flag_pruned_pr_as_missing_handoff(tmp_path):
+def test_engine_c_does_not_flag_kept_without_delta_pr_as_missing_handoff(tmp_path):
     root = _make_entry("500", "2024", nature="Sale deed", pr_docs=[("300", "2016")], executants=["Owner B"], claimants=["Owner C"])
     pr1 = _make_entry("300", "2016", nature="Sale deed", pr_docs=[("120", "2004")], executants=["Owner A"], claimants=["Owner B"])
     pr2 = _make_entry("120", "2004", nature="Sale deed", pr_docs=[("88", "1990")], executants=["Orig Owner"], claimants=["Owner A"])
+    pr_old = _make_entry("88", "1990", nature="Sale deed", pr_docs=[], executants=["Earlier"], claimants=["Orig Owner"])
 
     with open(tmp_path / "02_pdf_detailed_extraction.json", "w", encoding="utf-8") as fp:
         json.dump(_make_pdf_res(root), fp)
     with open(tmp_path / "04_unified_master_property_ledger_1975_2026.json", "w", encoding="utf-8") as fp:
-        json.dump({"audit_status": "VERIFIED_EXHAUSTIVE", "audit_blockers": [], "transactions": [root, pr1, pr2]}, fp)
+        json.dump({"audit_status": "VERIFIED_EXHAUSTIVE", "audit_blockers": [], "transactions": [root, pr1, pr2, pr_old]}, fp)
     with open(tmp_path / "master_lineage_graph.json", "w", encoding="utf-8") as fp:
         json.dump({
             "resolution_mode": "EC_FIRST_LAZY_PR",
@@ -482,12 +595,15 @@ def test_engine_c_does_not_flag_pruned_pr_as_missing_handoff(tmp_path):
                 {
                     "doc_id": "88/1990",
                     "cited_by": "120/2004",
-                    "reason_code": SKIP_30YR_TRANSFER_CUTOFF,
+                    "reason_code": KEEP_PR_DEED_WITHOUT_DELTA_EC,
+                    "legacy_reason_code": SKIP_30YR_TRANSFER_CUTOFF,
                     "pr_age_years": 36,
                     "conveyance_transfers_within_30y": 3,
+                    "fetched": True,
                 }
             ],
-            "portal_hit_savings": {"resolved_from_ec_count": 2, "fetched_via_portal_count": 0, "pruned_count": 1, "delta_ec_passes": 0},
+            "missing_pr_deeds": [],
+            "portal_hit_savings": {"resolved_from_ec_count": 2, "fetched_via_portal_count": 1, "pruned_count": 1, "delta_ec_passes": 0},
         }, fp)
 
     report = TitleScrutinyEngine.scrutinize_run(run_dir=str(tmp_path), target_plot="26")
@@ -503,3 +619,4 @@ def test_engine_c_does_not_flag_pruned_pr_as_missing_handoff(tmp_path):
         tree = json.load(fp)
     html = render_customer_scrutiny_report_html(report, tree)
     assert "older than 30 years" in html
+    assert "fetched and kept" in html

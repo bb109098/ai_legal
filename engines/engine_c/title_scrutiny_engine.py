@@ -1753,10 +1753,13 @@ class TitleScrutinyEngine:
             "per_deed": remarks_per_doc,
         }
 
+        missing_pr_deeds = list(lineage_graph_data.get("missing_pr_deeds") or [])
         pr_pruning_summary = {
             "resolution_mode": lineage_graph_data.get("resolution_mode") or "LEGACY_PR_FIRST",
             "pruned_count": len(pruned_pr_deeds),
             "pruned_pr_deeds": pruned_pr_deeds,
+            "missing_pr_deeds": missing_pr_deeds,
+            "missing_pr_count": len(missing_pr_deeds),
             "portal_hit_savings": lineage_graph_data.get("portal_hit_savings") or {},
         }
 
