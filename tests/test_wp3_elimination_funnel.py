@@ -109,7 +109,11 @@ def _make_tx(
             "raw": extent_raw or (f"{extent_sqft:.0f} Sq.ft" if extent_sqft else ""),
             "sqft": extent_sqft,
         },
-        "boundaries": boundaries or {"raw": "", "north": "", "south": "", "east": "", "west": ""},
+        "boundaries": (
+            {**{"raw": "", "north": "", "south": "", "east": "", "west": ""}, **boundaries}
+            if boundaries is not None
+            else {"raw": "", "north": "", "south": "", "east": "", "west": ""}
+        ),
         "schedule_remarks_full": remarks,
     }
     schedules = [sched0] + list(extra_schedules or [])
@@ -659,3 +663,139 @@ def test_scrutiny_report_surfaces_eliminated_discharged_and_companion_rows_and_b
     assert log_by_doc["6006/1995"]["audit_code"] != CODE_RETAINED_TARGET_CHAIN
     # 4. Missing extent (0.0) never treated as congruent (covered above in _compute_ext_ratio too)
     assert _compute_ext_ratio({"extent_sqft": 1200.0, "extent_kind": "LAND"}, {"extent_sqft": 0.0, "extent_kind": "LAND"}) is None
+
+
+# ---------------------------------------------------------------------------
+# 12. Locked layout elimination refinement (Plot/Flat first; common-root PR)
+# ---------------------------------------------------------------------------
+
+def test_layout_shared_survey_different_plot_is_eliminated():
+    """Same parent survey list + different plot number => companion plot eliminated."""
+    target_fp = _target_plot_fp()
+    other = _make_tx(
+        "701/2018",
+        "Sale",
+        survey="173/2H",
+        plot="58",
+        extent_sqft=1200.0,
+        executants=["X Seller"],
+        claimants=["Y Buyer"],
+        boundaries={
+            "north": "Plot No 57",
+            "south": "Plot No 59",
+            "east": "Layout road",
+            "west": "Plot No 45",
+        },
+    )
+    res = ECEliminationFunnel.run(
+        [other],
+        target_fp,
+        pr_chain_doc_ids={"1579/2021"},
+        chain_parties=["B. Murugan"],
+    )
+    e = res["entries"][0]
+    assert e["bucket"] == BUCKET_ELIMINATED
+    assert e["audit_code"] == CODE_EXCLUDED_COMPANION_PLOT
+
+
+def test_boundary_naming_target_plot_is_parked_not_eliminated():
+    """Candidate plot differs, but boundaries name target Plot 26 => PARK."""
+    target_fp = _target_plot_fp()
+    adjacent = _make_tx(
+        "702/2018",
+        "Sale",
+        survey="173/2H",
+        plot="25",
+        extent_sqft=1200.0,
+        executants=["X Seller"],
+        claimants=["Y Buyer"],
+        boundaries={
+            "north": "Layout road",
+            "south": "Plot No 30",
+            "east": "Plot No 26",
+            "west": "Plot No 24",
+        },
+    )
+    res = ECEliminationFunnel.run(
+        [adjacent],
+        target_fp,
+        pr_chain_doc_ids={"1579/2021"},
+        chain_parties=["B. Murugan"],
+    )
+    e = res["entries"][0]
+    assert e["bucket"] == BUCKET_PARKED
+    assert e["audit_code"] == CODE_PARKED_INSUFFICIENT_EVIDENCE
+    assert "target plot" in e["reason"].lower() or "neighbour" in e["reason"].lower()
+
+
+def test_common_layout_root_pr_auto_detect_allows_companion_elimination():
+    """PR cited by many distinct plots is treated like Master-POA common root."""
+    target_fp = _target_plot_fp()
+    root = "3451/1986"
+    txs = [
+        _make_tx("801/1990", "Sale", plot="5", pr_docs=[root], executants=["A"], claimants=["B"]),
+        _make_tx("802/1991", "Sale", plot="7", pr_docs=[root], executants=["C"], claimants=["D"]),
+        _make_tx("803/1992", "Sale", plot="9", pr_docs=[root], executants=["E"], claimants=["F"]),
+        _make_tx(
+            "804/1993",
+            "Sale",
+            plot="58",
+            pr_docs=[root],
+            executants=["G"],
+            claimants=["H"],
+            boundaries={
+                "north": "Plot No 57",
+                "south": "Plot No 59",
+                "east": "Road",
+                "west": "Plot No 45",
+            },
+        ),
+    ]
+    # Put common root into the title-chain set (as happens when target also cites it).
+    res = ECEliminationFunnel.run(
+        txs,
+        target_fp,
+        pr_chain_doc_ids={"1579/2021", root},
+        chain_parties=["B. Murugan"],
+    )
+    assert root in res["common_layout_root_prs"]
+    by_doc = {e["document_id"]: e for e in res["entries"]}
+    assert by_doc["804/1993"]["bucket"] == BUCKET_ELIMINATED
+    assert by_doc["804/1993"]["audit_code"] == CODE_EXCLUDED_COMPANION_PLOT
+    assert by_doc["804/1993"]["tripwire_triggered"] is False
+
+
+def test_missing_plot_number_with_shared_survey_is_parked():
+    """Target has Plot 26; candidate has no plot number => never eliminate on survey alone."""
+    target_fp = _target_plot_fp()
+    blank = _make_tx(
+        "805/1995",
+        "Sale",
+        survey="173/2H",
+        plot="",
+        extent_sqft=1200.0,
+        executants=["P"],
+        claimants=["Q"],
+        boundaries={
+            "north": "Canal",
+            "south": "Temple",
+            "east": "School",
+            "west": "Tank",
+        },
+    )
+    res = ECEliminationFunnel.run(
+        [blank],
+        target_fp,
+        pr_chain_doc_ids={"1579/2021"},
+        chain_parties=["B. Murugan"],
+    )
+    e = res["entries"][0]
+    # May be Rule-of-Two eliminated only if all 6 conditions pass; with target plot present
+    # and cand plot missing, disposition is INSUFFICIENT_EVIDENCE. Rule-of-Two can still
+    # eliminate when boundaries clearly differ — either PARKED or boundary-rule eliminate
+    # is acceptable, but NEVER companion-plot without an explicit plot number.
+    assert e["audit_code"] != CODE_EXCLUDED_COMPANION_PLOT
+    if e["bucket"] == BUCKET_ELIMINATED:
+        assert e["audit_code"] == CODE_EXCLUDED_BOUNDARY_RULE_OF_TWO
+    else:
+        assert e["bucket"] == BUCKET_PARKED

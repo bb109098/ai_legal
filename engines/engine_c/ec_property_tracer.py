@@ -591,7 +591,14 @@ def fingerprint(tx: Dict[str, Any], sched_idx: int = 0) -> Dict[str, Any]:
         "village": village_norm,
         "boundaries": {k: normalize_text(str(b.get(k) or "")) for k in ("north", "south", "east", "west")},
         "boundary_family": b.get("layout_family", ""),
-        "boundary_raw": normalize_text(str(b.get("raw") or "")),
+        # Prefer explicit raw; otherwise join directional sides so neighbour-plot
+        # detection (names_target_plot) still sees "Plot No N" written on a side.
+        "boundary_raw": (
+            normalize_text(str(b.get("raw") or ""))
+            or normalize_text(
+                " ".join(str(b.get(k) or "") for k in ("north", "south", "east", "west"))
+            )
+        ),
     }
 
 
@@ -692,17 +699,23 @@ def boundary_similarity(a: Dict[str, str], b: Dict[str, str]) -> Dict[str, Any]:
 # ----------------------------------------------------------------------------------------
 def compare_identity(target: Dict[str, Any], cand: Dict[str, Any], cites_chain: bool = False,
                      target_plot_override: str = "", party_link: bool = False) -> Dict[str, Any]:
-    """Evidence vector and disposition of one EC record against the target parcel."""
+    """Evidence vector and disposition of one EC record against the target parcel.
+
+    Layout / flat priority (locked): Plot/Flat/Door first, boundaries corroborate,
+    survey and extent are supporting only — never sufficient alone when the target
+    has an explicit plot or flat number.
+    """
     match, conflict, missing = [], [], []
     t_plot = target_plot_override or target["plot"]
     s_rel = survey_relation(target["surveys"], cand["surveys"])
+    target_has_unit = bool(t_plot or target.get("flat") or (target.get("doors") or []))
 
     if cites_chain:
         match.append("PR / remarks cite a deed in the target's title chain")
     if party_link:
         match.append("a party is an owner / party in the target's title chain")
 
-    # plot
+    # plot (primary unit signal for layout house sites)
     plot_eq = plot_diff = False
     if t_plot and cand["plot"]:
         if t_plot == cand["plot"]:
@@ -714,20 +727,24 @@ def compare_identity(target: Dict[str, Any], cand: Dict[str, Any], cites_chain: 
     else:
         missing.append("plot")
 
-    # survey
+    # survey (supporting only when target has an explicit plot/flat)
     if s_rel == "UNKNOWN":
         missing.append("survey")
     elif s_rel == "SAME":
-        match.append(f"survey {cand['survey_raw']} same")
+        if target_has_unit:
+            match.append(f"survey {cand['survey_raw']} same (supporting only — layout parent list may be shared)")
+        else:
+            match.append(f"survey {cand['survey_raw']} same")
     elif s_rel in ("PARENT", "CHILD", "SIBLING", "RELATED_BASE"):
         match.append(f"survey {cand['survey_raw']} related to target ({s_rel})")
     else:
         conflict.append(f"survey {cand['survey_raw']} unrelated to target survey")
 
-    # flat / unit
-    flat_diff = False
+    # flat / unit (primary for apartments)
+    flat_eq = flat_diff = False
     if target["flat"] and cand["flat"]:
         if target["flat"].upper() == cand["flat"].upper():
+            flat_eq = True
             match.append(f"flat {cand['flat']} equal")
         else:
             flat_diff = True
@@ -747,7 +764,7 @@ def compare_identity(target: Dict[str, Any], cand: Dict[str, Any], cites_chain: 
         else:
             missing.append("door number differs (possible municipal renumbering - not a mismatch)")
 
-    # extent (UDS never compared with land extent)
+    # extent (UDS never compared with land extent; supporting only in layout/flat)
     ext_ratio = None
     if target["extent_sqft"] and cand["extent_sqft"]:
         if target["extent_kind"] != cand["extent_kind"]:
@@ -755,7 +772,10 @@ def compare_identity(target: Dict[str, Any], cand: Dict[str, Any], cites_chain: 
         else:
             ext_ratio = cand["extent_sqft"] / target["extent_sqft"]
             if 0.97 <= ext_ratio <= 1.03:
-                match.append("extent equal")
+                if target_has_unit:
+                    match.append("extent equal (supporting only — standard layout size may repeat)")
+                else:
+                    match.append("extent equal")
             elif ext_ratio > 1.03:
                 missing.append(f"extent larger than target ({cand['extent_sqft']:.0f} sqft) - parent / larger parcel possible")
             else:
@@ -763,14 +783,23 @@ def compare_identity(target: Dict[str, Any], cand: Dict[str, Any], cites_chain: 
     else:
         missing.append("extent")
 
-    # boundaries
+    # boundaries (corroborating key in layouts)
     bsim = boundary_similarity(target["boundaries"], cand["boundaries"])
     if len(bsim["matched_sides"]) >= 1:
         match.append(f"boundaries agree on {len(bsim['matched_sides'])}/4 sides ({', '.join(bsim['matched_sides'])})")
     if len(bsim["missing_sides"]) == 4:
         missing.append("boundaries")
-    adjacent = bool(t_plot) and bool(re.search(r'(?:பிளாட்|மனை|plot)\s*(?:எண்|நெ|no\.?)?[\s\.:]*' + re.escape(t_plot) + r'(?![0-9])', cand["boundary_raw"], re.I))
-    if adjacent:
+    boundary_haystack = cand.get("boundary_raw") or " ".join(
+        str((cand.get("boundaries") or {}).get(k) or "") for k in ("north", "south", "east", "west")
+    )
+    names_target_plot = bool(t_plot) and bool(
+        re.search(
+            r'(?:பிளாட்|மனை|plot)\s*(?:எண்|நெ|no\.?)?[\s\.:]*' + re.escape(t_plot) + r'(?![0-9])',
+            boundary_haystack,
+            re.I,
+        )
+    )
+    if names_target_plot:
         match.append(f"boundary text names target plot {t_plot} as an adjoining property (neighbour evidence)")
 
     # disposition
@@ -781,36 +810,65 @@ def compare_identity(target: Dict[str, Any], cand: Dict[str, Any], cites_chain: 
     elif cites_chain and not plot_diff and not flat_diff:
         disp = "SAME_PARCEL"
     elif cites_chain and plot_diff:
+        # Different plot citing a chain deed — may be companion under common layout root;
+        # funnel decides eliminate vs park via Master-POA / common-root narrowing.
         disp = "CONFLICTING_IDENTITY"
     elif plot_eq and survey_ok and not (ext_ratio is not None and ext_ratio < 0.97):
-        corroborated = s_rel != "UNKNOWN" or party_link or door_eq or bool(bsim["matched_sides"]) or \
-            (ext_ratio is not None and 0.97 <= ext_ratio <= 1.03)
+        # Plot match is primary; survey/extent only corroborate.
+        corroborated = (
+            s_rel != "UNKNOWN"
+            or party_link
+            or door_eq
+            or bool(bsim["matched_sides"])
+            or (ext_ratio is not None and 0.97 <= ext_ratio <= 1.03)
+        )
         disp = "SAME_PARCEL" if corroborated else "INSUFFICIENT_EVIDENCE"
     elif plot_eq:
         disp = "CONFLICTING_IDENTITY"
     elif not t_plot or not cand["plot"]:
-        if strong_boundary and survey_ok and (ext_ratio is None or 0.97 <= ext_ratio <= 1.03):
+        # Target has an explicit plot/flat but candidate does not → never promote to SAME
+        # on survey/extent alone (standard layout trap).
+        if target_has_unit and not cand["plot"] and not cand.get("flat"):
+            if s_rel == "PARENT" or (s_rel == "SAME" and ext_ratio is not None and ext_ratio > 1.5):
+                disp = "PARENT_PARCEL" if (ext_ratio is None or ext_ratio > 1.03) else "INSUFFICIENT_EVIDENCE"
+            elif s_rel == "SIBLING":
+                disp = "SIBLING_OR_REMAINDER"
+            elif s_rel == "DIFFERENT":
+                disp = "UNRELATED_PARCEL"
+            else:
+                disp = "INSUFFICIENT_EVIDENCE"
+        elif strong_boundary and survey_ok and (ext_ratio is None or 0.97 <= ext_ratio <= 1.03):
             disp = "SAME_PARCEL"
         elif s_rel == "PARENT" or (s_rel == "SAME" and ext_ratio is not None and ext_ratio > 1.5):
             disp = "PARENT_PARCEL" if (ext_ratio is None or ext_ratio > 1.03) else "INSUFFICIENT_EVIDENCE"
         elif s_rel == "SIBLING":
             disp = "SIBLING_OR_REMAINDER"
-        elif adjacent:
+        elif names_target_plot:
             disp = "NEIGHBOR"
         elif s_rel == "DIFFERENT":
             disp = "UNRELATED_PARCEL"
         else:
             disp = "INSUFFICIENT_EVIDENCE"
-    else:  # both plots present and different
-        if s_rel in ("SAME", "PARENT", "CHILD", "SIBLING", "RELATED_BASE", "UNKNOWN") or adjacent:
+    else:  # both plots present and different — survey match alone is expected in layouts
+        if names_target_plot or s_rel in ("SAME", "PARENT", "CHILD", "SIBLING", "RELATED_BASE", "UNKNOWN"):
             disp = "NEIGHBOR"
         else:
             disp = "UNRELATED_PARCEL"
     if disp == "SIBLING_OR_REMAINDER" and plot_diff:
         disp = "NEIGHBOR"
-    return {"disposition": disp, "survey_relation": s_rel,
-            "evidence": {"matching": match, "conflicting": conflict, "missing": missing},
-            "boundary_comparison": bsim}
+    return {
+        "disposition": disp,
+        "survey_relation": s_rel,
+        "evidence": {"matching": match, "conflicting": conflict, "missing": missing},
+        "boundary_comparison": bsim,
+        "plot_eq": plot_eq,
+        "plot_diff": plot_diff,
+        "flat_eq": flat_eq,
+        "flat_diff": flat_diff,
+        "door_eq": door_eq,
+        "names_target_plot": names_target_plot,
+        "ext_ratio": ext_ratio,
+    }
 
 
 # ----------------------------------------------------------------------------------------

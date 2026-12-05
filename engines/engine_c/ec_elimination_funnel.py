@@ -73,24 +73,28 @@ EXPLICIT 18-CODE MAPPING & ROW 18c (SINGLE SOURCE OF TRUTH):
     - Row 16  : ``NEIGHBOR`` (tripwire clear) -> ``EXCLUDED_COMPANION_PLOT``
     - Row 17  : ``UNRELATED_PARCEL`` (tripwire clear) -> ``EXCLUDED_UNRELATED_SURVEY``
 
-  ROW 18c — MASTER POA / PROMOTER COMPANION-UNIT TRIPWIRE NARROWING (OPT-IN):
-    Narrow carve-out on the Safety Tripwire (rows 15/16/18) for layouts sold by a
-    promoter under a shared master/umbrella POA. Reuses ``EXCLUDED_COMPANION_PLOT``
-    (``plot_diff``) or ``EXCLUDED_COMPANION_FLAT`` (``flat_diff``) ONLY when ALL 7
-    conditions hold simultaneously (otherwise falls through to Row 18a / 18b / 10):
+  ROW 18c — MASTER POA / COMMON LAYOUT-ROOT / PROMOTER COMPANION-UNIT NARROWING:
+    Narrow carve-out on the Safety Tripwire (rows 15/16/18) for layouts where many
+    unrelated plots cite the same root/partition/master-POA deed. Reuses
+    ``EXCLUDED_COMPANION_PLOT`` / ``EXCLUDED_COMPANION_FLAT`` ONLY when ALL hold:
       1. ``cites_chain or party_link`` triggered (strictly a tripwire narrowing).
       2. Explicit ``plot_diff`` or ``flat_diff`` with ``plot_eq=False``,
          ``flat_eq=False``, ``door_eq=False``.
-      3. ``len(bsim["matched_sides"]) < 3`` (guards against plot-number typos that
+      3. Candidate boundary text does NOT name the target's own plot number
+         (if it does → PARK, not eliminate).
+      4. ``len(bsim["matched_sides"]) < 3`` (guards against plot-number typos that
          match the target parcel's own boundaries).
-      4. ``nature_category not in ("CANCELLATION", "COURT_ORDER")`` (master POA
-         cancellation or court attachment ALWAYS trips the tripwire into ACTIVE).
-      5. Caller explicitly supplied ``parent_or_poa_doc_ids`` or
-         ``promoter_or_poa_parties`` (zero silent inference).
-      6. If ``cites_chain``, every cited chain doc is in ``parent_or_poa_doc_ids``
-         (never the target deed itself).
+      5. ``nature_category not in ("CANCELLATION", "COURT_ORDER")``.
+      6. Shared cited chain docs are limited to ``parent_or_poa_doc_ids`` and/or
+         auto-detected common layout-root PRs (cited by >= 3 distinct plot numbers
+         in this same EC). Never the unique non-root chain deeds alone.
       7. If ``party_link``, every matched chain party is in ``promoter_or_poa_parties``
-         (never the target buyer/owner).
+         when that list is supplied (never the target buyer/owner).
+
+  COMPANION PLOT/FLAT ELIMINATION GATE (locked layout priority):
+    ``EXCLUDED_COMPANION_PLOT`` / ``EXCLUDED_COMPANION_FLAT`` require an explicit
+    differing plot/flat/door; survey/extent alone never eliminate. No unit number,
+    boundary naming the target plot, or inconclusive boundaries → PARK.
 """
 
 from __future__ import annotations
@@ -402,6 +406,63 @@ def _compute_ext_ratio(target_fp: Dict[str, Any], cand_fp: Dict[str, Any]) -> Op
     return round(c_sq / t_sq, 4)
 
 
+def _detect_common_layout_root_prs(
+    transactions: List[Dict[str, Any]],
+    *,
+    min_distinct_plots: int = 3,
+) -> Set[str]:
+    """Return PR document IDs cited by many differently numbered plots in this EC.
+
+    In Tamil Nadu layouts, the same root/partition deed often appears as the PR Number
+    on dozens of unrelated individual plot sales. That shared citation is not evidence
+    that those rows are the same chain — same trap as a shared parent survey list.
+    """
+    pr_to_plots: Dict[str, Set[str]] = {}
+    for tx in transactions or []:
+        plot = ""
+        try:
+            plot = str((T.fingerprint(tx) or {}).get("plot") or "").strip()
+        except Exception:
+            plot = str(((tx.get("schedules") or [{}])[0] or {}).get("plot_no") or "").strip()
+        if not plot:
+            continue
+        for cid in _extract_cited_doc_ids(tx):
+            if not cid:
+                continue
+            pr_to_plots.setdefault(cid, set()).add(plot)
+    return {pr for pr, plots in pr_to_plots.items() if len(plots) >= int(min_distinct_plots)}
+
+
+def _companion_unit_may_eliminate(
+    *,
+    plot_diff: bool,
+    flat_diff: bool,
+    plot_eq: bool,
+    flat_eq: bool,
+    door_eq: bool,
+    names_target_plot: bool,
+    matched_sides: List[str],
+    s_rel: str,
+    ext_ratio: Optional[float],
+) -> Tuple[bool, str]:
+    """Locked companion-plot/flat gate. Survey/extent alone never authorize elimination."""
+    if flat_eq or door_eq:
+        return False, "target flat/door number matches"
+    # Same plot + different flat is a valid companion-flat elimination (apartment).
+    # Same plot without flat_diff must not eliminate.
+    if plot_eq and not flat_diff:
+        return False, "target plot number matches"
+    if not plot_diff and not flat_diff:
+        return False, "no explicit differing plot/flat/door number"
+    if names_target_plot and not flat_diff:
+        return False, "boundary text names the target plot as a neighbour"
+    if len(matched_sides or []) >= 3 and not flat_diff:
+        return False, "three or more boundary sides match the target (possible plot-number typo)"
+    if s_rel == "PARENT" or (ext_ratio is not None and ext_ratio > 1.03):
+        return False, "candidate looks like parent / pre-subdivision land"
+    return True, ""
+
+
 # ---------------------------------------------------------------------------
 # Main Deterministic Elimination Funnel
 # ---------------------------------------------------------------------------
@@ -488,14 +549,12 @@ class ECEliminationFunnel:
         discharged_mortgage_ids: List[str] = []
         downstream_label = ""
 
-        # Precompute whether this row qualifies for the narrow Big-Layout Master POA /
-        # Promoter companion-unit exception (ONLY when explicit parent/POA doc IDs or
-        # promoter parties are provided, cites_chain or party_link triggered, explicit
-        # different plot/flat, no target plot/flat/door match, <3 matching boundaries,
-        # NOT CANCELLATION or COURT_ORDER, never cites the target deed, never matches
-        # target owner).
+        # Narrow Big-Layout Master-POA / common layout-root companion exception.
+        # parent_or_poa_doc_ids may include caller-supplied IDs plus auto-detected
+        # common roots (PR cited by >= 3 distinct plots in this EC).
         parent_poa_set = set(parent_or_poa_doc_ids or set())
         promoter_list = list(promoter_or_poa_parties or [])
+        names_target_plot = bool(cmp_res.get("names_target_plot"))
         only_parent_poa_cited = bool(parent_poa_set) and (
             not cited_chain_docs or set(cited_chain_docs).issubset(parent_poa_set)
         )
@@ -506,16 +565,27 @@ class ECEliminationFunnel:
                 for mp in matched_chain_parties
             )
         )
+        companion_ok, _companion_block = _companion_unit_may_eliminate(
+            plot_diff=plot_diff,
+            flat_diff=flat_diff,
+            plot_eq=plot_eq,
+            flat_eq=flat_eq,
+            door_eq=door_eq,
+            names_target_plot=names_target_plot,
+            matched_sides=list(bsim.get("matched_sides") or []),
+            s_rel=str(s_rel or ""),
+            ext_ratio=ext_ratio,
+        )
         is_harmless_master_poa_companion = (
-            (cites_chain or party_link)
-            and (plot_diff or flat_diff)
-            and not plot_eq
-            and not flat_eq
-            and not door_eq
-            and len(bsim.get("matched_sides") or []) < 3
+            companion_ok
+            and (cites_chain or party_link)
             and nature_category not in ("CANCELLATION", "COURT_ORDER")
             and (not cites_chain or only_parent_poa_cited)
-            and (not party_link or only_promoter_matched)
+            and (
+                (not party_link)
+                or only_promoter_matched
+                or (bool(parent_poa_set) and only_parent_poa_cited and not matched_chain_parties)
+            )
             and (bool(parent_poa_set) or bool(promoter_list))
         )
 
@@ -712,26 +782,42 @@ class ECEliminationFunnel:
                 )
 
             elif disp == "SAME_LAND_DIFFERENT_UNIT":
-                bucket = BUCKET_ELIMINATED
-                audit_code = CODE_EXCLUDED_COMPANION_FLAT
-                reason = (
-                    f"Companion unit/flat ({cand_fp.get('flat') or '?'}) on shared land, "
-                    f"distinct from target flat ({target_fp.get('flat') or '?'})."
-                )
-                downstream_label = (
-                    f"Excluded (Companion Flat {cand_fp.get('flat') or '?'}): Doc {doc_id}"
-                )
+                if companion_ok:
+                    bucket = BUCKET_ELIMINATED
+                    audit_code = CODE_EXCLUDED_COMPANION_FLAT
+                    reason = (
+                        f"Companion unit/flat ({cand_fp.get('flat') or '?'}) on shared land, "
+                        f"distinct from target flat ({target_fp.get('flat') or '?'})."
+                    )
+                    downstream_label = (
+                        f"Excluded (Companion Flat {cand_fp.get('flat') or '?'}): Doc {doc_id}"
+                    )
+                else:
+                    bucket = BUCKET_PARKED
+                    audit_code = CODE_PARKED_INSUFFICIENT_EVIDENCE
+                    reason = (
+                        f"Possible companion flat on Doc {doc_id} parked — "
+                        f"{_companion_block or 'unit identity not conclusive for elimination'}."
+                    )
 
             elif disp == "NEIGHBOR":
-                bucket = BUCKET_ELIMINATED
-                audit_code = CODE_EXCLUDED_COMPANION_PLOT
-                reason = (
-                    f"Companion / neighbouring plot ({cand_fp.get('plot') or 'adjoining'}) "
-                    f"in layout, distinct from target plot ({t_plot or '?'})."
-                )
-                downstream_label = (
-                    f"Excluded (Companion Plot {cand_fp.get('plot') or 'neighbour'}): Doc {doc_id}"
-                )
+                if companion_ok:
+                    bucket = BUCKET_ELIMINATED
+                    audit_code = CODE_EXCLUDED_COMPANION_PLOT
+                    reason = (
+                        f"Companion / neighbouring plot ({cand_fp.get('plot') or 'adjoining'}) "
+                        f"in layout, distinct from target plot ({t_plot or '?'})."
+                    )
+                    downstream_label = (
+                        f"Excluded (Companion Plot {cand_fp.get('plot') or 'neighbour'}): Doc {doc_id}"
+                    )
+                else:
+                    bucket = BUCKET_PARKED
+                    audit_code = CODE_PARKED_INSUFFICIENT_EVIDENCE
+                    reason = (
+                        f"Layout neighbour signal on Doc {doc_id} parked — "
+                        f"{_companion_block or 'not safe to eliminate without an explicit differing plot number'}."
+                    )
 
             elif disp == "UNRELATED_PARCEL":
                 bucket = BUCKET_ELIMINATED
@@ -831,6 +917,9 @@ class ECEliminationFunnel:
         chain_party_list = [str(p).strip() for p in (chain_parties or []) if str(p).strip()]
         parent_poa_set = {str(d).strip() for d in (parent_or_poa_doc_ids or []) if str(d).strip()}
         promoter_list = [str(p).strip() for p in (promoter_or_poa_parties or []) if str(p).strip()]
+        # Auto-detect shared layout root / partition PRs (cited by many distinct plots).
+        common_root_prs = _detect_common_layout_root_prs(list(transactions or []))
+        parent_poa_set |= common_root_prs
 
         m2r, r2m = _build_one_to_one_discharge_map(transactions)
 
@@ -852,6 +941,7 @@ class ECEliminationFunnel:
                 parent_or_poa_doc_ids=parent_poa_set,
                 promoter_or_poa_parties=promoter_list,
             )
+            rec["common_layout_root_prs"] = sorted(common_root_prs)
             entries.append(rec)
             code = rec["audit_code"]
             counts_by_code[code] = counts_by_code.get(code, 0) + 1
@@ -885,6 +975,7 @@ class ECEliminationFunnel:
                 BUCKET_ELIMINATED: len(eliminated),
             },
             "counts_by_code": counts_by_code,
+            "common_layout_root_prs": sorted(common_root_prs),
             "active_entries": active,
             "parked_entries": parked,
             "eliminated_entries": eliminated,
