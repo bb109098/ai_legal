@@ -25,6 +25,7 @@ from datetime import datetime
 from typing import Dict, List, Any, Optional, Tuple, Set
 
 from tslr_urban_parser import TSLRUrbanParser
+from ec_constants import ward_block_ec_search_enabled  # noqa: E402
 
 
 class SearchTrack:
@@ -1212,8 +1213,9 @@ class ECMatrixPlanner:
         ]
 
         # --- TRACK 0: URBAN WARD / BLOCK / TSLR SEARCH (Priority 0) ---
-        # When an urban ward and Town Survey (TS) number are detected, prioritize municipal search
-        if tslr_entries:
+        # Disabled by default (ENABLE_WARD_BLOCK_EC_SEARCH / AI_LEGAL_ENABLE_WARD_BLOCK_EC).
+        # Survey-wise MASTER / PRIMARY tracks cover the scrutiny path without Ward/Block captchas.
+        if tslr_entries and ward_block_ec_search_enabled():
             for t_entry in tslr_entries:
                 if t_entry.get("era", "CURRENT") != "CURRENT":
                     continue  # historical (old) TS numbers and ambiguous ward readings -> Track 3
@@ -1243,6 +1245,16 @@ class ECMatrixPlanner:
                         "rationale": f"Municipal Corporation Town Survey (TSLR) search across Ward {ward}, Block {block}, T.S. {ts_no} ({cls.SYSTEM_START_DATE} to {current_date_str})."
                     })
                     job_seq += 1
+        elif tslr_entries:
+            plan_blockers.append({
+                "type": "WARD_BLOCK_EC_DISABLED",
+                "reason": (
+                    "Ward/Block (TSLR) EC search is disabled. TSLR ward/block/TS cues were harvested "
+                    "but no WARD_BLOCK_WISE jobs were planned. Coverage uses survey-wise searches only. "
+                    "Set AI_LEGAL_ENABLE_WARD_BLOCK_EC=1 to re-enable."
+                ),
+                "tslr_entries_count": len(tslr_entries),
+            })
 
         # --- MASTER TRACK 0: COMPREHENSIVE MULTI-VILLAGE SRO BATCH ---
         # SRO-first grouping, all deed villages matched & expanded,
@@ -1358,7 +1370,7 @@ class ECMatrixPlanner:
                 job_seq += 1
 
         # --- TRACK 3: URBAN WARD / BLOCK / TSLR (if municipal conversion detected) ---
-        if tslr_entries:
+        if tslr_entries and ward_block_ec_search_enabled():
             for t_entry in tslr_entries:
                 ward = t_entry.get("ward", "")
                 block = t_entry.get("block", "")

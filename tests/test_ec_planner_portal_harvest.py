@@ -261,6 +261,7 @@ def test_relabel_misnamed_master_ec(tmp_path):
 
 def test_leftover_tslr_shares_search_budget_and_opens_no_session(monkeypatch, tmp_path):
     """After count-first exhausts --ec-max-searches, a leftover TSLR job must not init a session."""
+    monkeypatch.setenv("AI_LEGAL_ENABLE_WARD_BLOCK_EC", "1")
     plan = {
         "harvested_envelope": {},
         "total_search_jobs": 2,
@@ -321,6 +322,8 @@ def test_leftover_tslr_shares_search_budget_and_opens_no_session(monkeypatch, tm
 
 
 def test_leftover_tslr_already_verified_is_skipped_without_session(monkeypatch, tmp_path):
+    # Resume path for Ward/Block jobs — only applies when Ward/Block EC is enabled.
+    monkeypatch.setenv("AI_LEGAL_ENABLE_WARD_BLOCK_EC", "1")
     plan = {
         "harvested_envelope": {},
         "total_search_jobs": 1,

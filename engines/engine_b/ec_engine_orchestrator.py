@@ -28,7 +28,17 @@ from ec_date_splitter import ECDateSplitter
 from ec_master_merger import ECMasterMerger
 from ec_final_output import write_final_output
 from ec_portal_client import ECPortalClient, PortalDailyLimitError
-from ec_constants import overflow_threshold, normalize_fetch_mode, normalize_ec_route, FETCH_MODE_DIRECT, FETCH_MODE_AUTO, FETCH_MODE_BROWSER, EC_ROUTE_REST, EC_ROUTE_WEBSITE
+from ec_constants import (
+    overflow_threshold,
+    normalize_fetch_mode,
+    normalize_ec_route,
+    FETCH_MODE_DIRECT,
+    FETCH_MODE_AUTO,
+    FETCH_MODE_BROWSER,
+    EC_ROUTE_REST,
+    EC_ROUTE_WEBSITE,
+    ward_block_ec_search_enabled,
+)
 from ec_rest_runner import run_rest_union_queries, rest_stage_allowed, STATUS_OK, STATUS_PARTIAL, STATUS_FALLBACK, STATUS_FAILED
 from ec_rest_device_id import load_or_create_device_uuid
 from ec_rest_http import RestEcClient
@@ -320,18 +330,19 @@ class ECEngineOrchestrator:
                 delta_unions.append(q_new_v)
 
         delta_jobs: List[Dict[str, Any]] = []
-        for job in plan.get("search_jobs") or []:
-            is_wb = (job.get("search_mode") == "WARD_BLOCK_WISE" or job.get("track") == "URBAN_TSLR")
-            if not is_wb:
-                continue
-            sro_key = str(job.get("sro_name") or "").strip().lower()
-            w = str(job.get("ward_no") or "").strip().upper()
-            b = str(job.get("block_no") or "").strip().upper()
-            ts = str(job.get("survey_no") or "").strip().upper()
-            if w and ts and (sro_key, w, b, ts) not in cov_tslr:
-                j_copy = dict(job)
-                j_copy["job_id"] = f"DELTA_P{pass_no}_{job.get('job_id', 'TSLR')}"
-                delta_jobs.append(j_copy)
+        if ward_block_ec_search_enabled():
+            for job in plan.get("search_jobs") or []:
+                is_wb = (job.get("search_mode") == "WARD_BLOCK_WISE" or job.get("track") == "URBAN_TSLR")
+                if not is_wb:
+                    continue
+                sro_key = str(job.get("sro_name") or "").strip().lower()
+                w = str(job.get("ward_no") or "").strip().upper()
+                b = str(job.get("block_no") or "").strip().upper()
+                ts = str(job.get("survey_no") or "").strip().upper()
+                if w and ts and (sro_key, w, b, ts) not in cov_tslr:
+                    j_copy = dict(job)
+                    j_copy["job_id"] = f"DELTA_P{pass_no}_{job.get('job_id', 'TSLR')}"
+                    delta_jobs.append(j_copy)
 
         has_new = bool(delta_unions or delta_jobs)
         return delta_unions, delta_jobs, has_new
@@ -1216,6 +1227,17 @@ class ECEngineOrchestrator:
 
         for job in plan["search_jobs"]:
             track = job.get("track", "")
+            is_wb_job = (
+                job.get("search_mode") == "WARD_BLOCK_WISE"
+                or track in (SearchTrack.URBAN_TSLR, "URBAN_TSLR")
+            )
+            if is_wb_job and not ward_block_ec_search_enabled():
+                _job_skipped(job, "WARD_BLOCK_EC_DISABLED")
+                log(
+                    f"      [⊘] Skipping {job.get('job_id')}: Ward/Block EC search is disabled "
+                    f"(no captcha). Survey-wise coverage only. Set AI_LEGAL_ENABLE_WARD_BLOCK_EC=1 to re-enable."
+                )
+                continue
             if job.get("sro_name") in union_sros and track in ("MASTER_SRO_BATCH", SearchTrack.PRIMARY_SURVEY, SearchTrack.PARENT_SURVEY,
                                                               SearchTrack.LAYOUT_AUXILIARY):
                 window_outcomes.append({"job_id": job["job_id"], "date_start": job.get("date_start"), "date_end": job.get("date_end"),

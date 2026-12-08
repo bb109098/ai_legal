@@ -165,6 +165,7 @@ def test_run_with_failed_parent_window_is_not_exhaustive(tmp_path, monkeypatch):
     """Replays the 1579 plan offline: TSLR nil, primary certified, parent window keeps getting the
     transient 'try after sometime' error page (stale 206 text). JOB_05 (173/2 to 2021) must be executed,
     not skipped as 'covered', and the run must not be VERIFIED_EXHAUSTIVE."""
+    monkeypatch.setenv("AI_LEGAL_ENABLE_WARD_BLOCK_EC", "1")
     run = tmp_path / "run"
     (run / "deeds" / "01_Root_Doc_1579_2021").mkdir(parents=True)
     (run / "deeds" / "01_Root_Doc_1579_2021" / "02_pdf_detailed_extraction.json").write_text(json.dumps({"entries": []}))

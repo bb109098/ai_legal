@@ -1,6 +1,11 @@
-"""Issue 2: urban Town Survey (TSLR) schedules must be planned as WARD_BLOCK_WISE searches
-(ward / block / T.S. No.), never as rural survey searches of the Town Survey number."""
+"""Urban TSLR schedule parsing + WARD_BLOCK_WISE planning.
+
+Product default: Ward/Block EC search is DISABLED (survey-wise only).
+Tests that assert WARD_BLOCK_WISE jobs use the enable_ward_block fixture.
+"""
 import copy
+import os
+
 import pytest
 
 from ec_matrix_planner import ECMatrixPlanner
@@ -33,19 +38,39 @@ def _rural_survey_pairs(plan):
     return pairs
 
 
-# ---------------------------------------------------------------- the 8396/2022 schedule
 EXAMPLE_REMARK = "புதிய வார்டு ஏஜே, புதிய பிளாக் 2, புதிய டி.எஸ்.நெ.19 ஆகும்"
 
 
+@pytest.fixture
+def enable_ward_block(monkeypatch):
+    monkeypatch.setenv("AI_LEGAL_ENABLE_WARD_BLOCK_EC", "1")
+
+
+def test_ward_block_ec_disabled_by_default():
+    """Owner decision: no Ward/Block EC jobs unless AI_LEGAL_ENABLE_WARD_BLOCK_EC=1."""
+    # Ensure env does not re-enable in this process
+    os.environ.pop("AI_LEGAL_ENABLE_WARD_BLOCK_EC", None)
+    plan = ECMatrixPlanner.plan_from_deeds([_deed(
+        "8396/2022", "Trichy Joint 1",
+        [_sched("WARD -AJ (Piratiyur East)", "19,71/2,94/1,95/1", EXAMPLE_REMARK, "AJ", "2")],
+    )])
+    assert not _wb_jobs(plan)
+    blockers = plan.get("audit_blockers") or []
+    assert any(b.get("type") == "WARD_BLOCK_EC_DISABLED" for b in blockers if isinstance(b, dict))
+    # Rural / master survey path still plans SF pairs (not TS 19 alone as rural)
+    assert ("71", "2") in _rural_survey_pairs(plan) or any(
+        j.get("search_mode") == "SURVEY_WISE" for j in plan["search_jobs"]
+    )
+
+
 @pytest.mark.parametrize("ward_no,block_no", [("", ""), ("AJ", "2"), ("ஏஜே", "2")])
-def test_8396_schedule_plans_ward_block_wise_ts_19(ward_no, block_no):
+def test_8396_schedule_plans_ward_block_wise_ts_19(enable_ward_block, ward_no, block_no):
     plan = ECMatrixPlanner.plan_from_deeds([_deed("8396/2022", "Trichy Joint 1",
                                                   [_sched("WARD -AJ (Piratiyur East)", "19,71/2,94/1,95/1", EXAMPLE_REMARK, ward_no, block_no)])])
     wb = _wb_jobs(plan)
     assert wb, "no WARD_BLOCK_WISE job planned"
     first = plan["search_jobs"][0]
     assert (first["search_mode"], first["ward_no"], first["block_no"], first["survey_no"], first["priority"]) == ("WARD_BLOCK_WISE", "AJ", "2", "19", 0)
-    # every WARD_BLOCK job uses the Town Survey number - never a rural S.F. number (the old table-field bug used 71/2)
     assert {(j["ward_no"], j["block_no"], j["survey_no"], j["subdivision_no"]) for j in wb} == {("AJ", "2", "19", "")}
     assert ("19", "") not in _rural_survey_pairs(plan)
 
@@ -60,7 +85,6 @@ def test_baseline_planner_mixed_rural_survey_into_tslr_query():
     assert ("AJ", "2", "71") in {(j["ward_no"], j["block_no"], j["survey_no"]) for j in _wb_jobs(plan)}
 
 
-# ---------------------------------------------------------------- keyword variants
 @pytest.mark.parametrize("remark,village,expected", [
     ("Ward No. 12, Block No. 35, T.S.No. 1234/1", "Ward 12 (Thillai Nagar)", ("12", "35", "1234", "1")),
     ("New Ward AJ, New Block 2, New T.S. No 19", "", ("AJ", "2", "19", "")),
@@ -70,23 +94,23 @@ def test_baseline_planner_mixed_rural_survey_into_tslr_query():
     ("வார்டு ஏ.ஜி, பிளாக் 0014, டி எஸ் எல் ஆர் சர்வே எண் 13", "", ("AG", "0014", "13", "")),
     ("நகர அளவை எண் 45, வார்டு கே, பிளாக் 7", "", ("K", "7", "45", "")),
     ("டவுன் சர்வே எண் 88/2ஏ, வார்டு எம், பிளாக் 4", "", ("M", "4", "88", "2A")),
-    ("புதிய வார்டு ஏஜே, புதிய பிளாக் 2, புதிய டி.எஸ்.ெந.19 ஆகும்", "", ("AJ", "2", "19", "")),  # legacy glyph order
+    ("புதிய வார்டு ஏஜே, புதிய பிளாக் 2, புதிய டி.எஸ்.ெந.19 ஆகும்", "", ("AJ", "2", "19", "")),
 ])
-def test_keyword_variants(remark, village, expected):
+def test_keyword_variants(enable_ward_block, remark, village, expected):
     plan = ECMatrixPlanner.plan_from_deeds([_deed("100/2020", "Trichy Joint 1", [_sched(village, "", remark)])])
     first = _wb_jobs(plan)[0]
     assert (first["ward_no"], first["block_no"], first["survey_no"], first["subdivision_no"]) == expected
     assert first["priority"] == 0
 
 
-def test_explicit_ts_pair_is_removed_from_rural_survey_planning():
+def test_explicit_ts_pair_is_removed_from_rural_survey_planning(enable_ward_block):
     plan = ECMatrixPlanner.plan_from_deeds([_deed("100/2020", "Trichy Joint 1",
                                                   [_sched("Ward 12 (Thillai Nagar)", "1234/1, 56/2", "Ward No. 12, Block No. 35, T.S.No. 1234/1")])])
     rural = _rural_survey_pairs(plan)
     assert ("1234", "1") not in rural and ("56", "2") in rural
 
 
-def test_old_and_new_tslr_are_separated():
+def test_old_and_new_tslr_are_separated(enable_ward_block):
     remark = "பழைய வார்டு எண் 5, பிளாக் 3, டி.எஸ். எண் 10, தற்போது புதிய வார்டு ஏ.ஜே, புதிய பிளாக் எண் 2, புதிய டி.எஸ்.நெ. 19 ஆகும்"
     plan = ECMatrixPlanner.plan_from_deeds([_deed("100/2020", "Trichy Joint 1", [_sched("", "", remark)])])
     p0 = [(j["ward_no"], j["block_no"], j["survey_no"]) for j in _wb_jobs(plan) if j["priority"] == 0]
@@ -95,21 +119,20 @@ def test_old_and_new_tslr_are_separated():
     assert ("5", "3", "10") in p3
 
 
-def test_ambiguous_tamil_ward_letter_plans_alternate():
+def test_ambiguous_tamil_ward_letter_plans_alternate(enable_ward_block):
     plan = ECMatrixPlanner.plan_from_deeds([_deed("100/2020", "Trichy Joint 1", [_sched("", "", "வார்டு பி, பிளாக் 7, டி.எஸ்.நெ. 45")])])
     p0 = {j["ward_no"] for j in _wb_jobs(plan) if j["priority"] == 0}
     p3 = {j["ward_no"] for j in _wb_jobs(plan) if j["priority"] == 3}
     assert p0 == {"B"} and "P" in p3
 
 
-def test_latin_village_label_resolves_ambiguity():
+def test_latin_village_label_resolves_ambiguity(enable_ward_block):
     plan = ECMatrixPlanner.plan_from_deeds([_deed("100/2020", "Trichy Joint 1", [_sched("WARD -P (Puthur)", "", "வார்டு பி, பிளாக் 7, டி.எஸ்.நெ. 45")])])
     assert {j["ward_no"] for j in _wb_jobs(plan)} == {"P"}
 
 
-# ---------------------------------------------------------------- negatives / rural parity
 @pytest.mark.parametrize("remark", [
-    "டி.எஸ்.ராமன் அவர்களுக்கு சொந்தமான மனை",                # Tamil initials T.S. - not a Town Survey
+    "டி.எஸ்.ராமன் அவர்களுக்கு சொந்தமான மனை",
     "T.S. Raman son of Subramanian",
     "Plot No 26 in S.F.No. 173/2H Kambarasampettai village",
     "அயன் புஞ்சை சர்வே எண் 131/1B ல் மனை எண் 5",
@@ -125,7 +148,7 @@ def _core(job):
     keys = ("priority", "track", "sro_name", "village_name", "search_mode", "ward_no", "block_no",
             "survey_no", "subdivision_no", "date_start", "date_end", "surveys")
     core = {k: (list(map(tuple, job[k])) if k == "surveys" and job.get(k) else job.get(k)) for k in keys}
-    core["job_kind"] = job["job_id"].split("_", 2)[2]  # drop the JOB_NN_ sequence prefix
+    core["job_kind"] = job["job_id"].split("_", 2)[2]
     return core
 
 
@@ -134,10 +157,7 @@ def _has_tamil(s):
     return bool(re.search(r"[\u0B80-\u0BFF]", s or ""))
 
 
-def test_benchmark_plans_preserved_vs_baseline(benchmark_extractions):
-    """1579/2021 (+2776/1983, 1583/2021, 83/2024), 208/2005, 2367/2010, 1590/2021, 235/2021:
-    - rural / master survey jobs of the pre-fix planner for the *current* SRO are produced identically, in order;
-    - every pre-fix WARD_BLOCK job is still produced (Tamil ward codes now transliterated)."""
+def test_benchmark_plans_preserved_vs_baseline(enable_ward_block, benchmark_extractions):
     from conftest import load_baseline_module
     legacy = load_baseline_module("engines/engine_b/ec_matrix_planner.py", "legacy_planner_bench").ECMatrixPlanner
     entries = []
@@ -154,7 +174,6 @@ def test_benchmark_plans_preserved_vs_baseline(benchmark_extractions):
         old_plan = legacy.plan_from_deeds(copy.deepcopy(g))
         new_jobs = new_plan["search_jobs"]
         old_jobs = old_plan["search_jobs"]
-        # t94u: only the current/latest SRO is searched; predecessor office jobs are dropped.
         search_sro = ((new_plan.get("harvested_envelope") or {}).get("search_sro") or {}).get("sro_name") or ""
         old_rural = [j for j in old_jobs if j["search_mode"] != "WARD_BLOCK_WISE"
                      and (not search_sro or j.get("sro_name") == search_sro or not j.get("sro_name"))]
@@ -177,10 +196,7 @@ def test_benchmark_plans_preserved_vs_baseline(benchmark_extractions):
         assert not any(_has_tamil(w) for w, *_ in new_wb), ids
 
 
-def test_1590_benchmark_tamil_ward_code_transliterated(benchmark_extractions):
-    """Real benchmark text: 'மாநகராட்சி பதிவேட்டின் படி புதிய வார்டு ஏஎல், புதிய பிளாக் 3,
-    புதிய டி.எஸ்.நெ.28/1 ஆகும். வழிகாட்டி பதிவேட்டின் படி புதிய வார்டு ஏகே'. The pre-fix
-    planner sent wardNo='ஏஎல்' to TNREGINET (0 records)."""
+def test_1590_benchmark_tamil_ward_code_transliterated(enable_ward_block, benchmark_extractions):
     from conftest import load_baseline_module
     legacy = load_baseline_module("engines/engine_b/ec_matrix_planner.py", "legacy_planner_1590").ECMatrixPlanner
     ents = copy.deepcopy(benchmark_extractions["document_1590_2021.pdf"]["entries"])
@@ -191,8 +207,8 @@ def test_1590_benchmark_tamil_ward_code_transliterated(benchmark_extractions):
     assert {("AK", "3", "28", "1", 0), ("AL", "3", "28", "1", 0)} <= got
 
 
-def test_1579_benchmark_tslr_job_present():
-    import json, os
+def test_1579_benchmark_tslr_job_present(enable_ward_block):
+    import json
     from conftest import ROOT
     ext = json.load(open(os.path.join(ROOT, "data", "batch_audit_results.json"), encoding="utf-8"))["document_1579_2021.pdf"]
     plan = ECMatrixPlanner.plan_from_deeds(copy.deepcopy(ext["entries"]))

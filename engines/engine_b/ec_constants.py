@@ -192,6 +192,26 @@ def rest_cooldown_jitter_s() -> float:
 
 
 # ---------------------------------------------------------------------------
+# Ward / Block (TSLR municipal) EC search — OFF by product decision
+# ---------------------------------------------------------------------------
+# Owner: do not plan or execute TNREGINET Ward/Block Wise EC searches. They burn
+# captchas on WARD_NOT_FOUND / WARD_BLOCK_UNRESOLVED and are not required for the
+# survey-wise scrutiny path. Set AI_LEGAL_ENABLE_WARD_BLOCK_EC=1 to re-enable.
+ENABLE_WARD_BLOCK_EC_SEARCH = False
+ENV_ENABLE_WARD_BLOCK_EC = "AI_LEGAL_ENABLE_WARD_BLOCK_EC"
+
+
+def ward_block_ec_search_enabled() -> bool:
+    import os
+    env = (os.environ.get(ENV_ENABLE_WARD_BLOCK_EC) or "").strip().lower()
+    if env in ("1", "true", "yes", "on"):
+        return True
+    if env in ("0", "false", "no", "off"):
+        return False
+    return bool(ENABLE_WARD_BLOCK_EC_SEARCH)
+
+
+# ---------------------------------------------------------------------------
 # Engine B route: official-app REST is the default; website+captcha is fallback
 # ---------------------------------------------------------------------------
 EC_ROUTE_REST = "rest"

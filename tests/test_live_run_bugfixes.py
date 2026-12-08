@@ -210,6 +210,7 @@ def test_recursive_pr_reuses_prefetched_root_without_duplicate_portal_call(tmp_p
 
 def test_ward_block_job_opens_single_captcha_session_for_village_and_search(tmp_path, monkeypatch):
     """A WARD_BLOCK_WISE job must reuse the village-match session for its depth=0 search (1 captcha, not 2)."""
+    monkeypatch.setenv("AI_LEGAL_ENABLE_WARD_BLOCK_EC", "1")
     run = tmp_path / "run"
     (run / "deeds" / "01_Root_Doc_1579_2021").mkdir(parents=True)
     (run / "deeds" / "01_Root_Doc_1579_2021" / "02_pdf_detailed_extraction.json").write_text(
