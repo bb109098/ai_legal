@@ -175,7 +175,14 @@
           <button class="btn" id="printBtn" type="button">Print</button>
           <button class="btn ghost" id="newBtn" type="button">New scrutiny</button>
         </div>
+        <div class="actions wrap" style="margin-top:.65rem">
+          <button class="btn" id="btnLlmPack" type="button">Prepare LLM review pack</button>
+          <a class="btn" id="dlLlmPack" href="#" download hidden>Download LLM review pack</a>
+          <button class="btn" id="btnLlmReport" type="button" hidden>Generate LLM reasoned report</button>
+          <a class="btn" id="dlLlmReport" href="#" download hidden>Download LLM reasoned report</a>
+        </div>
       </div>
+      <p id="llmNote" class="banner info" hidden>The LLM review pack is a filtered input for a second opinion. The Python report above is unchanged.</p>
       <p id="incompleteNote" class="banner warn" hidden>This report is marked incomplete. Please read the coverage section inside the report before relying on it.</p>
       <p id="uploadNote" class="banner info" hidden>Your uploaded files were kept with this case but were not used in this report.</p>
       <div class="report-frame"><iframe id="reportFrame" title="Scrutiny report"></iframe></div>
@@ -185,6 +192,6 @@
   </main>
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-  <script src="/static/app.js?v=3"></script>
+  <script src="/static/app.js?v=4"></script>
 </body>
 </html>

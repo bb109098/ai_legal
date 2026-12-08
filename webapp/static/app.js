@@ -355,6 +355,19 @@
     loadDevLog('devLogBox2', 'devLog2');
   }
 
+  function syncLlmButtons(j) {
+    var packReady = !!j.llm_pack_ready;
+    var reportReady = !!j.llm_report_ready;
+    $('llmNote').hidden = false;
+    $('btnLlmPack').hidden = false;
+    $('btnLlmPack').textContent = packReady ? 'Refresh LLM review pack' : 'Prepare LLM review pack';
+    $('dlLlmPack').hidden = !packReady;
+    $('dlLlmPack').href = packReady ? ('/api/jobs/' + j.id + '/llm-pack/download') : '#';
+    $('btnLlmReport').hidden = false;
+    $('dlLlmReport').hidden = !reportReady;
+    $('dlLlmReport').href = reportReady ? ('/api/jobs/' + j.id + '/llm-report/download') : '#';
+  }
+
   function showResult(j) {
     stopPolling(); show('viewResult');
     var base = '/api/jobs/' + j.id + '/report';
@@ -363,6 +376,7 @@
     $('dlHtml').href = base + '/download';
     $('dlPdf').href = base + '/pdf'; $('dlPdf').classList.toggle('disabled', !state.health.pdf);
     $('incompleteNote').hidden = j.bundle_complete !== false;
+    syncLlmButtons(j);
     var ups = j.uploads || [], used = ups.filter(function (u) { return u.used_in_report; }).length;
     $('uploadNote').hidden = !ups.length;
     $('uploadNote').textContent = used
@@ -399,6 +413,36 @@
         .catch(function (err) { $('captchaError').textContent = err.message; $('captchaError').hidden = false; });
     });
     $('printBtn').onclick = function () { var w = $('reportFrame').contentWindow; w.focus(); w.print(); };
+    $('btnLlmPack').onclick = function () {
+      if (!state.jobId) return;
+      $('btnLlmPack').disabled = true;
+      api('/api/jobs/' + state.jobId + '/llm-pack', { method: 'POST' })
+        .then(function (r) {
+          toast('LLM review pack ready.');
+          syncLlmButtons({
+            id: state.jobId,
+            llm_pack_ready: !!(r && r.llm_pack_ready),
+            llm_report_ready: !!(r && r.llm_report_ready)
+          });
+        })
+        .catch(function (e) { toast(e.message || 'Could not prepare LLM pack'); })
+        .then(function () { $('btnLlmPack').disabled = false; });
+    };
+    $('btnLlmReport').onclick = function () {
+      if (!state.jobId) return;
+      $('btnLlmReport').disabled = true;
+      api('/api/jobs/' + state.jobId + '/llm-report', { method: 'POST' })
+        .then(function (r) {
+          toast('LLM reasoned report ready.');
+          syncLlmButtons({
+            id: state.jobId,
+            llm_pack_ready: true,
+            llm_report_ready: !!(r && r.llm_report_ready)
+          });
+        })
+        .catch(function (e) { toast(e.message || 'LLM report not available'); })
+        .then(function () { $('btnLlmReport').disabled = false; });
+    };
     $('deleteBtn').onclick = function () {
       if (!confirm('Delete this case, the report and any uploaded files from this computer?')) return;
       api('/api/jobs/' + state.jobId, { method: 'DELETE' }).then(function () { toast('Deleted.'); goNew(); }).catch(function (e) { toast(e.message); });

@@ -36,6 +36,10 @@ JOB_ID_RE = re.compile(r"^\d{8}_\d{6}_[0-9a-f]{6}$")
 SAVED_RUN_RE = re.compile(r"^run_\d{8}_\d{6}_Doc_(\d+)_(\d{4})_(.+)$")
 REPORT_REL = Path("FINAL_OUTPUT") / "Scrutiny_Report.html"
 MANIFEST_REL = Path("FINAL_OUTPUT") / "Bundle_Manifest.json"
+LLM_PACK_DIR_REL = Path("FINAL_OUTPUT") / "LLM_Review_Pack"
+LLM_PACK_ZIP_REL = Path("FINAL_OUTPUT") / "LLM_Review_Pack.zip"
+LLM_REPORT_HTML_REL = Path("FINAL_OUTPUT") / "LLM_Reasoned_Report.html"
+LLM_REPORT_JSON_REL = Path("FINAL_OUTPUT") / "LLM_Reasoned_Report.json"
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 MAX_UPLOAD_FILES = 10
@@ -237,6 +241,48 @@ class JobStore:
         p = Path(run_dir) / REPORT_REL
         return p if p.is_file() else None
 
+    def _run_path(self, job: Dict[str, Any], rel: Path) -> Optional[Path]:
+        run_dir = job.get("run_dir") or ""
+        if not run_dir:
+            return None
+        p = Path(run_dir) / rel
+        return p if p.exists() else None
+
+    def llm_pack_dir(self, job: Dict[str, Any]) -> Optional[Path]:
+        p = self._run_path(job, LLM_PACK_DIR_REL)
+        return p if p and p.is_dir() else None
+
+    def llm_pack_zip_path(self, job: Dict[str, Any]) -> Optional[Path]:
+        p = self._run_path(job, LLM_PACK_ZIP_REL)
+        return p if p and p.is_file() else None
+
+    def llm_report_html_path(self, job: Dict[str, Any]) -> Optional[Path]:
+        p = self._run_path(job, LLM_REPORT_HTML_REL)
+        return p if p and p.is_file() else None
+
+    def llm_report_json_path(self, job: Dict[str, Any]) -> Optional[Path]:
+        p = self._run_path(job, LLM_REPORT_JSON_REL)
+        return p if p and p.is_file() else None
+
+    def ensure_llm_pack(self, job: Dict[str, Any]) -> Path:
+        """Build/refresh LLM Review Pack + zip under the job run FINAL_OUTPUT (post-run only)."""
+        run_dir = job.get("run_dir") or ""
+        if not run_dir or not Path(run_dir).is_dir():
+            raise FileNotFoundError("This case has no completed run folder.")
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from engines.engine_d.build_llm_review_pack import build_llm_review_pack, PACK_DIR_NAME
+        pack_dir = build_llm_review_pack(Path(run_dir))
+        zip_path = Path(run_dir) / LLM_PACK_ZIP_REL
+        if zip_path.exists():
+            zip_path.unlink()
+        import zipfile
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for p in sorted(pack_dir.rglob("*")):
+                if p.is_file():
+                    zf.write(p, arcname=str(Path(PACK_DIR_NAME) / p.relative_to(pack_dir)))
+        return pack_dir
+
     def captcha_pending(self, job_id: str) -> bool:
         return (self.dir(job_id) / "relay" / "captcha_request.png").is_file()
 
@@ -334,6 +380,8 @@ class JobStore:
             "stage_index": stage_index, "message": job.get("message", ""),
             "error": job.get("error", ""), "created": job.get("created"), "finished": job.get("finished"),
             "report_ready": bool(self.report_path(job)),
+            "llm_pack_ready": bool(self.llm_pack_zip_path(job) or self.llm_pack_dir(job)),
+            "llm_report_ready": bool(self.llm_report_html_path(job)),
             "bundle_complete": job.get("bundle_complete"),
             "uploads": job.get("uploads", []),
             "captcha_id": self.captcha_id(job["id"]) if status == "waiting_captcha" else "",

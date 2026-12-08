@@ -7,9 +7,11 @@ this computer and relays the official captcha image to the page so a person can 
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import List, Optional
 
@@ -274,6 +276,95 @@ def create_app(data_dir: Optional[Path] = None, saved_run_dirs: Optional[List[Pa
                 raise HTTPException(501, "PDF is not available on this computer. Use Download report or Print.")
         return FileResponse(out, media_type="application/pdf",
                             filename=f"Title_Scrutiny_Report_{job['doc']}_{job['year']}.pdf", headers=NO_STORE)
+
+    @app.post("/api/jobs/{job_id}/llm-pack")
+    def llm_pack_build(job_id: str):
+        """Build/refresh the LLM Review Pack from the completed run (does not re-run the pipeline)."""
+        job = _job(job_id)
+        if not store.report_path(job):
+            raise HTTPException(409, "The Python report is not ready yet.")
+        try:
+            pack_dir = store.ensure_llm_pack(job)
+        except FileNotFoundError as e:
+            raise HTTPException(404, str(e)) from e
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(500, f"Could not build LLM pack: {e}") from e
+        return {
+            "ok": True,
+            "pack_dir": str(pack_dir),
+            "zip_ready": bool(store.llm_pack_zip_path(job)),
+            "llm_pack_ready": True,
+            "llm_report_ready": bool(store.llm_report_html_path(job)),
+        }
+
+    @app.get("/api/jobs/{job_id}/llm-pack/download")
+    def llm_pack_download(job_id: str):
+        job = _job(job_id)
+        z = store.llm_pack_zip_path(job)
+        if z is None and store.report_path(job):
+            try:
+                store.ensure_llm_pack(job)
+            except Exception as e:  # noqa: BLE001
+                raise HTTPException(500, f"Could not build LLM pack: {e}") from e
+            z = store.llm_pack_zip_path(job)
+        if z is None:
+            raise HTTPException(404, "LLM Review Pack is not available.")
+        name = f"LLM_Review_Pack_{job['doc']}_{job['year']}.zip"
+        return FileResponse(z, media_type="application/zip", filename=name, headers=NO_STORE)
+
+    @app.get("/api/jobs/{job_id}/llm-report")
+    def llm_report_view(job_id: str):
+        job = _job(job_id)
+        p = store.llm_report_html_path(job)
+        if p is None:
+            raise HTTPException(404, "The LLM reasoned report is not ready.")
+        return FileResponse(p, media_type="text/html; charset=utf-8", headers={
+            **NO_STORE, "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:"})
+
+    @app.get("/api/jobs/{job_id}/llm-report/download")
+    def llm_report_download(job_id: str):
+        job = _job(job_id)
+        p = store.llm_report_html_path(job)
+        if p is None:
+            raise HTTPException(404, "The LLM reasoned report is not ready.")
+        name = f"LLM_Reasoned_Report_{job['doc']}_{job['year']}.html"
+        return FileResponse(p, media_type="text/html; charset=utf-8", filename=name, headers=NO_STORE)
+
+    @app.post("/api/jobs/{job_id}/llm-report")
+    def llm_report_generate(job_id: str):
+        """Optional: call LLM API and write LLM_Reasoned_Report.* (post-run only)."""
+        job = _job(job_id)
+        if not store.report_path(job):
+            raise HTTPException(409, "The Python report is not ready yet.")
+        if not os.environ.get("AI_LEGAL_LLM_API_KEY", "").strip():
+            raise HTTPException(
+                501,
+                "AI_LEGAL_LLM_API_KEY is not set. Download the LLM Review Pack and paste into your LLM, "
+                "then use the CLI --from-json path, or set the key and retry.",
+            )
+        try:
+            pack_dir = store.ensure_llm_pack(job)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(500, f"Could not build LLM pack: {e}") from e
+        run_dir = Path(job["run_dir"])
+        try:
+            if str(REPO_ROOT) not in sys.path:
+                sys.path.insert(0, str(REPO_ROOT))
+            from engines.engine_d.call_llm_reasoned_report import call_llm_reasoned_report
+            from engines.engine_d.render_llm_reasoned_report import render_llm_reasoned_report_html
+            system_prompt = (pack_dir / "00_SYSTEM_PROMPT.md").read_text(encoding="utf-8")
+            review_input = json.loads((pack_dir / "01_INPUT.json").read_text(encoding="utf-8"))
+            obj, _raw = call_llm_reasoned_report(system_prompt=system_prompt, review_input=review_input)
+            final = run_dir / "FINAL_OUTPUT"
+            final.mkdir(parents=True, exist_ok=True)
+            (final / "LLM_Reasoned_Report.json").write_text(
+                json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            target_doc = (review_input.get("target") or {}).get("document_id") or f"{job['doc']}/{job['year']}"
+            html = render_llm_reasoned_report_html(obj, run_label=run_dir.name, target_doc=str(target_doc))
+            (final / "LLM_Reasoned_Report.html").write_text(html, encoding="utf-8")
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f"LLM reasoned report failed: {e}") from e
+        return {"ok": True, "llm_report_ready": True, "llm_pack_ready": True}
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 

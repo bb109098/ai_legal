@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "llm_reasoned_report_v1",
+  "title": "LLM Reasoned Title Scrutiny Report",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "prompt_version",
+    "overall_title_risk",
+    "executive_opinion",
+    "title_chain",
+    "related_documents_kept",
+    "documents_removed_as_unrelated",
+    "material_encumbrances",
+    "observations",
+    "requisitions",
+    "disagreements_with_python",
+    "cannot_determine",
+    "citations_used"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "llm_reasoned_report_v1"
+    },
+    "prompt_version": {
+      "type": "string",
+      "const": "reasoned-report-v1"
+    },
+    "overall_title_risk": {
+      "type": "string",
+      "enum": [
+        "CONDITIONAL_CLEAR",
+        "HIGH_RISK_DEFECT",
+        "INCOMPLETE_EC_COVERAGE",
+        "INCONCLUSIVE",
+        "INCONCLUSIVE_EC_MISSING"
+      ]
+    },
+    "executive_opinion": {
+      "type": "string",
+      "minLength": 40
+    },
+    "title_chain": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["document_id", "role", "note"],
+        "properties": {
+          "document_id": { "type": "string", "minLength": 1 },
+          "role": { "type": "string" },
+          "note": { "type": "string" }
+        }
+      }
+    },
+    "related_documents_kept": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["document_id", "why_related"],
+        "properties": {
+          "document_id": { "type": "string", "minLength": 1 },
+          "why_related": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "documents_removed_as_unrelated": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["document_id", "python_hint", "why_removed"],
+        "properties": {
+          "document_id": { "type": "string", "minLength": 1 },
+          "python_hint": { "type": "string" },
+          "why_removed": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "material_encumbrances": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["document_id", "status", "summary"],
+        "properties": {
+          "document_id": { "type": "string", "minLength": 1 },
+          "status": { "type": "string" },
+          "summary": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "observations": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "requisitions": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "disagreements_with_python": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "cannot_determine": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "citations_used": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    }
+  }
+}
