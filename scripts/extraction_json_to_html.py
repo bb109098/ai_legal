@@ -202,6 +202,7 @@ def render_html(data: Dict[str, Any], *, source: str = "") -> str:
                 f"<td>{_esc(dates.get('registration_date'))}</td>"
                 f"<td class='wrap'>{_esc(_party_names(parties.get('executants')))}</td>"
                 f"<td class='wrap'>{_esc(_party_names(parties.get('claimants')))}</td>"
+                f"<td class='wrap'>{_esc(s.get('property_type'))}</td>"
                 f"<td>{_esc(survey.get('raw'))}</td>"
                 f"<td>{_esc(s.get('plot_no'))}</td>"
                 f"<td class='wrap'>{_esc(_building_display(s))}</td>"
@@ -290,6 +291,7 @@ def render_html(data: Dict[str, Any], *, source: str = "") -> str:
       <tr>
         <th>#</th><th>Doc</th><th>Nature</th><th>Reg date</th>
         <th>Executants</th><th>Claimants</th>
+        <th>Property Type</th>
         <th>Survey</th><th>Plot</th>
         <th>Building / Apt</th><th>Flat</th><th>Floor</th><th>Door</th>
         <th>Extent</th><th>Village</th>

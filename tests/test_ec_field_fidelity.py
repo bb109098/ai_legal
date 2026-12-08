@@ -328,6 +328,57 @@ def test_continuation_row_detection():
     assert not X._is_continuation_row(["கட்டணமில்லா ெதாைலேபசி எண்", "1800 102 5174"])
 
 
+def test_property_type_keeps_wrapped_individual_house_subtype():
+    """PDF wraps subtype onto the next line inside the same cell."""
+    import pdfplumber
+
+    page1 = [
+        ["1", "9999/2024", "Sale", "01-Jan-2024\n01-Jan-2024\n01-Jan-2024",
+         "1. Seller", "1. Buyer", "-"],
+        ["Consideration Value/கைமாற்றுத் தொகை: -\nMarket Value/சந்தை மதிப்பு: Rs. 1,00,000/-",
+         "", "", "", "", "", ""],
+        [
+            "Schedule 1 Details:\nProperty Type/சொத்தின் வகைப்பாடு: Plot with Building\n(Individual House)",
+            "Village & Street/கிராமம் மற்றும் தெரு: Ward K, TEST ROAD",
+            "Survey No-Extent/புல எண்-விஸ்தீர்ணம்: 7 - 1900.0 SQUARE FEET",
+            "", "", "", "",
+        ],
+        [
+            "Boundary Details: கிழக்கு : A\nமேற்கு : B\nவடக்கு : C\nதெற்கு : D",
+            "Schedule Remarks/சொத்து விவரம் தொடர்பான குறிப்புரை: test remarks",
+            "", "", "", "", "",
+        ],
+    ]
+
+    class _Page:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def extract_tables(self):
+            return [self.rows]
+
+    class _Pdf:
+        pages = [_Page(page1)]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    orig = pdfplumber.open
+    pdfplumber.open = lambda p: _Pdf()
+    try:
+        entries = X._extract_survey_ec_entries("fake_pt.pdf", "Trichy Joint 1")
+    finally:
+        pdfplumber.open = orig
+
+    assert len(entries) == 1
+    pt = entries[0]["schedules"][0]["property_type"]
+    assert "Plot with Building" in pt
+    assert "(Individual House)" in pt
+
+
 @pytest.mark.parametrize("raw,expect", [
     ("எச் டி எப் சி ேபங்க் லிமிெடட்", "எச் டி எப் சி பேங்க் லிமிடெட்"),
     ("ெரங்கநாதன்", "ரெங்கநாதன்"),

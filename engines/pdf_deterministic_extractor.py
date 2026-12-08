@@ -777,11 +777,25 @@ class PDFDeterministicExtractor:
                             if not c: continue
                             is_text_cell = cls._cell_field_kind(str(c)) in ("boundary", "remarks", "doc_remarks")
 
-                            # 1. Clean Property Type
-                            pt_m = re.search(r'(?:Property\s*Type[\s\/]*(?:ெசாத்தின்\s*வைகப்பாடு|சொத்தின்\s*வகைப்பாடு)?|ெசாத்தின்\s*வைகப்பாடு|சொத்தின்\s*வகைப்பாடு)[\s\/\:\-]+([^\n\r]+?)(?=(?:Property\s*Extent|விஸ்தீர்ணம்|Survey\s*No|புல\s*எண்|Village|கிராமம்|\n|$))', c, re.I)
+                            # 1. Clean Property Type (subtype may wrap: "Plot with Building\n(Individual House)")
+                            pt_m = re.search(
+                                r'(?:Property\s*Type[\s\/]*(?:ெசாத்தின்\s*வைகப்பாடு|சொத்தின்\s*வகைப்பாடு)?|'
+                                r'ெசாத்தின்\s*வைகப்பாடு|சொத்தின்\s*வகைப்பாடு)[\s\/\:\-]+'
+                                r'([^\n\r]+?)(?=(?:Property\s*Extent|விஸ்தீர்ணம்|Survey\s*No|புல\s*எண்|Village|கிராமம்|\n|$))',
+                                c,
+                                re.I,
+                            )
                             if pt_m:
                                 pt_val = pt_m.group(1).strip(' ,-')
-                                pt_val = re.sub(r'^(?:ெசாத்தின்\s*வைகப்பாடு|சொத்தின்\s*வகைப்பாடு)[\s\/\:\-]*', '', pt_val).strip(' ,-')
+                                pt_val = re.sub(
+                                    r'^(?:ெசாத்தின்\s*வைகப்பாடு|சொத்தின்\s*வகைப்பாடு)[\s\/\:\-]*',
+                                    '',
+                                    pt_val,
+                                ).strip(' ,-')
+                                # Wrapped parenthetical subtype on the next line of the same cell
+                                sub_m = re.match(r'\s*(\([^)\n\r]{1,80}\))', c[pt_m.end():])
+                                if sub_m and '(' not in pt_val:
+                                    pt_val = f"{pt_val} {sub_m.group(1)}".strip()
                                 if pt_val:
                                     current_sched["property_type"] = pt_val
                                     is_field_row = True
@@ -1633,11 +1647,16 @@ class PDFDeterministicExtractor:
         }
 
         for idx, l in enumerate(table_lines):
-            # Property Type
+            # Property Type (next line may be "(Individual House)" / "(Commercial)")
             if any(k in l for k in ['Property Type', 'ெசாத்தின் வைகப்பாடு', 'சொத்தின் வகைப்பாடு']):
                 if ':' in l:
                     raw_type = l.split(':', 1)[1].strip()
                     raw_type = re.split(r'(?:Survey\s*No|புல\s*எண்)', raw_type)[0].strip(' ,-')
+                    if idx + 1 < len(table_lines):
+                        nxt = (table_lines[idx + 1] or "").strip()
+                        sub_m = re.match(r'(\([^)]{1,80}\))', nxt)
+                        if sub_m and '(' not in raw_type:
+                            raw_type = f"{raw_type} {sub_m.group(1)}".strip()
                     sched["property_type"] = raw_type
 
             # Combined Survey No-Extent column
