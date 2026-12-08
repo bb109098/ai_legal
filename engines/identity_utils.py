@@ -229,7 +229,7 @@ def parse_remarks_identity(text: str) -> Dict[str, str]:
             if re.fullmatch(r"[A-Z]", latin):
                 out["building_block"] = latin
 
-    # Floor: "13வது தளத்தில்" / "13th floor" / "தரை தளம்"
+    # Floor: "13வது தளத்தில்" / "13th floor" / "தரை தளம்" / "Ground Floor" / "First Floor"
     m = re.search(
         r"([0-9]{1,2})\s*(?:வது|ம்|-?வது|th|st|nd|rd)?\s*(?:தளத்தில்|தளம்|floor)(?![A-Za-z0-9\u0B80-\u0BFF])",
         t,
@@ -237,8 +237,21 @@ def parse_remarks_identity(text: str) -> Dict[str, str]:
     )
     if m:
         out["floor"] = m.group(1)
-    elif re.search(r"(?:தரை\s*தளம்|ground\s*floor)", t, re.I):
+    elif re.search(r"(?:தரை\s*தளம்|ground\s*floor|base\s*floor)", t, re.I):
         out["floor"] = "G"
+    else:
+        ord_m = re.search(
+            r"\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+floor\b",
+            t,
+            re.I,
+        )
+        if ord_m:
+            _ORD = {
+                "first": "1", "second": "2", "third": "3", "fourth": "4", "fifth": "5",
+                "sixth": "6", "seventh": "7", "eighth": "8", "ninth": "9", "tenth": "10",
+            }
+            out["floor"] = _ORD[ord_m.group(1).lower()]
+
 
     # Plot / flat number. Letter-prefixed ids (சி-1319, C-1319) beat a bare integer.
     unit_rx = re.compile(
@@ -282,10 +295,69 @@ def parse_remarks_identity(text: str) -> Dict[str, str]:
         name = re.sub(r"^(?:என்ற)\s+", "", name)
         if 1 <= len(name.split()) <= 6 and len(name) >= 3:
             out["apartment_name"] = name
-    else:
+    if not out.get("apartment_name"):
         m = re.search(r"([A-Za-z][A-Za-z0-9\. ]{2,60})\s+Apartment(?:s)?", t, re.I)
         if m:
             out["apartment_name"] = _ws(m.group(1))
+    if not out.get("apartment_name"):
+        # "North block Sinthu Bairavi in which Flat No.4…" / "building known as X"
+        m = re.search(
+            r"(?:(?:North|South|East|West)\s+)?(?:block|wing)\s+"
+            r"([A-Za-z][A-Za-z0-9\.\' ]{2,50}?)"
+            r"(?=\s+in\s+which|\s+Flat|\s+with\b|\s*,|\s*$)",
+            t,
+            re.I,
+        )
+        if not m:
+            m = re.search(
+                r"(?:building|apartment|complex)\s+(?:known\s+as|named|called)\s+"
+                r"([A-Za-z][A-Za-z0-9\.\' ]{2,50}?)"
+                r"(?=\s+in\s+which|\s+Flat|\s+,|\s+with\b|\s*$)",
+                t,
+                re.I,
+            )
+        if not m:
+            m = re.search(
+                r"\b([A-Za-z][A-Za-z0-9\.\' ]{2,40}?)\s+Flats?\b",
+                t,
+                re.I,
+            )
+        if m:
+            name = _ws(m.group(1))
+            # Drop trailing direction/utility noise
+            name = re.sub(
+                r"\b(?:Flat|Floor|Door|Pathway|Steps|Common|Electric|Meter)\b.*$",
+                "",
+                name,
+                flags=re.I,
+            ).strip(" ,.-")
+            if 1 <= len(name.split()) <= 6 and len(name) >= 3:
+                out["apartment_name"] = name
+
+    # Door numbers (English + Tamil). Prefer New Door when both appear.
+    m = re.search(
+        r"(?:New\s+)?Door\s*No\.?\s*:?\s*([0-9][0-9A-Za-z/\-]*)",
+        t,
+        re.I,
+    )
+    if m:
+        out["door"] = m.group(1).strip("-/")
+        if re.search(r"(?i)New\s+Door\s*No", m.group(0)):
+            out["new_door"] = out["door"]
+    m_old = re.search(
+        r"Old\s+Door\s*No\.?\s*:?\s*([0-9][0-9A-Za-z/\-]*)",
+        t,
+        re.I,
+    )
+    if m_old:
+        out["old_door"] = m_old.group(1).strip("-/")
+    if not out.get("door"):
+        m = re.search(
+            r"கதவு\s*(?:எண்|நெ|நம்பர்)[\s\.:]*([0-9][0-9A-Za-z/\-]*)",
+            t,
+        )
+        if m:
+            out["door"] = m.group(1).strip("-/")
 
     # UDS extent
     m = re.search(
@@ -321,7 +393,8 @@ def parse_remarks_identity(text: str) -> Dict[str, str]:
         or out.get("floor")
         or out.get("apartment_name")
         or out.get("uds_sqft")
-        or re.search(r"அடுக்குமாடி|apartment|undivided|\buds\b|பிரிபடாத", t, re.I)
+        or out.get("door")
+        or re.search(r"அடுக்குமாடி|apartment|\bflats?\b|undivided|\buds\b|பிரிபடாத", t, re.I)
     ):
         out["is_flat"] = "true"
     return out
@@ -370,8 +443,19 @@ def apply_remarks_to_schedule(sched: Dict[str, Any]) -> Dict[str, Any]:
         sched["town_survey_no"] = ident["town_survey"]
     if ident.get("building_block"):
         sched["building_block"] = ident["building_block"]
-    if ident.get("apartment_name"):
+    if ident.get("apartment_name") and not _filled(sched.get("apartment_name")):
         sched["apartment_name"] = ident["apartment_name"]
+    if ident.get("door"):
+        if not _filled(sched.get("door_no")):
+            sched["door_no"] = ident["door"]
+            sched.setdefault("door_no_source", "SCHEDULE_REMARKS")
+        if ident.get("new_door") and not _filled(sched.get("new_door_no")):
+            sched["new_door_no"] = ident["new_door"]
+        elif not ident.get("new_door") and not _filled(sched.get("new_door_no")) and not _filled(sched.get("old_door_no")):
+            # Bare "Door No." in English remarks → treat as new_door when empty
+            sched["new_door_no"] = ident["door"]
+    if ident.get("old_door") and not _filled(sched.get("old_door_no")):
+        sched["old_door_no"] = ident["old_door"]
 
     fd = dict(sched.get("flat_details") or {})
     is_flat = ident.get("is_flat") == "true" or bool(fd.get("is_flat")) or _filled(sched.get("flat_no"))
@@ -397,6 +481,8 @@ def apply_remarks_to_schedule(sched: Dict[str, Any]) -> Dict[str, Any]:
                 pass
         if ident.get("apartment_name"):
             fd["apartment_name"] = ident["apartment_name"]
+        if ident.get("door"):
+            fd["door_no"] = ident["door"]
         # Prefer the unit as flat_no even when the portal typed the property as Plot
         if ident.get("flat") and not _filled(sched.get("flat_no")):
             sched["flat_no"] = ident["flat"]

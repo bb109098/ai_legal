@@ -936,13 +936,22 @@ class PDFDeterministicExtractor:
         for ent in entries:
             for sc in ent.get("schedules", []):
                 sc.pop("_bnd_src", None)
-                # Door number written only in the schedule remarks ("கதவு எண் 40 உள்ள வீடு").
+                # Door number written only in the schedule remarks ("கதவு எண் 40" / "Door No.6A/10").
                 # Remarks describe this property; boundary text (neighbours) is never used.
+                # apply_remarks_to_schedule already ran in _finalize_schedule; keep a last-chance English/Tamil pass.
+                rem = sc.get("schedule_remarks_full", "") or ""
                 if not sc.get("door_no"):
-                    dm = re.search(r'கதவு\s*(?:எண்|நெ|நம்பர்)[\s\.:]*([0-9][0-9A-Za-z/\-]*)', sc.get("schedule_remarks_full", "") or "")
+                    dm = re.search(
+                        r'(?:(?:New\s+)?Door\s*No\.?\s*:?\s*|கதவு\s*(?:எண்|நெ|நம்பர்)[\s\.:]*)'
+                        r'([0-9][0-9A-Za-z/\-]*)',
+                        rem,
+                        re.I,
+                    )
                     if dm:
                         sc["door_no"] = dm.group(1).strip('-/')
                         sc["door_no_source"] = "SCHEDULE_REMARKS"
+                        if not sc.get("new_door_no"):
+                            sc["new_door_no"] = sc["door_no"]
         return entries
 
     # ------------------------------------------------------------------
@@ -1001,6 +1010,54 @@ class PDFDeterministicExtractor:
 
 
     @classmethod
+    def _looks_like_boundary_fragment(cls, text: str) -> bool:
+        """True when a page-break fragment still carries boundary direction cues."""
+        t = text or ""
+        if re.search(
+            r'(?i)(?:Boundary\s*Details|எல்லை|North|South|East|West|'
+            r'வடக்கு|தெற்கு|கிழக்கு|மேற்கு|வடக்கில்|தெற்கில்|கிழக்கில்|மேற்கில்)',
+            t,
+        ):
+            return True
+        # Short Tamil direction OCR forms used as side labels
+        if re.search(r'(?:^|[\s,;])(?:வட|தென்|கிழ|மேற்)\s*[:\-]', t):
+            return True
+        # Landmark-only Tamil boundary tails ("…நிலத்திற்கு", "…மனைக்கு")
+        if re.search(r'(?:நிலத்திற்கு|மனைக்கு|ரோட்டுக்கு|பாதைக்கு|கு\s*$)', t):
+            return True
+        return False
+
+    @classmethod
+    def _looks_like_remarks_continuation(cls, text: str) -> bool:
+        """True when a mis-columned page-break fragment is clearly Schedule Remarks prose."""
+        t = text or ""
+        if re.search(
+            r'(?i)(?:Door\s*No|Flat\s*No|Floor\s*No|New\s+Door|Old\s+Door|'
+            r'UDS|undivided|easement|Assessment|Water\s*Tap|E\.B\.|'
+            r'The\s+property|Sq\.?\s*Ft|SQUARE\s+FEET|Property\s+Tax|'
+            r'சதுர|உரிமை|பிரிபடாத|கதவு\s*எண்|அடுக்குமாடி)',
+            t,
+        ):
+            return True
+        # Lowercase English continuation after a cut ("and Door No…", "with all easement…")
+        if re.match(r'^(?:and|with|in\s+which|including)\b', t.strip(), re.I):
+            return True
+        return False
+
+    @classmethod
+    def _append_schedule_remarks(cls, sched: Dict[str, Any], text: str) -> None:
+        """Append page-break / wrap text into schedule_remarks_full (label stripped)."""
+        v = re.sub(r'\s+', ' ', cls.normalize_tamil_unicode(text or "")).strip()
+        v = re.sub(
+            r'^(?:Schedule\s*Remarks|ெசாத்து\s*விவரம்|சொத்து\s*விவரம்)[^:]*:\s*',
+            '',
+            v,
+            flags=re.I,
+        ).strip()
+        if v and v != '-':
+            sched["schedule_remarks_full"] = (sched.get("schedule_remarks_full", "") + " " + v).strip()
+
+    @classmethod
     def _finalize_schedule(cls, sched: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
         """Prefer explicit flat/plot/ward/block/TS/floor from remarks; strip leaked field labels."""
         if not sched:
@@ -1033,7 +1090,20 @@ class PDFDeterministicExtractor:
         for role in ("executants", "claimants"):
             if parties.get(role):
                 parties[role] = repair_party_list(parties[role])
+                # Re-normalize after repair so stitched wraps / kept raw stay logical Tamil.
+                for p in parties[role]:
+                    if not isinstance(p, dict):
+                        continue
+                    for key in ("raw", "name"):
+                        if p.get(key):
+                            p[key] = re.sub(
+                                r"\s+", " ", cls.normalize_tamil_unicode(str(p[key]))
+                            ).strip()
         entry["parties"] = parties
+        if entry.get("document_remarks"):
+            entry["document_remarks"] = re.sub(
+                r"\s+", " ", cls.normalize_tamil_unicode(str(entry["document_remarks"]))
+            ).strip()
         entry["schedules"] = [cls._finalize_schedule(s) for s in (entry.get("schedules") or [])]
         entry["parse_quality"] = cls._parse_quality(entry)
         return entry
@@ -1112,6 +1182,13 @@ class PDFDeterministicExtractor:
             reg["volume_no"], reg["page_no"] = cls._split_vol_page(raw)
         elif field == "doc_remarks":
             v = re.sub(r'\s+', ' ', cls.normalize_tamil_unicode(t)).strip()
+            # Strip a repeated bilingual label if the page-break row restarts the cell header.
+            v = re.sub(
+                r'^(?:Document\s*Remarks|ஆவணக்\s*குறிப்பு)[^:]*:\s*',
+                '',
+                v,
+                flags=re.I,
+            ).strip()
             if v and v != '-':
                 entry["document_remarks"] = (entry.get("document_remarks", "") + " " + v).strip()
         elif sched is not None and field == "village_street":
@@ -1123,15 +1200,24 @@ class PDFDeterministicExtractor:
             else:
                 sched["village"] = v
         elif sched is not None and field == "boundary":
+            # Page-break often shifts the remarks tail into column 0 (still mapped as
+            # "boundary" from the prior Boundary Details cell). Only redirect when the
+            # fragment itself looks like remarks prose — never steal a landmark-only
+            # boundary continuation (e.g. "ரெங்கநாதன் நிலத்திற்கு").
+            if (
+                sched.get("schedule_remarks_full")
+                and cls._looks_like_remarks_continuation(t)
+                and not cls._looks_like_boundary_fragment(t)
+            ):
+                cls._append_schedule_remarks(sched, t)
+                return
             src = (sched.get("_bnd_src") or "") + "\n" + t
             sched["_bnd_src"] = src
             sched["boundaries"] = cls._parse_boundaries(src)
         elif sched is not None and field in ("remarks", None):
             if field is None and not sched.get("schedule_remarks_full"):
                 return
-            v = re.sub(r'\s+', ' ', cls.normalize_tamil_unicode(t)).strip()
-            if v and v != '-':
-                sched["schedule_remarks_full"] = (sched.get("schedule_remarks_full", "") + " " + v).strip()
+            cls._append_schedule_remarks(sched, t)
 
     @classmethod
     def _extract_metadata(cls, all_lines: List[str], fb_doc: str, fb_yr: str, fb_sro: str = "") -> Dict[str, Any]:
@@ -2055,8 +2141,11 @@ class PDFDeterministicExtractor:
         is_org = any(k in lower for k in cls.ORGANIZATION_KEYWORDS)
         party_type = "ORGANIZATION" if is_org else "INDIVIDUAL"
 
+        # Normalize Tamil on raw while keeping a trailing party-ref digit when present
+        # (tests / auditors compare raw verbatim form). Name stays ref-stripped.
+        raw_norm = re.sub(r'\s+', ' ', cls.normalize_tamil_unicode(clean)).strip()
         return {
-            "raw": clean,
+            "raw": raw_norm,
             "name": clean_name or no_num,
             "initial_verbatim": initial_verbatim,
             "party_type": party_type,

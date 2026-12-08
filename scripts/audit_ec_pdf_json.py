@@ -138,6 +138,18 @@ def audit_extraction(data: Dict[str, Any], *, source: str = "") -> Dict[str, Any
     if core_miss_rows:
         fail_reasons.append(f"core_fields_missing_rows:{len(core_miss_rows)}")
 
+    coverage = _field_coverage(entries)
+    # Hard fail only when remarks clearly name a Flat/Door *number* that stayed empty,
+    # or Tamil party names still carry orphan vowel-sign garble at scale.
+    if coverage["remarks_flat_miss"] > 0:
+        fail_reasons.append(f"remarks_flat_not_structured:{coverage['remarks_flat_miss']}")
+    if coverage["remarks_door_miss"] > 0:
+        fail_reasons.append(f"remarks_door_not_structured:{coverage['remarks_door_miss']}")
+    if coverage["tamil_orphan_vowel_parties"] > max(2, int(0.05 * max(1, coverage["party_name_samples"]))):
+        fail_reasons.append(
+            f"tamil_orphan_vowels:{coverage['tamil_orphan_vowel_parties']}/{coverage['party_name_samples']}"
+        )
+
     return {
         "source": source,
         "success": data.get("success", True),
@@ -159,8 +171,101 @@ def audit_extraction(data: Dict[str, Any], *, source: str = "") -> Dict[str, Any
             "rows_missing_any": core_miss_rows,
             "all_present": not core_miss_rows,
         },
+        "coverage": coverage,
         "fail_reasons": fail_reasons,
         "ok": not fail_reasons,
+    }
+
+
+def _filled(v: Any) -> bool:
+    s = str(v or "").strip()
+    return bool(s) and s not in ("-", "0", "None", "none")
+
+
+def _field_coverage(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Counts used by the conversion audit gate (Market Value / remarks / flat / door / Tamil)."""
+    import re
+
+    market_numeric = 0
+    market_captured = 0  # includes literal '-' printed on the certificate
+    sched_rem = 0
+    doc_rem = 0
+    flat = floor = door = building = 0
+    remarks_flat_cue = remarks_flat_miss = 0
+    remarks_door_cue = remarks_door_miss = 0
+    orphan = 0
+    party_samples = 0
+    # Orphan pre-base vowel not attached to a preceding consonant (visual-order leftover).
+    orphan_re = re.compile(r"(?<![\u0B95-\u0BB9])[\u0BC6\u0BC7\u0BC8][\u0B95-\u0BB9]")
+    flat_no_cue = re.compile(
+        r"(?i)(?:Flat\s*No\.?\s*:?\s*[0-9A-Za-z]|"
+        r"அடுக்குமாடி(?:க்|\s*குடியிருப்பு)?\s*(?:எண்|நெ|நம்பர்)\s*:?\s*[0-9A-Za-z\u0B80-\u0BFF])"
+    )
+    door_no_cue = re.compile(
+        r"(?i)(?:(?:New\s+|Old\s+)?Door\s*No\.?\s*:?\s*[0-9A-Za-z]|"
+        r"கதவு\s*(?:எண்|நெ|நம்பர்)\s*:?\s*[0-9A-Za-z])"
+    )
+    for entry in entries:
+        fin = entry.get("financials") or {}
+        mraw = str(fin.get("market_value_raw") or "").strip()
+        if mraw:
+            market_captured += 1
+        if _filled(mraw):
+            market_numeric += 1
+        if _filled(entry.get("document_remarks")):
+            doc_rem += 1
+        parties = entry.get("parties") or {}
+        for role in ("executants", "claimants"):
+            for p in parties.get(role) or []:
+                text = ""
+                if isinstance(p, dict):
+                    text = str(p.get("raw") or p.get("name") or "")
+                else:
+                    text = str(p)
+                if not text.strip():
+                    continue
+                party_samples += 1
+                if orphan_re.search(text):
+                    orphan += 1
+        for sched in entry.get("schedules") or []:
+            rem = str(sched.get("schedule_remarks_full") or "")
+            if _filled(rem):
+                sched_rem += 1
+            if _filled(sched.get("flat_no")):
+                flat += 1
+            if _filled(sched.get("floor_no")):
+                floor += 1
+            if _filled(sched.get("door_no")) or _filled(sched.get("new_door_no")) or _filled(sched.get("old_door_no")):
+                door += 1
+            if _filled(sched.get("apartment_name")) or _filled(sched.get("building_block")):
+                building += 1
+            if flat_no_cue.search(rem):
+                remarks_flat_cue += 1
+                if not _filled(sched.get("flat_no")):
+                    remarks_flat_miss += 1
+            if door_no_cue.search(rem):
+                remarks_door_cue += 1
+                if not (
+                    _filled(sched.get("door_no"))
+                    or _filled(sched.get("new_door_no"))
+                    or _filled(sched.get("old_door_no"))
+                ):
+                    remarks_door_miss += 1
+    return {
+        "market_value": market_numeric,
+        "market_value_captured": market_captured,
+        "schedule_remarks": sched_rem,
+        "document_remarks": doc_rem,
+        "flat": flat,
+        "floor": floor,
+        "door": door,
+        "building": building,
+        "remarks_flat_cue": remarks_flat_cue,
+        "remarks_flat_miss": remarks_flat_miss,
+        "remarks_door_cue": remarks_door_cue,
+        "remarks_door_miss": remarks_door_miss,
+        "tamil_orphan_vowel_parties": orphan,
+        "party_name_samples": party_samples,
     }
 
 
@@ -206,11 +311,20 @@ def main(argv: Optional[List[str]] = None) -> int:
             status = "OK-WITH-PARTIAL"
             worst = max(worst, 0 if worst == 2 else worst)
         b = rep["boundaries"]
+        cov = rep.get("coverage") or {}
         print(
             f"{status} {path.name}: entries={rep['entries']} footer_match={rep['footer_match']} "
             f"sides4={b['exactly_4']} partial={b['partial_1_to_3']} zero={b['zero']} "
             f"unparsed={len(b['unparsed_with_raw'])} core_ok={rep['core_fields']['all_present']}"
         )
+        if cov:
+            print(
+                f"  coverage: market={cov.get('market_value')}/{cov.get('market_value_captured')} "
+                f"sched_rem={cov.get('schedule_remarks')} "
+                f"doc_rem={cov.get('document_remarks')} flat={cov.get('flat')} floor={cov.get('floor')} "
+                f"door={cov.get('door')} building={cov.get('building')} "
+                f"tamil_orphan={cov.get('tamil_orphan_vowel_parties')}/{cov.get('party_name_samples')}"
+            )
         if rep["fail_reasons"]:
             print("  fail:", "; ".join(rep["fail_reasons"]))
         if b["partial_with_raw"][:5]:

@@ -326,3 +326,95 @@ def test_continuation_row_detection():
     assert X._is_continuation_row(["", "", "24-Jan-1997", "", "", "", ""])
     assert not X._is_continuation_row(["", "New Door No./புதிய கதவு எண்: 27", "", "", "", "", ""])
     assert not X._is_continuation_row(["கட்டணமில்லா ெதாைலேபசி எண்", "1800 102 5174"])
+
+
+@pytest.mark.parametrize("raw,expect", [
+    ("எச் டி எப் சி ேபங்க் லிமிெடட்", "எச் டி எப் சி பேங்க் லிமிடெட்"),
+    ("ெரங்கநாதன்", "ரெங்கநாதன்"),
+    ("குரு ேஹாட்டல்(முத.) ெரங்கநாதன்(முக.)", "குரு ஹோட்டல்(முத.) ரெங்கநாதன்(முக.)"),
+])
+def test_party_raw_and_name_normalize_tamil_garble(raw, expect):
+    """Party raw must not keep orphaned vowel-sign garble (HTML uses raw||name)."""
+    entry = X._format_party_entry(raw)
+    assert entry["name"] == expect
+    assert entry["raw"] == expect
+    # Finalize re-normalizes even if repair_party_list kept a dirty raw.
+    # Role tags like (முத.)/(முக.) may be stripped from name by repair_party_list — that is OK;
+    # orphan vowel signs must be gone from both raw and name.
+    finalized = X._finalize_entry({
+        "ec_serial": "1",
+        "registration_particulars": {"document_id": "1/2020", "dates": {}, "nature_of_deed": "Sale"},
+        "parties": {"executants": [{"raw": raw, "name": raw}], "claimants": [{"raw": "Test", "name": "Test"}]},
+        "schedules": [],
+        "financials": {},
+        "pr_lineage": {},
+    })
+    got_raw = finalized["parties"]["executants"][0]["raw"]
+    got_name = finalized["parties"]["executants"][0]["name"]
+    assert "ேப" not in got_raw and "ெர" not in got_raw and "ேஹ" not in got_raw
+    assert "ேப" not in got_name and "ெர" not in got_name and "ேஹ" not in got_name
+    assert "பேங்க்" in got_raw or "ரெங்கநாதன்" in got_raw or "ஹோட்டல்" in got_raw
+    assert X.normalize_tamil_unicode(got_raw) == got_raw
+
+
+def test_schedule_remarks_page_split_stitches_and_keeps_flat_door():
+    """Synthetic two-page split mid-Schedule-Remarks: one contiguous field + identity enrich."""
+    import pdfplumber
+
+    page1 = [
+        ["1", "8605/2022", "Sale", "01-Dec-2022\n01-Dec-2022\n01-Dec-2022",
+         "1. Seller", "1. Buyer", "-"],
+        ["Consideration Value/கைமாற்றுத் தொகை: -\nMarket Value/சந்தை மதிப்பு: Rs. 4,50,00,000/-",
+         "", "", "", "", "", ""],
+        ["Schedule 1 Details:", "Property Type/சொத்தின் வகைப்பாடு: Flats",
+         "Village & Street/கிராமம் மற்றும் தெரு: Ward K, ALEXANDRIA ROAD",
+         "Survey No-Extent/புல எண்-விஸ்தீர்ணம்: 7/3 - 380.0 SQUARE FEET", "", "", ""],
+        ["Boundary Details: கிழக்கு : Path\nமேற்கு : Path\nவடக்கு : Road\nதெற்கு : Hotel",
+         "Schedule Remarks/சொத்து விவரம் தொடர்பான குறிப்புரை: In which owner property in North block Sinthu Bairavi in which Flat No.4 at Ground Floor with share",
+         "", "", "", "", ""],
+    ]
+    # Page 2: unlabelled continuation of the remarks cell (no new Entry / no new Schedule Remarks label)
+    page2 = [
+        ["and Door No.6A/10, UDS with easement rights. The property lies in Ward K.",
+         "", "", "", "", "", ""],
+    ]
+
+    class _Page:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def extract_tables(self):
+            return [self.rows]
+
+    class _Pdf:
+        def __init__(self):
+            self.pages = [_Page(page1), _Page(page2)]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    orig = pdfplumber.open
+    pdfplumber.open = lambda p: _Pdf()
+    try:
+        entries = X._extract_survey_ec_entries("fake_split.pdf", "Trichy Joint 1")
+    finally:
+        pdfplumber.open = orig
+
+    assert len(entries) == 1
+    e = entries[0]
+    assert e["registration_particulars"]["document_id"] == "8605/2022"
+    assert e["financials"]["market_value_raw"] == "Rs. 4,50,00,000/-"
+    rem = e["schedules"][0]["schedule_remarks_full"]
+    assert "Sinthu Bairavi" in rem
+    assert "Flat No.4" in rem
+    assert "Door No.6A/10" in rem
+    assert rem.count("Schedule Remarks") == 0  # label not duplicated into body
+    s = e["schedules"][0]
+    assert s.get("flat_no") == "4"
+    assert s.get("floor_no") == "G"
+    assert s.get("door_no") == "6A/10" or s.get("new_door_no") == "6A/10"
+    assert "Sinthu Bairavi" in (s.get("apartment_name") or "")
+    assert e.get("source_page_end") == 2

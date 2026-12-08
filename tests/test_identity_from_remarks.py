@@ -141,3 +141,39 @@ def test_remarks_boundary_details_do_not_steal_neighbour_plot_as_target():
     # Even remarks-only harvest must ignore neighbour Plot 20 inside Boundary Details
     deeds2 = [{"schedules": [{"plot_no": "", "schedule_remarks_full": remarks}]}]
     assert ECMasterMerger._harvest_target_unit(deeds2) == "19"
+
+
+REMARKS_SINTHU = (
+    "In which Kirubarasa Sivasakthi and 5 others property "
+    "in North block Sinthu Bairavi in which Flat No.4 at Ground Floor with 1/6th share in Electric Connection, "
+    "Meter, Meter Deposit, Latrine, Bath Room Two, Bore well, Electric Motor, Pump set is situated within the "
+    "following four boundaries: East, West and North of : Common pathway, South of : Sinthu Bairavi Flats and steps "
+    "and Pathway, Base Floor 1140 – in Ground Floor, First Floor, SECOND FLOOR – 4 – 380 Sq Ft., "
+    "(EQUIVALENT TO 35.30 SQ MT., ) UDS with all easement and pathway rights. The property in Alexandria Road, "
+    "Door No.6A/10, Property Tax Assessment No.44000077."
+)
+
+
+def test_english_schedule_remarks_flat_floor_door_building():
+    ident = parse_remarks_identity(REMARKS_SINTHU)
+    assert ident.get("flat") == "4"
+    assert ident.get("floor") == "G"
+    assert ident.get("door") == "6A/10"
+    assert "Sinthu Bairavi" in (ident.get("apartment_name") or "")
+    assert ident.get("is_flat") == "true"
+
+    sched = {
+        "property_type": "Flats",
+        "flat_no": "",
+        "floor_no": "",
+        "door_no": "",
+        "new_door_no": "",
+        "apartment_name": "",
+        "schedule_remarks_full": REMARKS_SINTHU,
+    }
+    apply_remarks_to_schedule(sched)
+    assert sched.get("flat_no") == "4"
+    assert sched.get("floor_no") == "G"
+    assert sched.get("door_no") == "6A/10"
+    assert sched.get("new_door_no") == "6A/10"
+    assert "Sinthu Bairavi" in (sched.get("apartment_name") or "")
