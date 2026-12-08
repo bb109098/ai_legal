@@ -149,6 +149,8 @@ def audit_extraction(data: Dict[str, Any], *, source: str = "") -> Dict[str, Any
         fail_reasons.append(
             f"tamil_orphan_vowels:{coverage['tamil_orphan_vowel_parties']}/{coverage['party_name_samples']}"
         )
+    # Soft municipal cue misses are reported in coverage only (not hard fail) — clerks
+    # often write partial numbers; facets are best-effort.
 
     return {
         "source": source,
@@ -193,6 +195,8 @@ def _field_coverage(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
     flat = floor = door = building = 0
     remarks_flat_cue = remarks_flat_miss = 0
     remarks_door_cue = remarks_door_miss = 0
+    facet_tax = facet_eb = facet_water = facet_uds = facet_schedules = 0
+    tax_cue_miss = eb_cue_miss = water_cue_miss = 0
     orphan = 0
     party_samples = 0
     # Orphan pre-base vowel not attached to a preceding consonant (visual-order leftover).
@@ -251,6 +255,30 @@ def _field_coverage(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
                     or _filled(sched.get("old_door_no"))
                 ):
                     remarks_door_miss += 1
+            facets = sched.get("remarks_facets") if isinstance(sched.get("remarks_facets"), dict) else {}
+            if facets:
+                facet_schedules += 1
+            mun = facets.get("municipal") or {}
+            ten = facets.get("tenure_extent") or {}
+
+            def _has_facet(group: Dict[str, Any], key: str) -> bool:
+                cell = (group or {}).get(key)
+                return isinstance(cell, dict) and bool(str(cell.get("value") or "").strip())
+
+            if _has_facet(mun, "property_tax_or_assessment") or _has_facet(mun, "assessment_new"):
+                facet_tax += 1
+            elif re.search(r"(?i)Assessment\s*No|Property\s*Tax", rem):
+                tax_cue_miss += 1
+            if _has_facet(mun, "eb_service_no"):
+                facet_eb += 1
+            elif re.search(r"(?i)E\.?\s*B\.?\s*Sc|Electric(?:ity)?\s*(?:Service|Connection)", rem):
+                eb_cue_miss += 1
+            if _has_facet(mun, "water_tap") or _has_facet(mun, "water_tap_new"):
+                facet_water += 1
+            elif re.search(r"(?i)Water\s*Tap", rem):
+                water_cue_miss += 1
+            if _has_facet(ten, "uds_sqft") or _has_facet(ten, "share_fraction"):
+                facet_uds += 1
     return {
         "market_value": market_numeric,
         "market_value_captured": market_captured,
@@ -264,6 +292,14 @@ def _field_coverage(entries: List[Dict[str, Any]]) -> Dict[str, Any]:
         "remarks_flat_miss": remarks_flat_miss,
         "remarks_door_cue": remarks_door_cue,
         "remarks_door_miss": remarks_door_miss,
+        "facet_schedules": facet_schedules,
+        "facet_tax": facet_tax,
+        "facet_eb": facet_eb,
+        "facet_water": facet_water,
+        "facet_uds": facet_uds,
+        "tax_cue_miss": tax_cue_miss,
+        "eb_cue_miss": eb_cue_miss,
+        "water_cue_miss": water_cue_miss,
         "tamil_orphan_vowel_parties": orphan,
         "party_name_samples": party_samples,
     }
@@ -323,6 +359,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 f"sched_rem={cov.get('schedule_remarks')} "
                 f"doc_rem={cov.get('document_remarks')} flat={cov.get('flat')} floor={cov.get('floor')} "
                 f"door={cov.get('door')} building={cov.get('building')} "
+                f"facets={cov.get('facet_schedules')} tax={cov.get('facet_tax')} "
+                f"eb={cov.get('facet_eb')} water={cov.get('facet_water')} uds={cov.get('facet_uds')} "
                 f"tamil_orphan={cov.get('tamil_orphan_vowel_parties')}/{cov.get('party_name_samples')}"
             )
         if rep["fail_reasons"]:

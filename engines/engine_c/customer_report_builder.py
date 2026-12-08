@@ -644,6 +644,45 @@ def _build_observations_and_requisitions(
         observations.append(
             f"Public road / open-space gift reference(s) noted in full deed remarks: {'; '.join(road_gifts[:3])}."
         )
+    apartments = [str(a).strip() for a in (rem_sum.get("apartment_names") or []) if str(a).strip()]
+    if apartments:
+        observations.append(
+            f"Building / apartment name(s) noted in schedule remarks: {'; '.join(apartments[:4])}."
+        )
+    tenure = rem_sum.get("tenure_extent") if isinstance(rem_sum.get("tenure_extent"), dict) else {}
+    if tenure.get("uds_sqft") or tenure.get("share_fraction"):
+        bits = []
+        if tenure.get("share_fraction"):
+            bits.append(f"share {' / '.join(tenure['share_fraction'][:2])}")
+        if tenure.get("uds_sqft"):
+            bits.append(f"UDS {' / '.join(str(x) for x in tenure['uds_sqft'][:2])} sq.ft")
+        observations.append(
+            "Undivided-share particulars noted in remarks: " + "; ".join(bits) + "."
+        )
+    municipal = rem_sum.get("municipal") if isinstance(rem_sum.get("municipal"), dict) else {}
+    if municipal:
+        mun_bits = []
+        for label, key in (
+            ("property tax / assessment", "property_tax_or_assessment"),
+            ("new assessment", "assessment_new"),
+            ("water tap", "water_tap"),
+            ("new water tap", "water_tap_new"),
+            ("EB service", "eb_service_no"),
+        ):
+            vals = municipal.get(key) or []
+            if vals:
+                mun_bits.append(f"{label} {', '.join(str(v) for v in vals[:2])}")
+        if mun_bits:
+            observations.append(
+                "Municipal / utility identifiers noted in schedule remarks: "
+                + "; ".join(mun_bits)
+                + "."
+            )
+            requisitions.append(
+                "Verify live property-tax, water-tap and electricity (EB) receipts against the "
+                "assessment / connection numbers stated in the encumbrance or deed schedule remarks "
+                f"({'; '.join(mun_bits[:4])})."
+            )
 
     # 6. Standard practical conveyancing closing requisitions
     requisitions.append(

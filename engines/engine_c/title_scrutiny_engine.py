@@ -1736,6 +1736,17 @@ class TitleScrutinyEngine:
                 continue
             ri = RemarksIntelligence.extract_from_entry(rd_ent, own_doc_id=rd_id)
             total_remarks_chars += int(ri.get("full_remarks_consumed_chars") or 0)
+            facets = ri.get("facets") if isinstance(ri.get("facets"), dict) else {}
+            mun = facets.get("municipal") or {}
+            ten = facets.get("tenure_extent") or {}
+            ident_f = facets.get("identity") or {}
+
+            def _fv(group_cell: Dict[str, Any], key: str) -> str:
+                cell = (group_cell or {}).get(key)
+                if isinstance(cell, dict) and cell.get("value") is not None:
+                    return str(cell.get("value")).strip()
+                return ""
+
             remarks_per_doc[rd_id] = {
                 "full_remarks_consumed_chars": ri.get("full_remarks_consumed_chars", 0),
                 "surveys": [s.get("raw") for s in (ri.get("surveys") or []) if s.get("raw")],
@@ -1745,6 +1756,19 @@ class TitleScrutinyEngine:
                 "extents": list(ri.get("extents") or []),
                 "sro_mentions": list(ri.get("sro_mentions") or []),
                 "is_layout_indicator": bool(ri.get("is_layout_indicator")),
+                "identity": ri.get("identity") or {},
+                "municipal": {k: _fv(mun, k) for k in mun if _fv(mun, k)},
+                "tenure_extent": {
+                    k: _fv(ten, k)
+                    for k in ("uds_sqft", "share_fraction", "super_built_up_sqft", "carpet_sqft")
+                    if _fv(ten, k)
+                },
+                "apartment_name": _fv(ident_f, "apartment_name"),
+                "doors": {
+                    k: _fv(ident_f, k)
+                    for k in ("door", "new_door", "old_door", "door_new", "door_old")
+                    if _fv(ident_f, k)
+                },
             }
             for la in ri.get("layout_approvals") or []:
                 if la not in all_layout_approvals:
@@ -1757,12 +1781,34 @@ class TitleScrutinyEngine:
                 if sr and sr not in all_remarks_surveys:
                     all_remarks_surveys.append(sr)
 
+        # Aggregate municipal / tenure facet hits across deeds for opinion requisitions
+        all_municipal: Dict[str, List[str]] = {}
+        all_tenure: Dict[str, List[str]] = {}
+        all_apartments: List[str] = []
+        for _did, block in remarks_per_doc.items():
+            for k, v in (block.get("municipal") or {}).items():
+                if v:
+                    all_municipal.setdefault(k, [])
+                    if v not in all_municipal[k]:
+                        all_municipal[k].append(v)
+            for k, v in (block.get("tenure_extent") or {}).items():
+                if v:
+                    all_tenure.setdefault(k, [])
+                    if v not in all_tenure[k]:
+                        all_tenure[k].append(v)
+            ap = str(block.get("apartment_name") or "").strip()
+            if ap and ap not in all_apartments:
+                all_apartments.append(ap)
+
         remarks_intelligence_summary = {
             "deeds_consumed_count": len(remarks_per_doc),
             "total_remarks_chars_consumed": total_remarks_chars,
             "layout_approvals": all_layout_approvals,
             "road_gift_refs": all_road_gift_refs,
             "remarks_surveys": all_remarks_surveys,
+            "municipal": all_municipal,
+            "tenure_extent": all_tenure,
+            "apartment_names": all_apartments,
             "per_deed": remarks_per_doc,
         }
 

@@ -78,6 +78,55 @@ def _building_display(s: Dict[str, Any]) -> str:
     return " · ".join(parts)
 
 
+def _facet_chips_html(s: Dict[str, Any]) -> str:
+    """Compact chips from schedule.remarks_facets for visual PDF check."""
+    facets = s.get("remarks_facets") if isinstance(s.get("remarks_facets"), dict) else {}
+    if not facets:
+        return ""
+    chips: List[str] = []
+
+    def add(group: str, key: str, label: str) -> None:
+        cell = (facets.get(group) or {}).get(key)
+        if not isinstance(cell, dict) or cell.get("value") in (None, "", False):
+            return
+        val = cell.get("value")
+        if isinstance(val, dict):
+            if val.get("slot"):
+                text = f"{label}:{val.get('slot')}"
+            elif val.get("allotted"):
+                text = f"{label}:yes"
+            else:
+                text = label
+        else:
+            text = f"{label}:{val}"
+        conf = str(cell.get("confidence") or "").lower()
+        chips.append(f"<span class='chip {conf}'>{_esc(text)}</span>")
+
+    add("identity", "flat", "Flat")
+    add("identity", "floor", "Floor")
+    add("identity", "door", "Door")
+    add("identity", "new_door", "NewDoor")
+    add("identity", "old_door", "OldDoor")
+    add("identity", "apartment_name", "Apt")
+    add("identity", "ward", "Ward")
+    add("identity", "block", "Block")
+    add("identity", "town_survey", "TS")
+    add("tenure_extent", "uds_sqft", "UDS")
+    add("tenure_extent", "share_fraction", "Share")
+    add("tenure_extent", "super_built_up_sqft", "SBA")
+    add("tenure_extent", "carpet_sqft", "Carpet")
+    add("amenities", "car_parking", "CarPark")
+    add("amenities", "easement_or_pathway_rights", "Easement")
+    add("municipal", "property_tax_or_assessment", "Tax")
+    add("municipal", "assessment_new", "NewTax")
+    add("municipal", "water_tap", "Water")
+    add("municipal", "water_tap_new", "NewWater")
+    add("municipal", "eb_service_no", "EB")
+    if (facets.get("boundaries_in_remarks") or {}).get("sides"):
+        chips.append("<span class='chip med'>Bounds@remarks</span>")
+    return " ".join(chips)
+
+
 def _coverage_counts(entries: List[Dict[str, Any]]) -> Dict[str, int]:
     market = market_numeric = sched_rem = doc_rem = flat = floor = door = building = 0
     for e in entries:
@@ -217,6 +266,7 @@ def render_html(data: Dict[str, Any], *, source: str = "") -> str:
                 f"<td class='wrap'>{_esc(b.get('west'))}</td>"
                 f"<td>{_esc(fam)}<br><small>{filled}/4</small></td>"
                 f"<td class='wrap muted'>{_esc(b.get('raw'))}</td>"
+                f"<td class='facets'>{_facet_chips_html(s)}</td>"
                 f"<td class='wrap remarks'>{_esc(s.get('schedule_remarks_full'))}</td>"
                 f"<td class='wrap remarks'>{_esc(doc_remarks if si == 0 else '')}</td>"
                 f"<td class='wrap'>{_esc(pr_fmt)}</td>"
@@ -266,8 +316,14 @@ def render_html(data: Dict[str, Any], *, source: str = "") -> str:
   tr.manual {{ outline: 2px dashed #ca8a04; }}
   td.wrap {{ max-width: 180px; word-break: break-word; white-space: pre-wrap; }}
   td.remarks {{ max-width: 280px; word-break: break-word; white-space: pre-wrap; }}
+  td.facets {{ max-width: 220px; }}
   td.doc {{ font-weight: 600; white-space: nowrap; }}
   .muted {{ color: #64748b; font-size: 11px; }}
+  .chip {{ display: inline-block; margin: 1px 2px; padding: 1px 6px; border-radius: 3px;
+           background: #e2e8f0; font-size: 10px; white-space: nowrap; }}
+  .chip.high {{ background: #dcfce7; color: #166534; }}
+  .chip.med {{ background: #fef3c7; color: #92400e; }}
+  .chip.low {{ background: #fee2e2; color: #991b1b; }}
   caption {{ text-align: left; padding: 8px; font-weight: 600; }}
 </style>
 </head>
@@ -297,6 +353,7 @@ def render_html(data: Dict[str, Any], *, source: str = "") -> str:
         <th>Extent</th><th>Village</th>
         <th>North</th><th>South</th><th>East</th><th>West</th>
         <th>Bound family</th><th>Boundary raw</th>
+        <th>Remarks facets</th>
         <th>Schedule Remarks</th><th>Document Remarks</th>
         <th>PR</th><th>Consideration</th><th>Market Value</th>
         <th>Vol / Page</th><th>Page</th>

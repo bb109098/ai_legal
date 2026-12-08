@@ -14,6 +14,8 @@ TNREGINET `getDocument` PDF or an EC ledger entry) and surfaces structured detai
 - SRO mentions (`R/<SRO>/Book 1/...` or `<Name> SRO`).
 - Plot / flat / door identifiers via `identity_utils.parse_remarks_identity`.
 - Layout formation / promoter indicators.
+- Typed ``remarks_facets`` pack (identity / tenure / amenities / municipal /
+  boundaries-in-remarks / citations) with confidence + evidence spans.
 
 Zero-LLM, 100% deterministic. Never truncates input remarks.
 """
@@ -147,9 +149,88 @@ _SRO_MENTION_RE = re.compile(
     re.IGNORECASE | re.UNICODE,
 )
 
+# Municipal / utility identifiers (English clerk idioms + common Tamil labels).
+_PROP_TAX_RE = re.compile(
+    r"(?:(?:New\s+)?(?:Property\s*Tax\s*)?Assessment\s*No\.?|Property\s*Tax\s*(?:No\.?|Number)|"
+    r"சொத்து\s*வரி\s*(?:எண்|நெ|நம்பர்)?)"
+    r"[\s:\.]*([0-9][0-9A-Za-z/\-]{2,24})",
+    re.IGNORECASE,
+)
+_NEW_ASSESS_RE = re.compile(
+    r"New\s+Assessment\s*No\.?[\s:\.]*([0-9][0-9A-Za-z/\-]{2,24})",
+    re.IGNORECASE,
+)
+_WATER_TAP_RE = re.compile(
+    r"(?:(?:New\s+)?Water\s*Tap\s*(?:Connection\s*)?(?:No\.?|Number)|"
+    r"நீர்\s*(?:குழாய்|இணைப்பு)\s*(?:எண்|நெ)?)"
+    r"[\s:\.]*([0-9][0-9A-Za-z/\-]{2,24})",
+    re.IGNORECASE,
+)
+_NEW_WATER_RE = re.compile(
+    r"New\s+Water\s*Tap\s*(?:Connection\s*)?(?:No\.?|Number)[\s:\.]*([0-9][0-9A-Za-z/\-]{2,24})",
+    re.IGNORECASE,
+)
+_EB_RE = re.compile(
+    r"(?:E\.?\s*B\.?\s*(?:Sc\.?\s*)?(?:No\.?|Number)?|Electric(?:ity)?\s*(?:Service\s*)?(?:Connection\s*)?(?:No\.?|Number)?|"
+    r"மின்சார\s*(?:இணைப்பு|சேவை)?\s*(?:எண்|நெ)?)"
+    r"[\s:\.]*([0-9][0-9A-Za-z/\-]{2,28})",
+    re.IGNORECASE,
+)
+_CAR_PARK_RE = re.compile(
+    r"(?:car\s*park(?:ing)?|covered\s*car\s*park(?:ing)?|parking\s*(?:slot|bay|space)|"
+    r"கார்\s*பார்க்(?:ிங்)?|வாகன\s*நிறுத்துமிடம்)"
+    r"[^0-9A-Za-z\u0B80-\u0BFF]{0,20}"
+    r"([0-9A-Za-z\-/]{0,12})?",
+    re.IGNORECASE,
+)
+_SHARE_FRAC_RE = re.compile(
+    r"(?:(?:undivided|பிரி(?:படாத|க்கப்படாத)|பொதுவில்)\s*)?(?:share|பங்கு|பாகம்)"
+    r"[^0-9]{0,20}(\d{1,3})\s*/\s*(\d{1,3})"
+    r"|"
+    r"(\d{1,3})\s*/\s*(\d{1,3})\s*(?:share|பங்கு|பாகம்|undivided|பிரி)",
+    re.IGNORECASE,
+)
+_CARPET_RE = re.compile(
+    r"(?:carpet\s*(?:area)?|கார்பெட்\s*(?:பரப்பு|ஏரியா)?)"
+    r"[^0-9]{0,16}(\d[\d,]*(?:\.\d+)?)\s*(?:sq\.?\s*ft|sft|சதுர\s*அடி|சதுரடி)?",
+    re.IGNORECASE,
+)
+_SUPER_BUILT_RE = re.compile(
+    r"(?:super\s*built[\-\s]*up(?:\s*area)?|built[\-\s]*up(?:\s*area)?|கட்டப்பட்டுள்ள)"
+    r"[^0-9]{0,16}(\d[\d,]*(?:\.\d+)?)\s*(?:sq\.?\s*ft|sft|சதுர\s*அடி|சதுரடி)?",
+    re.IGNORECASE,
+)
+_STREET_RE = re.compile(
+    r"(?:(?:in|at|on)\s+)?([A-Za-z][A-Za-z0-9\.\s]{2,40}?(?:Road|Street|Lane|Nagar|Salai))"
+    r"(?:\s*,|\s+Door|\s+Ward|\s*$)",
+    re.IGNORECASE,
+)
+_EASEMENT_RE = re.compile(
+    r"(?:easement|pathway\s*rights?|common\s*pathway|பாத்தியம்|பாதை\s*உரிமை|easements?)",
+    re.IGNORECASE,
+)
+_BOUNDARY_IN_REMARKS_RE = re.compile(
+    r"(?:"
+    r"(?:within\s+the\s+following\s+four\s+boundaries|four\s+boundaries)\s*:?\s*"
+    r"|"
+    r"(?:Boundary\s*Details|எல்லை\s*விவர(?:ங்கள்)?)\s*:?\s*"
+    r")"
+    r"([\s\S]{10,800}?)(?=(?:Door\s*No|Property\s*Tax|UDS|The\s+property\s+lies|Schedule\s*\d|\||$))",
+    re.IGNORECASE,
+)
+
 
 def _norm_ws(text: Any) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip()
+
+
+def _facet(value: Any, *, confidence: str = "HIGH", evidence: str = "") -> Dict[str, Any]:
+    """Typed facet cell: value + confidence band + short evidence quote."""
+    return {
+        "value": value,
+        "confidence": confidence,
+        "evidence": _norm_ws(evidence)[:160],
+    }
 
 
 def _is_year_like_subdiv(sub: str) -> bool:
@@ -330,17 +411,57 @@ class RemarksIntelligence:
                     "acres": round(sqft / SQFT_PER_ACRE, 4),
                 })
 
-        # 6. Plot / flat / door from remarks (excluding Boundary Details so neighbor plots are not misread as ours).
+        # 6. Plot / flat / door from remarks (excluding Boundary Details / four-boundaries
+        # prose so neighbour plots are not misread as the subject unit).
         ident_text = re.sub(
             r"Boundary\s*Details\s*:.*?(?=(?:Schedule\s*Remarks|Schedule\s*\d+\s*Details|\||$))",
             " ",
             raw,
             flags=re.IGNORECASE | re.DOTALL,
         )
+        ident_text = re.sub(
+            r"(?:within\s+the\s+following\s+four\s+boundaries|four\s+boundaries)\s*:?\s*"
+            r".*?(?=(?:Door\s*No|Property\s*Tax|UDS|The\s+property\s+lies|Flat\s*No|Schedule\s*\d|\||$))",
+            " ",
+            ident_text,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        # Also drop "North/South/East/West of : Plot No.N" neighbour clauses.
+        ident_text = re.sub(
+            r"(?:North|South|East|West)\s+of\s*:?\s*Plot\s*No\.?\s*[0-9A-Za-z\-/]+",
+            " ",
+            ident_text,
+            flags=re.IGNORECASE,
+        )
         ident = parse_remarks_identity(ident_text)
 
         # 7. Layout formation indicators.
         layout_hits = sorted({m.group(0).strip().lower() for m in _LAYOUT_INDICATOR_RE.finditer(raw)})
+
+        # Legacy flat identity map (keep both parser keys and door_new/door_old aliases).
+        identity_flat: Dict[str, Any] = {}
+        for k in ("plot", "flat", "unit", "block", "floor", "ward", "apartment_name", "door", "new_door", "old_door"):
+            if ident.get(k):
+                identity_flat[k] = ident[k]
+        # Aliases for older consumers that asked for door_new / door_old
+        if ident.get("new_door"):
+            identity_flat["door_new"] = ident["new_door"]
+        elif ident.get("door"):
+            identity_flat["door_new"] = ident["door"]
+        if ident.get("old_door"):
+            identity_flat["door_old"] = ident["old_door"]
+
+        facets = cls.build_remarks_facets(
+            raw,
+            ident=ident,
+            surveys=surveys,
+            pr_documents=pr_docs,
+            tslr=tslr,
+            layout_approvals=layout_approvals,
+            road_gift_refs=road_gift_refs,
+            extents=extents,
+            sro_mentions=sro_mentions,
+        )
 
         return {
             "full_remarks_consumed_chars": len(raw),
@@ -351,14 +472,247 @@ class RemarksIntelligence:
             "road_gift_refs": road_gift_refs,
             "extents": extents,
             "sro_mentions": sro_mentions,
-            "identity": {
-                k: ident.get(k)
-                for k in ("plot", "flat", "unit", "door_new", "door_old", "block", "floor")
-                if ident.get(k)
-            },
+            "identity": identity_flat,
+            "facets": facets,
             "is_layout_indicator": bool(layout_hits or layout_approvals or road_gift_refs),
             "layout_keywords": layout_hits,
         }
+
+    @classmethod
+    def build_remarks_facets(
+        cls,
+        raw: str,
+        *,
+        ident: Optional[Dict[str, str]] = None,
+        surveys: Optional[List[Dict[str, Any]]] = None,
+        pr_documents: Optional[List[Dict[str, str]]] = None,
+        tslr: Optional[Dict[str, Any]] = None,
+        layout_approvals: Optional[List[str]] = None,
+        road_gift_refs: Optional[List[str]] = None,
+        extents: Optional[List[Dict[str, Any]]] = None,
+        sro_mentions: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Typed facet pack with confidence + evidence. Safe on empty / minimal remarks."""
+        text = str(raw or "")
+        ident = ident or parse_remarks_identity(text)
+        identity: Dict[str, Any] = {}
+        for key, conf in (
+            ("plot", "HIGH"),
+            ("flat", "HIGH"),
+            ("floor", "HIGH"),
+            ("door", "HIGH"),
+            ("new_door", "HIGH"),
+            ("old_door", "HIGH"),
+            ("apartment_name", "MED"),
+            ("building_block", "HIGH"),
+            ("ward", "HIGH"),
+            ("block", "HIGH"),
+            ("town_survey", "HIGH"),
+        ):
+            if ident.get(key):
+                identity[key] = _facet(ident[key], confidence=conf, evidence=str(ident[key]))
+        if ident.get("door") and "new_door" not in identity:
+            identity["new_door"] = _facet(ident["door"], confidence="HIGH", evidence=ident["door"])
+        sm = _STREET_RE.search(text)
+        if sm:
+            identity["street"] = _facet(sm.group(1).strip(), confidence="MED", evidence=sm.group(0))
+
+        tenure: Dict[str, Any] = {}
+        if ident.get("uds_sqft"):
+            tenure["uds_sqft"] = _facet(ident["uds_sqft"], confidence="HIGH", evidence=f"UDS {ident['uds_sqft']}")
+        else:
+            # Clerk often writes "618.66 sq.ft UDS" (number before the UDS token).
+            um = re.search(
+                r"(\d[\d,]*(?:\.\d+)?)\s*(?:sq\.?\s*ft|sft|சதுர\s*அடி|சதுரடி)\s*(?:UDS|undivided)",
+                text,
+                re.I,
+            )
+            if not um:
+                um = re.search(
+                    r"(?:UDS|undivided(?:\s+share)?)\s*(?:of|measuring|extent)?\s*"
+                    r"(\d[\d,]*(?:\.\d+)?)\s*(?:sq\.?\s*ft|sft|சதுர\s*அடி|சதுரடி)?",
+                    text,
+                    re.I,
+                )
+            if um:
+                tenure["uds_sqft"] = _facet(
+                    um.group(1).replace(",", ""), confidence="HIGH", evidence=um.group(0)
+                )
+        if ident.get("built_up_sqft"):
+            tenure["super_built_up_sqft"] = _facet(
+                ident["built_up_sqft"], confidence="HIGH", evidence=f"built-up {ident['built_up_sqft']}"
+            )
+        for m in _SHARE_FRAC_RE.finditer(text):
+            a, b = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+            if a and b and int(b) > 0:
+                tenure["share_fraction"] = _facet(f"{int(a)}/{int(b)}", confidence="HIGH", evidence=m.group(0))
+                break
+        cm = _CARPET_RE.search(text)
+        if cm:
+            tenure["carpet_sqft"] = _facet(cm.group(1).replace(",", ""), confidence="MED", evidence=cm.group(0))
+        if "super_built_up_sqft" not in tenure:
+            sb = _SUPER_BUILT_RE.search(text)
+            if sb:
+                tenure["super_built_up_sqft"] = _facet(
+                    sb.group(1).replace(",", ""), confidence="MED", evidence=sb.group(0)
+                )
+        if extents:
+            tenure["extent_phrases"] = [
+                _facet(e.get("raw"), confidence="MED", evidence=str(e.get("raw") or ""))
+                for e in extents[:6]
+                if e.get("raw")
+            ]
+
+        amenities: Dict[str, Any] = {}
+        cp = _CAR_PARK_RE.search(text)
+        if cp:
+            slot = (cp.group(1) or "").strip()
+            # Avoid capturing the word "slot" / "bay" as the id when the real token follows.
+            if slot.lower() in ("slot", "bay", "space", "no", "number"):
+                rest = text[cp.end() : cp.end() + 16]
+                sm2 = re.match(r"[\s:\-]*([0-9A-Za-z\-/]{1,12})", rest)
+                slot = (sm2.group(1) if sm2 else "").strip()
+            amenities["car_parking"] = _facet(
+                {"allotted": True, "slot": slot or None},
+                confidence="HIGH" if slot else "MED",
+                evidence=cp.group(0),
+            )
+        if _EASEMENT_RE.search(text):
+            amenities["easement_or_pathway_rights"] = _facet(True, confidence="HIGH", evidence="easement/pathway")
+
+        municipal: Dict[str, Any] = {}
+        nm = _NEW_ASSESS_RE.search(text)
+        if nm:
+            municipal["assessment_new"] = _facet(nm.group(1), confidence="HIGH", evidence=nm.group(0))
+        for m in _PROP_TAX_RE.finditer(text):
+            val = m.group(1)
+            label = m.group(0)
+            if re.search(r"(?i)New\s+Assessment", label):
+                municipal.setdefault("assessment_new", _facet(val, confidence="HIGH", evidence=label))
+            else:
+                municipal.setdefault("property_tax_or_assessment", _facet(val, confidence="HIGH", evidence=label))
+        nw = _NEW_WATER_RE.search(text)
+        if nw:
+            municipal["water_tap_new"] = _facet(nw.group(1), confidence="HIGH", evidence=nw.group(0))
+        for m in _WATER_TAP_RE.finditer(text):
+            if re.search(r"(?i)New\s+Water", m.group(0)):
+                municipal.setdefault("water_tap_new", _facet(m.group(1), confidence="HIGH", evidence=m.group(0)))
+            else:
+                municipal.setdefault("water_tap", _facet(m.group(1), confidence="HIGH", evidence=m.group(0)))
+        em = _EB_RE.search(text)
+        if em:
+            municipal["eb_service_no"] = _facet(em.group(1), confidence="HIGH", evidence=em.group(0))
+
+        boundaries_in_remarks: Dict[str, Any] = {}
+        bm = _BOUNDARY_IN_REMARKS_RE.search(text)
+        if bm:
+            blob = bm.group(1).strip()
+            try:
+                parsed = PDFDeterministicExtractor._parse_boundaries(blob)
+            except Exception:  # noqa: BLE001
+                parsed = {}
+            sides = {
+                k: parsed.get(k)
+                for k in ("north", "south", "east", "west")
+                if str(parsed.get(k) or "").strip()
+            }
+            if sides:
+                boundaries_in_remarks = {
+                    "sides": _facet(sides, confidence="MED", evidence=blob[:120]),
+                    "raw": _facet(blob[:400], confidence="MED", evidence="boundaries in remarks"),
+                }
+
+        citations: Dict[str, Any] = {}
+        if pr_documents:
+            citations["pr_documents"] = [
+                _facet(p.get("formatted"), confidence="HIGH", evidence=p.get("context") or p.get("formatted") or "")
+                for p in pr_documents
+                if p.get("formatted")
+            ]
+        if layout_approvals:
+            citations["layout_approvals"] = [
+                _facet(a, confidence="HIGH", evidence=a) for a in layout_approvals
+            ]
+        if road_gift_refs:
+            citations["road_gift_refs"] = [
+                _facet(a, confidence="HIGH", evidence=a) for a in road_gift_refs
+            ]
+        if sro_mentions:
+            citations["sro_mentions"] = [
+                _facet(a, confidence="MED", evidence=a) for a in sro_mentions
+            ]
+
+        survey_history = {
+            "surveys": [
+                _facet(
+                    {"raw": s.get("raw"), "role": s.get("role")},
+                    confidence="HIGH",
+                    evidence=str(s.get("raw") or ""),
+                )
+                for s in (surveys or [])
+                if s.get("raw")
+            ]
+        }
+        if tslr:
+            survey_history["tslr"] = _facet(tslr, confidence="HIGH", evidence="TSLRUrbanParser")
+
+        # Rough unparsed_tail: drop labelled spans we harvested (best-effort, not lossless).
+        unparsed = text
+        for rx in (
+            _PROP_TAX_RE,
+            _NEW_ASSESS_RE,
+            _WATER_TAP_RE,
+            _NEW_WATER_RE,
+            _EB_RE,
+            _CAR_PARK_RE,
+            _SHARE_FRAC_RE,
+            _CARPET_RE,
+            _SUPER_BUILT_RE,
+        ):
+            unparsed = rx.sub(" ", unparsed)
+        unparsed = _BOUNDARY_IN_REMARKS_RE.sub(" ", unparsed)
+        unparsed = _norm_ws(unparsed)
+
+        has_ta = bool(re.search(r"[\u0B80-\u0BFF]", text))
+        has_en = bool(re.search(r"[A-Za-z]{3,}", text))
+        lang = "mixed" if has_ta and has_en else ("tamil" if has_ta else ("english" if has_en else "unknown"))
+
+        return {
+            "identity": identity,
+            "tenure_extent": tenure,
+            "amenities": amenities,
+            "municipal": municipal,
+            "survey_history": survey_history,
+            "boundaries_in_remarks": boundaries_in_remarks,
+            "citations": citations,
+            "meta": {
+                "language": lang,
+                "unparsed_tail": unparsed[:800],
+                "raw_chars": len(text),
+            },
+        }
+
+    @classmethod
+    def attach_schedule_facets(cls, sched: Dict[str, Any]) -> Dict[str, Any]:
+        """Persist remarks_facets on one schedule from its schedule_remarks_full."""
+        if not isinstance(sched, dict):
+            return sched
+        rem = str(sched.get("schedule_remarks_full") or "")
+        if not rem.strip():
+            sched.setdefault("remarks_facets", {})
+            return sched
+        # Lightweight path: identity + municipal/amenities without full survey re-scan when already applied.
+        intel = cls.extract_from_text(rem)
+        sched["remarks_facets"] = intel.get("facets") or {}
+        return sched
+
+    @classmethod
+    def facet_value(cls, facets: Dict[str, Any], group: str, key: str) -> Any:
+        """Read a facet cell value or None."""
+        cell = ((facets or {}).get(group) or {}).get(key)
+        if isinstance(cell, dict) and "value" in cell:
+            return cell.get("value")
+        return None
 
     @classmethod
     def extract_from_entry(cls, entry: Dict[str, Any], *, own_doc_id: str = "") -> Dict[str, Any]:
@@ -369,8 +723,15 @@ class RemarksIntelligence:
             yr = str(reg.get("registration_year") or "").strip()
             if d_no and yr:
                 own_doc_id = f"{d_no}/{yr}"
+            if not own_doc_id:
+                own_doc_id = str(reg.get("document_id") or entry.get("document_id") or "").strip()
         combined, parts = cls.collect_full_remarks_text(entry)
         res = cls.extract_from_text(combined, own_doc_id=own_doc_id)
         res["document_id"] = own_doc_id
         res["remarks_segments_count"] = len(parts)
+        # Also attach per-schedule facets for EC rows / multi-schedule deeds.
+        if isinstance(entry, dict):
+            for sched in entry.get("schedules") or []:
+                if isinstance(sched, dict):
+                    cls.attach_schedule_facets(sched)
         return res

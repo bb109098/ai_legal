@@ -553,17 +553,52 @@ def extent_sqft(ext: Any) -> float:
     return round(v, 2) if v >= 50.0 else 0.0
 
 
+def _facet_fill(facets: Dict[str, Any], group: str, key: str) -> str:
+    """Read HIGH/MED facet value for fill-gap only (never overrides portal cells)."""
+    cell = ((facets or {}).get(group) or {}).get(key)
+    if not isinstance(cell, dict):
+        return ""
+    if str(cell.get("confidence") or "").upper() not in ("HIGH", "MED"):
+        return ""
+    val = cell.get("value")
+    if val is None:
+        return ""
+    if isinstance(val, dict):
+        return ""
+    s = str(val).strip()
+    return s if s and s not in ("-", "0", "None") else ""
+
+
 def fingerprint(tx: Dict[str, Any], sched_idx: int = 0) -> Dict[str, Any]:
     scheds = tx.get("schedules") or []
     s = scheds[sched_idx] if len(scheds) > sched_idx else {}
     remarks = " ".join([str(s.get("schedule_remarks_full") or ""), str(tx.get("document_remarks") or "")])
     rf = _remarks_fields(remarks)
+    facets = s.get("remarks_facets") if isinstance(s.get("remarks_facets"), dict) else {}
+    if not facets and remarks.strip():
+        try:
+            from remarks_intelligence import RemarksIntelligence  # noqa: WPS433
+
+            facets = (RemarksIntelligence.extract_from_text(remarks) or {}).get("facets") or {}
+        except Exception:
+            facets = {}
     pclass = property_class(s)
     ext = extent_sqft(s.get("extent"))
     uds_text = re.search(r'undivided|\buds\b|பிரிபடாத|பிரிக்கப்படாத', normalize_text(remarks + " " + str(s.get("property_type") or "")).lower())
-    ext_kind = "UDS" if (pclass in ("FLAT_APARTMENT", "UNDIVIDED_SHARE") or uds_text) else "LAND"
+    uds_facet = _facet_fill(facets, "tenure_extent", "uds_sqft")
+    ext_kind = "UDS" if (pclass in ("FLAT_APARTMENT", "UNDIVIDED_SHARE") or uds_text or uds_facet) else "LAND"
     plot = _norm_plot(s.get("plot_no")) or (_norm_plot(tx.get("entry_plot")) if tx.get("entry_plot") not in (None, "-") else "")
+    if not plot:
+        plot = _norm_plot(_facet_fill(facets, "identity", "plot"))
     doors = {d for d in [str(s.get(k) or "").strip() for k in ("door_no", "new_door_no", "old_door_no")] if d and d not in ("-", "0")}
+    for dk in ("door", "new_door", "old_door"):
+        dv = _facet_fill(facets, "identity", dk)
+        if dv:
+            doors.add(dv)
+    flat = str(s.get("flat_no") or "").strip() if str(s.get("flat_no") or "").strip() not in ("-", "0") else ""
+    if not flat:
+        flat = _facet_fill(facets, "identity", "flat")
+    floor = strip_field_label(s.get("floor_no")) or _facet_fill(facets, "identity", "floor")
     b = s.get("boundaries") or {}
     survey_obj = s.get("survey_number") or {}
     survey_value, survey_status = clean_survey_raw(survey_obj.get("raw", ""))
@@ -572,7 +607,22 @@ def fingerprint(tx: Dict[str, Any], sched_idx: int = 0) -> Dict[str, Any]:
     vm = re.search(r'\bward\s*[\-:\.]?\s*([A-Za-z0-9]{1,4})\b', village_norm, re.I)
     if vm:
         village_ward = _normalize_ward(vm.group(1))
-    ward_val = _normalize_ward(strip_field_label(s.get("ward_no"))) or village_ward or rf.get("ward", "")
+    ward_val = (
+        _normalize_ward(strip_field_label(s.get("ward_no")))
+        or village_ward
+        or rf.get("ward", "")
+        or _normalize_ward(_facet_fill(facets, "identity", "ward"))
+    )
+    town_survey = rf.get("town_survey", "") or _facet_fill(facets, "identity", "town_survey")
+    remarks_conflicts: List[str] = []
+    # Soft conflict: portal survey vs remarks town-survey when both present and differ.
+    if survey_value and town_survey:
+        sv_norm = re.sub(r"\s+", "", survey_value).upper()
+        ts_norm = re.sub(r"\s+", "", town_survey).upper()
+        if sv_norm and ts_norm and sv_norm != ts_norm and ts_norm not in sv_norm and sv_norm not in ts_norm:
+            remarks_conflicts.append(
+                f"portal survey {survey_value} differs from remarks T.S./town survey {town_survey}"
+            )
     return {
         "plot": plot,
         "surveys": parse_surveys(survey_obj) if survey_status != SURVEY_LABEL_REJECTED else [],
@@ -580,11 +630,13 @@ def fingerprint(tx: Dict[str, Any], sched_idx: int = 0) -> Dict[str, Any]:
         "survey_status": survey_status,
         "survey_rejected_raw": str(survey_obj.get("raw") or "").strip() if survey_status == SURVEY_LABEL_REJECTED else "",
         "doors": sorted(doors),
-        "flat": str(s.get("flat_no") or "").strip() if str(s.get("flat_no") or "").strip() not in ("-", "0") else "",
-        "floor": strip_field_label(s.get("floor_no")),
-        "block": strip_field_label(s.get("block_no")) or rf.get("block", ""),
+        "flat": flat,
+        "floor": floor,
+        "block": strip_field_label(s.get("block_no")) or rf.get("block", "") or _facet_fill(facets, "identity", "block"),
         "ward": ward_val,
-        "town_survey": rf.get("town_survey", ""),
+        "town_survey": town_survey,
+        "uds_sqft": uds_facet,
+        "apartment_name": _facet_fill(facets, "identity", "apartment_name") or str(s.get("apartment_name") or ""),
         "property_class": pclass,
         "extent_sqft": ext,
         "extent_kind": ext_kind,
@@ -599,6 +651,8 @@ def fingerprint(tx: Dict[str, Any], sched_idx: int = 0) -> Dict[str, Any]:
                 " ".join(str(b.get(k) or "") for k in ("north", "south", "east", "west"))
             )
         ),
+        "remarks_conflicts": remarks_conflicts,
+        "remarks_facets_present": bool(facets),
     }
 
 

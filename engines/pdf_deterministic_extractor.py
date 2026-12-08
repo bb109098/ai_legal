@@ -1087,6 +1087,12 @@ class PDFDeterministicExtractor:
             if stripped:
                 sched[key] = stripped
         apply_remarks_to_schedule(sched)
+        try:
+            from remarks_intelligence import RemarksIntelligence  # noqa: WPS433 — lazy (avoids import cycle)
+
+            RemarksIntelligence.attach_schedule_facets(sched)
+        except Exception:
+            sched.setdefault("remarks_facets", {})
         return sched
 
     @classmethod
