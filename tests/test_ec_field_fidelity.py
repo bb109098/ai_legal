@@ -150,6 +150,73 @@ def test_trailing_paren_shorthand_parses_four_sides():
     assert "தென்வடல்" in b["north"]
 
 
+@pytest.mark.parametrize("raw,expect", [
+    # OCR typos: மேற்க்கில் / தெற்க்கில் (Doc 1198/1991 style)
+    (
+        "கிழக்கில் பிளாட் நெ 44, மேற்க்கில் பிளாட் நெ 46, தெற்க்கில் லே அவுட் ரோடு, வடக்கில் பிளாட் நெ 29",
+        {"east": "பிளாட் நெ 44", "west": "பிளாட் நெ 46", "south": "லே அவுட் ரோடு", "north": "பிளாட் நெ 29"},
+    ),
+    # OCR typos: தெறகில் / வடககில் (Doc 4150/2011 style)
+    (
+        "கிழக்கில் பிளாட் நெம்பர் 63, மேற்கில் 30அடி லே அவுட் ரோடு,, தெறகில் 30அடி லே அவுட் ரோடு,, வடககில் பிளாட் நெம்பர் 61",
+        {"east": "பிளாட் நெம்பர் 63", "west": "30அடி லே அவுட் ரோடு", "south": "30அடி லே அவுட் ரோடு", "north": "பிளாட் நெம்பர் 61"},
+    ),
+    # OCR typo கிழககில் (Doc 1575/2011 style)
+    (
+        "வடக்கில் 32 அடி அகலமுள்ள பொது பாதை, தெற்கில் நாயுடு வைகயறா மனை, கிழககில் பிளாட் எண்.24, மேற்கில் காலி மனை",
+        {"north": "32 அடி அகலமுள்ள பொது பாதை", "south": "நாயுடு வைகயறா மனை", "east": "பிளாட் எண்.24", "west": "காலி மனை"},
+    ),
+    # English NORTH OF / SOUTH OF — EAST inside "EAST WEST ROAD" must not be a false label
+    (
+        "NORTH OF PLOT NO 74, SOUTH OF EAST WEST LAYOUT ROAD, EAST OF PLOT NO 49, WEST OF COMMON PATHWAY",
+        {"south": "PLOT NO 74", "north": "EAST WEST LAYOUT ROAD", "west": "PLOT NO 49", "east": "COMMON PATHWAY"},
+    ),
+    # Unlabeled English preamble becomes the missing North (Doc 4010/2015 style)
+    (
+        "NEW T.S.NO 156/1A1B PRIVATE PROPERTY, SOUTH BY T.S.NO 156/1A3A PRIVATE PROPERTY, "
+        "EAST BY T.S.NO 154 AND, WEST BY T.S.NO 157 TRICHY MADURAI MAIN ROAD",
+        {
+            "north": "NEW T.S.NO 156/1A1B PRIVATE PROPERTY",
+            "south": "T.S.NO 156/1A3A PRIVATE PROPERTY",
+            "east": "T.S.NO 154 AND",
+            "west": "T.S.NO 157 TRICHY MADURAI MAIN ROAD",
+        },
+    ),
+])
+def test_parse_boundaries_ocr_typos_and_english_of_relative(raw, expect):
+    b = X._parse_boundaries(raw)
+    assert all(b[s] for s in SIDES)
+    assert {s: b[s] for s in SIDES} == expect
+
+
+def test_blank_south_on_certificate_is_not_invented():
+    b = X._parse_boundaries("East: மனைஎண்64, West: மனைஎண்66, North: லேஅவுட்டு, South:")
+    assert b["east"] and b["west"] and b["north"]
+    assert not b["south"]
+
+
+def test_on_the_east_english_prefix_four_sides():
+    b = X._parse_boundaries(
+        "On the East 30 feet layout road, On the west Plot No 17, "
+        "On the South Plot No 24, On the North Plot No 22"
+    )
+    assert b["layout_family"] == "PREFIX_LABEL"
+    assert b["east"] == "30 feet layout road"
+    assert b["west"] == "Plot No 17"
+    assert b["south"] == "Plot No 24"
+    assert b["north"] == "Plot No 22"
+    # "On the" must not leak into landmark text
+    assert "On the" not in b["east"] and "On the" not in b["south"]
+
+
+def test_clause_initial_english_cardinals_without_by_of():
+    b = X._parse_boundaries(
+        "NORTH LAYOUT ROAD, SOUTH PLOT NO 69, EAST PLOT NO 52, WEST PLOT NO 54"
+    )
+    assert all(b[s] for s in SIDES)
+    assert b["north"] == "LAYOUT ROAD" and b["east"] == "PLOT NO 52"
+
+
 def test_glued_direction_word_and_aforesaid_is_not_west():
     # 2436/2004 as printed: "...நிலத்திற்குவடக்கு" glued to the dative ending
     b = X._parse_boundaries("\u0b8e.\u0bc6\u0b95\u0bbe\u0b9f\u0bc1\u0baa\u0bcd\u0baa\u0bb5\u0bb0\u0bcd \u0ba8\u0bbf\u0bb2\u0ba4\u0bcd\u0ba4\u0bbf\u0bb1\u0bcd\u0b95\u0bc1\u0bb5\u0b9f\u0b95\u0bcd\u0b95\u0bc1, \u0bae\u0bc0\u0ba9\u0bbe\u0b9f\u0bcd\u0b9a\u0bbf \u0ba8\u0bbf\u0bb2\u0ba4\u0bcd\u0ba4\u0bbf\u0bb1\u0bcd\u0b95\u0bc1 \u0bc6\u0ba4\u0bb1\u0bcd\u0b95\u0bc1,\n\u0bc6\u0baa\u0bbe\u0ba4\u0bc1\u0baa\u0bbe\u0bc8\u0ba4\u0b95\u0bcd\u0b95\u0bc1 \u0bc7\u0bae\u0bb1\u0bcd\u0b95\u0bc1, \u0b9a\u0bbf\u0ba4\u0bae\u0bcd\u0baa\u0bb0\u0bae\u0bcd \u0ba8\u0bbf\u0bb2\u0ba4\u0bcd\u0ba4\u0bbf\u0bb1\u0bcd\u0b95\u0bc1 \u0b95\u0bbf\u0bb4\u0b95\u0bcd\u0b95\u0bc1")

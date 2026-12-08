@@ -136,15 +136,40 @@ class PDFDeterministicExtractor:
     # Boundary direction words, tolerant of case endings (-கு/-கே/-கில்/-கும்) and of the broken
     # glyph spellings seen on certificates ("தெற்க", "மேறகல்", "வடக்கில", "தெற்கிக்ல").
     # Applied to normalize_tamil_unicode() output; never inside a word, never "மேற்படி".
+    # OCR-typo forms are normalized first by ``_repair_boundary_ocr_typos``.
     BOUNDARY_DIR_WORDS = {
-        "north": r'(?:North|வடக்[\u0B80-\u0BFF]{0,5})',
-        "south": r'(?:South|தெற்[\u0B80-\u0BFF]{0,5}|ெதற்[\u0B80-\u0BFF]{0,5})',
-        "east": r'(?:East|கிழக்[\u0B80-\u0BFF]{0,5})',
-        "west": r'(?:West|மேற(?!்படி)[\u0B80-\u0BFF]{0,5}|ேமற(?!்படி)[\u0B80-\u0BFF]{0,5})',
+        "north": r'(?:North|வடக்[\u0B80-\u0BFF]{0,6})',
+        "south": r'(?:South|தெற்[\u0B80-\u0BFF]{0,6}|ெதற்[\u0B80-\u0BFF]{0,6}|தெற[\u0B80-\u0BFF]{0,6})',
+        "east": r'(?:East|கிழக்[\u0B80-\u0BFF]{0,6}|கிழக[\u0B80-\u0BFF]{0,6})',
+        "west": r'(?:West|மேற(?!்படி)[\u0B80-\u0BFF]{0,6}|ேமற(?!்படி)[\u0B80-\u0BFF]{0,6})',
     }
     BOUNDARY_OPPOSITE = {"north": "south", "south": "north", "east": "west", "west": "east"}
     # Tamil dative ending of a landmark ("ரோட்டுக்கு", "மனைக்கும்", "நிலத்திற்கு", "பாதைக்கு")
     BOUNDARY_DATIVE_RE = r'(?:க்கு|க்கும்|ற்கு|ற்கும்|க்குச்|டுக்கு|கு|கும்|க்க)$'
+    # Common EC OCR / glyph typos for direction words (applied before splitting sides).
+    BOUNDARY_OCR_TYPO_REPAIRS = (
+        (re.compile(r'மேற்க்கில்'), 'மேற்கில்'),
+        (re.compile(r'மேற்க்கு'), 'மேற்கு'),
+        (re.compile(r'தெற்க்கில்'), 'தெற்கில்'),
+        (re.compile(r'தெற்க்கு'), 'தெற்கு'),
+        (re.compile(r'தெறகில்'), 'தெற்கில்'),
+        (re.compile(r'தெறக்கு'), 'தெற்கு'),
+        (re.compile(r'கிழககில்'), 'கிழக்கில்'),
+        (re.compile(r'கிழககு'), 'கிழக்கு'),
+        (re.compile(r'வடககில்'), 'வடக்கில்'),
+        (re.compile(r'வடககு'), 'வடக்கு'),
+        (re.compile(r'மேறகில்'), 'மேற்கில்'),
+    )
+
+    @classmethod
+    def _repair_boundary_ocr_typos(cls, text: str) -> str:
+        """Normalize common Tamil direction OCR typos so side-splitting can see all four labels."""
+        if not text:
+            return ""
+        out = text
+        for rx, repl in cls.BOUNDARY_OCR_TYPO_REPAIRS:
+            out = rx.sub(repl, out)
+        return out
 
     @staticmethod
     def repair_displaced_tamil_marks(text: str) -> str:
@@ -1786,13 +1811,16 @@ class PDFDeterministicExtractor:
         Keys east/west/north/south always mean "landmark on that side of the property".
         """
         norm = cls.normalize_tamil_unicode(raw_b or "")
+        # Keep certificate raw (post Tamil-normalize) for audit; OCR typo repair is parse-only.
         raw_ws = re.sub(r'[ \t]+', ' ', norm).strip()
-        text = re.sub(r'\s+', ' ', norm).strip()
+        text = re.sub(r'\s+', ' ', cls._repair_boundary_ocr_typos(norm)).strip()
         dirs: Dict[str, Any] = {"raw": raw_ws, "east": "", "west": "", "north": "", "south": "", "layout_family": ""}
 
         def _clean_val(v: str) -> str:
             v = re.sub(r'\s+', ' ', v or "").strip(' ,;-–:')
             v = re.sub(r'^(?:BY\b|by\b)\s*', '', v).strip(' ,;-–:')
+            # Drop the next clause's "On the" / "On this" / "AND On the" lead-in
+            v = re.sub(r'(?i)[,;\s]*(?:and\s+)?on\s+(?:the|this)\s*$', '', v).strip(' ,;-–:')
             return "" if re.fullmatch(r'[\s\-–—\.,;]*', v) else v
 
         if not text or re.fullmatch(r'[\s,\-–—;\.]*', text):
@@ -1853,18 +1881,35 @@ class PDFDeterministicExtractor:
         # 2. PREFIX family: direction label THEN landmark
         #    Also accepts a short preamble (village / layout name) before the first label —
         #    e.g. "கிருஷ்ணாபுரம் தெற்கில் பிளாட் நம்பர் 18,, கிழக்கில் …"
+        #    English: only treat North/South/East/West as labels when followed by : / BY / OF / -
+        #    so "EAST WEST LAYOUT ROAD" does not spawn a false East label.
         labels = []
         for m in re.finditer(r'(?:' + dir_any + r')(?![\u0B80-\u0BFFA-Za-z])', text, re.I):
             before = text[:m.start()].rstrip()
             after = text[m.end():]
+            word = m.group(0)
+            is_english_dir = bool(re.fullmatch(r'(?:North|South|East|West)', word, re.I))
             # Suffix-style: direction ends the phrase (landmark BEFORE dir) — skip here
             if re.match(r'^\s*([,;.]|$)', after):
+                continue
+            if is_english_dir:
+                # Accept:
+                #   East: / EAST BY / NORTH OF / SOUTH AND WEST OF …
+                #   clause-initial "NORTH LAYOUT ROAD" / "SOUTH PLOT NO 69"
+                #   "On the East …" / "On this West …"
+                # Reject mid-phrase "EAST" inside "EAST WEST LAYOUT ROAD".
+                clause_start = (not before) or before[-1] in ',;.'
+                on_the = bool(re.search(r'(?i)on\s+(?:the|this)\s*$', before))
+                if re.match(r'\s*(?::|BY\b|OF\b|AND\b|&|-)', after, re.I):
+                    labels.append(m)
+                elif (clause_start or on_the) and re.match(r'\s+\S', after):
+                    labels.append(m)
                 continue
             if (
                 not before
                 or before[-1] in ',;.'
                 or re.search(r'(?:\bAND|&|மற்றும்)$', before, re.I)
-                or re.match(r'\s*(?::|BY\b|-)', after, re.I)
+                or re.match(r'\s*(?::|BY\b|OF\b|-)', after, re.I)
                 or re.match(r'(?:\s+|[.:\-])+\S', after)
             ):
                 labels.append(m)
@@ -1872,6 +1917,12 @@ class PDFDeterministicExtractor:
         starts_with_dir = bool(re.match(r'^\s*' + dir_plain + r'(?![\u0B80-\u0BFFA-Za-z])', text, re.I))
         # Preamble + mid-text prefixes: need at least 2 directional labels with content after them
         if starts_with_dir or len(labels) >= 2:
+            # Unlabeled English preamble before the first cardinal ("NEW T.S.NO …, SOUTH BY …")
+            # is the missing opposite side when exactly one side is absent after fill.
+            preamble = ""
+            if labels and labels[0].start() > 0:
+                preamble = _clean_val(text[:labels[0].start()])
+
             raw_vals = []
             for i, m in enumerate(labels):
                 side = next(k for k in cls.BOUNDARY_DIR_WORDS if m.group(k))
@@ -1901,6 +1952,12 @@ class PDFDeterministicExtractor:
                     filled += 1
                 elif val and val not in dirs[side]:
                     dirs[side] = dirs[side] + "; " + val
+            if preamble and filled:
+                missing = [s for s in ("north", "south", "east", "west") if not dirs[s]]
+                # Only auto-assign unlabeled preamble when exactly one side is missing
+                if len(missing) == 1 and not re.search(dir_plain, preamble, re.I):
+                    dirs[missing[0]] = preamble
+                    filled += 1
             if filled or any(dirs[s] for s in ("east", "west", "north", "south")):
                 if relative_en:
                     dirs["direction_convention"] = "ENGLISH_OF_RELATIVE"
