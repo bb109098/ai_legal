@@ -47,6 +47,7 @@ def _css() -> str:
   .schedule { width:100%; border-collapse: collapse; margin: 6pt 0 12pt; font-size: 11pt; line-height: 1.45; }
   .schedule th, .schedule td { text-align:left; padding: 4pt 6pt; border: 0.5pt solid #000; vertical-align: top; }
   .schedule th { width: 34%; font-weight: bold; background: #f7f7f7; }
+  .schedule td { white-space: normal; }
   .flow { margin: 8pt 0 12pt; font-size: 10.5pt; line-height: 1.5; }
   .flow .node { display:inline-block; border: 0.5pt solid #000; padding: 3pt 6pt; margin: 2pt 0; }
   .flow .arrow { display:inline-block; margin: 0 4pt; font-weight: bold; }
@@ -63,27 +64,75 @@ def _css() -> str:
 """
 
 
+def _format_boundaries_html(raw: Any) -> str:
+    """Render N/E/S/W each on its own line (legal schedule style)."""
+    if raw is None or raw == "":
+        return ""
+    if isinstance(raw, dict):
+        lines = []
+        for key, label in (
+            ("north", "North"),
+            ("east", "East"),
+            ("south", "South"),
+            ("west", "West"),
+        ):
+            val = raw.get(key)
+            if val not in (None, ""):
+                lines.append(f"{label}: {_esc(val)}")
+        if lines:
+            return "<br/>".join(lines)
+        raw = raw.get("raw") or ""
+    text = str(raw).strip()
+    if not text:
+        return ""
+    # Split "North: …; East: …" or newline-separated
+    import re
+    parts = re.split(r"\s*;\s*|\n+", text)
+    ordered: List[str] = []
+    bucket = {"north": None, "east": None, "south": None, "west": None}
+    for p in parts:
+        p = p.strip()
+        if not p:
+            continue
+        m = re.match(r"^(North|East|South|West)\s*:\s*(.+)$", p, re.I)
+        if m:
+            bucket[m.group(1).lower()] = f"{m.group(1).capitalize()}: {m.group(2).strip()}"
+        else:
+            ordered.append(_esc(p))
+    for k in ("north", "east", "south", "west"):
+        if bucket[k]:
+            # already escaped pieces separately
+            label, _, rest = bucket[k].partition(": ")
+            ordered.append(f"{_esc(label)}: {_esc(rest)}")
+    if not ordered:
+        return _esc(text)
+    return "<br/>".join(ordered)
+
+
 def _schedule_table(sched: Dict[str, Any]) -> str:
     rows = [
-        ("Flat / unit", sched.get("flat_no")),
-        ("Floor", sched.get("floor")),
-        ("Block", sched.get("block")),
-        ("Apartment / building", sched.get("apartment_name")),
-        ("Undivided share (UDS)", f"{sched.get('uds_sqft')} sq.ft" if sched.get("uds_sqft") not in (None, "") else None),
-        ("Super built-up area", f"{sched.get('super_built_up_sqft')} sq.ft" if sched.get("super_built_up_sqft") not in (None, "") else None),
-        ("Built-up area", f"{sched.get('built_up_sqft')} sq.ft" if sched.get("built_up_sqft") not in (None, "") else None),
-        ("Carpet area", f"{sched.get('carpet_sqft')} sq.ft" if sched.get("carpet_sqft") not in (None, "") else None),
-        ("Car parking", sched.get("car_parking")),
-        ("Survey number(s)", sched.get("survey_number")),
-        ("Street / locality", sched.get("street")),
-        ("Village / ward", sched.get("village")),
-        ("Boundaries", sched.get("boundaries")),
-        ("Sub-Registrar", sched.get("sro_name")),
+        ("Flat / unit", sched.get("flat_no"), False),
+        ("Floor", sched.get("floor"), False),
+        ("Block", sched.get("block"), False),
+        ("Apartment / building", sched.get("apartment_name"), False),
+        ("Undivided share (UDS)", f"{sched.get('uds_sqft')} sq.ft" if sched.get("uds_sqft") not in (None, "") else None, False),
+        ("Super built-up area", f"{sched.get('super_built_up_sqft')} sq.ft" if sched.get("super_built_up_sqft") not in (None, "") else None, False),
+        ("Built-up area", f"{sched.get('built_up_sqft')} sq.ft" if sched.get("built_up_sqft") not in (None, "") else None, False),
+        ("Carpet area", f"{sched.get('carpet_sqft')} sq.ft" if sched.get("carpet_sqft") not in (None, "") else None, False),
+        ("Car parking", sched.get("car_parking"), False),
+        ("Survey number(s)", sched.get("survey_number"), False),
+        ("Street / locality", sched.get("street"), False),
+        ("Village / ward", sched.get("village"), False),
+        ("Boundaries", sched.get("boundaries"), True),
+        ("Sub-Registrar", sched.get("sro_name"), False),
     ]
-    body = "".join(
-        f"<tr><th>{_esc(k)}</th><td>{_esc(v)}</td></tr>"
-        for k, v in rows if v not in (None, "", "None")
-    )
+    cells = []
+    for k, v, is_bounds in rows:
+        if v in (None, "", "None"):
+            continue
+        td = _format_boundaries_html(v) if is_bounds else _esc(v)
+        cells.append(f"<tr><th>{_esc(k)}</th><td>{td}</td></tr>")
+    body = "".join(cells)
     prose = _paras(str(sched.get("schedule_prose") or ""))
     return f"{prose}<table class='schedule'>{body}</table>"
 
