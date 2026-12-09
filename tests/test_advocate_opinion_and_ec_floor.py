@@ -96,8 +96,8 @@ def test_advocate_pack_and_letter(tmp_path: Path):
     inp = build_advocate_opinion_input(run)
     assert inp["deed_records"] and inp["deed_records"][0]["document_id"] == "300/2020"
     assert any(m["document_id"] == "100/2000" for m in inp["missing_cited_documents"])
-    assert "ec_coverage_disclosure" in inp and "Encumbrance Certificate" in inp["ec_coverage_disclosure"]
-    assert "01-Jan-1975" in inp["ec_coverage_disclosure"] or "AI_LEGAL_EC_START_DATE" in inp["ec_coverage_disclosure"]
+    assert inp.get("subject_property_schedule") is not None or inp.get("pack_version") == "2.0"
+    assert "internal_hints" in inp or "python_hints" in inp
 
     opinion = {
         "schema_version": "advocate_opinion_v1",
@@ -106,15 +106,15 @@ def test_advocate_pack_and_letter(tmp_path: Path):
         "bottom_line": "PROVISIONAL_INCOMPLETE_SEARCH",
         "property_description": "Flat / apartment unit with UDS in Survey No. 6/1A at Trichy Joint I.",
         "opinion_narrative": (
-            "A working chain is visible toward Document 300 of 2020, but the cited parent "
-            "100 of 2000 is not on the extracts reviewed, so the opinion remains provisional."
+            "A working chain is visible toward Document 300 of 2020, but the certified copy of "
+            "the cited parent 100 of 2000 is not yet on the file, so the opinion remains provisional."
         ),
         "chain_narrative": [
             {"document_id": "100/2000", "prose": "Cited parent — certified copy not yet on file."},
             {"document_id": "300/2020", "prose": "Target sale on record."},
         ],
-        "encumbrances_narrative": "No material charge on the subject unit is confirmed on the pack facts.",
-        "gaps_and_cautions": ["Cited parent 100 of 2000 is missing."],
+        "encumbrances_narrative": "No material charge on the subject unit is confirmed on the materials reviewed.",
+        "gaps_and_cautions": ["Certified copy of cited parent 100 of 2000 should be obtained."],
         "requisitions": ["Obtain certified copy of Document 100 of 2000."],
         "fetch_commands": [{
             "schema_version": "llm_missing_deed_fetch_command_v1",

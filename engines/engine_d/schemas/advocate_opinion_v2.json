@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "advocate_opinion_v2",
+  "title": "Bank-grade Advocate Preliminary Title Opinion",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "prompt_version",
+    "opinion_heading",
+    "bottom_line",
+    "bottom_line_label",
+    "property_schedule",
+    "opinion_paragraphs",
+    "title_flow",
+    "deed_chapters",
+    "subsequent_dealings_narrative",
+    "encumbrances_narrative",
+    "cautions",
+    "requisitions",
+    "fetch_commands",
+    "citations_used"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "advocate_opinion_v2" },
+    "prompt_version": { "type": "string", "const": "advocate-opinion-v2" },
+    "opinion_heading": { "type": "string", "minLength": 8 },
+    "bottom_line": {
+      "type": "string",
+      "enum": [
+        "PROCEED_WITH_CONDITIONS",
+        "PROVISIONAL_INCOMPLETE_SEARCH",
+        "NOT_SAFE_YET",
+        "HIGH_RISK_DEFECT"
+      ]
+    },
+    "bottom_line_label": {
+      "type": "string",
+      "minLength": 8,
+      "description": "Plain-English client phrase, never a raw enum code alone"
+    },
+    "property_schedule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schedule_prose"],
+      "properties": {
+        "flat_no": { "type": ["string", "null"] },
+        "floor": { "type": ["string", "null"] },
+        "block": { "type": ["string", "null"] },
+        "apartment_name": { "type": ["string", "null"] },
+        "uds_sqft": { "type": ["number", "string", "null"] },
+        "super_built_up_sqft": { "type": ["number", "string", "null"] },
+        "built_up_sqft": { "type": ["number", "string", "null"] },
+        "carpet_sqft": { "type": ["number", "string", "null"] },
+        "car_parking": { "type": ["string", "null"] },
+        "survey_number": { "type": ["string", "null"] },
+        "street": { "type": ["string", "null"] },
+        "village": { "type": ["string", "null"] },
+        "boundaries": { "type": ["string", "null"] },
+        "sro_name": { "type": ["string", "null"] },
+        "schedule_prose": { "type": "string", "minLength": 40 }
+      }
+    },
+    "opinion_paragraphs": {
+      "type": "array",
+      "minItems": 2,
+      "items": { "type": "string", "minLength": 80 }
+    },
+    "title_flow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["nodes", "edges"],
+      "properties": {
+        "nodes": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "label"],
+            "properties": {
+              "id": { "type": "string" },
+              "label": { "type": "string" }
+            }
+          }
+        },
+        "edges": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["from", "to"],
+            "properties": {
+              "from": { "type": "string" },
+              "to": { "type": "string" },
+              "label": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "deed_chapters": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["document_id", "heading", "nature", "date", "parties_line", "narrative"],
+        "properties": {
+          "document_id": { "type": "string", "minLength": 3 },
+          "heading": { "type": "string", "minLength": 8 },
+          "nature": { "type": "string" },
+          "date": { "type": ["string", "null"] },
+          "parties_line": { "type": "string" },
+          "narrative": { "type": "string", "minLength": 80 }
+        }
+      }
+    },
+    "subsequent_dealings_narrative": { "type": "string", "minLength": 20 },
+    "encumbrances_narrative": { "type": "string", "minLength": 20 },
+    "cautions": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 20 }
+    },
+    "requisitions": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 12 }
+    },
+    "fetch_commands": {
+      "type": "array",
+      "items": { "$ref": "llm_missing_deed_fetch_command_v1.json" }
+    },
+    "internal_notes": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "citations_used": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    }
+  }
+}

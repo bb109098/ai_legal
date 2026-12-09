@@ -42,11 +42,19 @@ def _write_opinion(run_dir: Path, obj: dict) -> tuple[Path, Path]:
     json_path.write_text(json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     pack_input_path = final / ADVOCATE_PACK_DIR_NAME / "01_INPUT.json"
     target_doc = ""
+    sro = ""
     if pack_input_path.is_file():
         inp = json.loads(pack_input_path.read_text(encoding="utf-8"))
         target_doc = str((inp.get("target") or {}).get("document_id") or "")
+        sro = str((inp.get("target") or {}).get("sro_name") or "")
     ref = f"PTSR/{(target_doc or 'OPINION').replace('/', '-')}"
-    html = render_advocate_opinion_html(obj, run_label=run_dir.name, ref_no=ref)
+    doc_line = ""
+    if target_doc:
+        parts = target_doc.split("/")
+        doc_line = f"Document {parts[0]} of {parts[1]}" if len(parts) == 2 else target_doc
+        if sro:
+            doc_line = f"{doc_line} · {sro}"
+    html = render_advocate_opinion_html(obj, ref_no=ref, doc_line=doc_line)
     html_path.write_text(html, encoding="utf-8")
     organize_final_output(run_dir)
     return json_path, html_path
