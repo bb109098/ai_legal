@@ -358,7 +358,15 @@
   function syncLlmButtons(j) {
     var packReady = !!j.llm_pack_ready;
     var reportReady = !!j.llm_report_ready;
+    var advPack = !!j.advocate_pack_ready;
+    var advReady = !!j.advocate_report_ready;
     $('llmNote').hidden = false;
+    $('btnAdvocatePack').hidden = false;
+    $('btnAdvocatePack').textContent = advPack ? 'Refresh advocate opinion pack' : 'Prepare advocate opinion pack';
+    $('dlAdvocatePack').hidden = !advPack;
+    $('dlAdvocatePack').href = advPack ? ('/api/jobs/' + j.id + '/advocate-pack/download') : '#';
+    $('dlAdvocate').hidden = !advReady;
+    $('dlAdvocate').href = advReady ? ('/api/jobs/' + j.id + '/advocate-report/download') : '#';
     $('btnLlmPack').hidden = false;
     $('btnLlmPack').textContent = packReady ? 'Refresh LLM review pack' : 'Prepare LLM review pack';
     $('dlLlmPack').hidden = !packReady;
@@ -413,6 +421,23 @@
         .catch(function (err) { $('captchaError').textContent = err.message; $('captchaError').hidden = false; });
     });
     $('printBtn').onclick = function () { var w = $('reportFrame').contentWindow; w.focus(); w.print(); };
+    $('btnAdvocatePack').onclick = function () {
+      if (!state.jobId) return;
+      $('btnAdvocatePack').disabled = true;
+      api('/api/jobs/' + state.jobId + '/advocate-pack', { method: 'POST' })
+        .then(function (r) {
+          toast('Advocate opinion pack ready.');
+          syncLlmButtons({
+            id: state.jobId,
+            advocate_pack_ready: !!(r && r.advocate_pack_ready),
+            advocate_report_ready: !!(r && r.advocate_report_ready),
+            llm_pack_ready: !!$('dlLlmPack') && !$('dlLlmPack').hidden,
+            llm_report_ready: !!$('dlLlmReport') && !$('dlLlmReport').hidden
+          });
+        })
+        .catch(function (e) { toast(e.message || 'Could not prepare advocate pack'); })
+        .then(function () { $('btnAdvocatePack').disabled = false; });
+    };
     $('btnLlmPack').onclick = function () {
       if (!state.jobId) return;
       $('btnLlmPack').disabled = true;
@@ -422,7 +447,9 @@
           syncLlmButtons({
             id: state.jobId,
             llm_pack_ready: !!(r && r.llm_pack_ready),
-            llm_report_ready: !!(r && r.llm_report_ready)
+            llm_report_ready: !!(r && r.llm_report_ready),
+            advocate_pack_ready: !!$('dlAdvocatePack') && !$('dlAdvocatePack').hidden,
+            advocate_report_ready: !!$('dlAdvocate') && !$('dlAdvocate').hidden
           });
         })
         .catch(function (e) { toast(e.message || 'Could not prepare LLM pack'); })

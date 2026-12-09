@@ -39,10 +39,23 @@ class SearchTrack:
 class ECMatrixPlanner:
     """Plans and constructs the complete EC search envelope from PR lineage data."""
 
-    SYSTEM_START_DATE = "01-Jan-1975"
+    SYSTEM_START_DATE = "01-Jan-1975"  # archival default; prefer system_start_date()
     # Portal constraint: at most 3 VILLAGES per EC search; survey rows per search are unlimited.
     MAX_VILLAGES_PER_QUERY = 3
 
+    @classmethod
+    def system_start_date(cls) -> str:
+        try:
+            from ec_constants import ec_system_start_date
+            return ec_system_start_date()
+        except ImportError:
+            try:
+                from engines.engine_b.ec_constants import ec_system_start_date
+                return ec_system_start_date()
+            except ImportError:
+                return "01-Jan-1975"
+        except Exception:
+            return "01-Jan-1975"
 
     @staticmethod
     def survey_snippet(raw_text: str, survey: str, subdivision: str = "", radius: int = 48) -> str:
@@ -1238,11 +1251,11 @@ class ECMatrixPlanner:
                         "block_no": block,
                         "survey_no": ts_no,
                         "subdivision_no": ts_sub,
-                        "date_start": cls.SYSTEM_START_DATE,
+                        "date_start": cls.system_start_date(),
                         "date_end": current_date_str,
                         "ts_source": t_entry.get("ts_source", ""),
                         "ward_source": t_entry.get("ward_source", ""),
-                        "rationale": f"Municipal Corporation Town Survey (TSLR) search across Ward {ward}, Block {block}, T.S. {ts_no} ({cls.SYSTEM_START_DATE} to {current_date_str})."
+                        "rationale": f"Municipal Corporation Town Survey (TSLR) search across Ward {ward}, Block {block}, T.S. {ts_no} ({cls.system_start_date()} to {current_date_str})."
                     })
                     job_seq += 1
         elif tslr_entries:
@@ -1274,10 +1287,10 @@ class ECMatrixPlanner:
                     "sro_name": sro_name,
                     "deed_villages": list(villages),
                     "surveys": primary_clean_surveys,
-                    "date_start": cls.SYSTEM_START_DATE,
+                    "date_start": cls.system_start_date(),
                     "date_end": current_date_str,
                     "search_mode": "SURVEY_WISE",
-                    "rationale": f"Comprehensive multi-village primary plot survey search in {sro_name} ({cls.SYSTEM_START_DATE} to {current_date_str})."
+                    "rationale": f"Comprehensive multi-village primary plot survey search in {sro_name} ({cls.system_start_date()} to {current_date_str})."
                 })
                 job_seq += 1
 
@@ -1293,10 +1306,10 @@ class ECMatrixPlanner:
                     "sro_name": sro_name,
                     "deed_villages": list(villages),
                     "surveys": parent_clean_surveys,
-                    "date_start": cls.SYSTEM_START_DATE,
+                    "date_start": cls.system_start_date(),
                     "date_end": parent_end_date,
                     "search_mode": "SURVEY_WISE",
-                    "rationale": f"Comprehensive multi-village parent lineage survey search in {sro_name} before subdivision ({cls.SYSTEM_START_DATE} to {parent_end_date})."
+                    "rationale": f"Comprehensive multi-village parent lineage survey search in {sro_name} before subdivision ({cls.system_start_date()} to {parent_end_date})."
                 })
                 job_seq += 1
 
@@ -1310,7 +1323,7 @@ class ECMatrixPlanner:
                 
                 # Determine date window for this SRO with ±1 year buffer
                 if len(sros_by_era) <= 1:
-                    dt_start = cls.SYSTEM_START_DATE
+                    dt_start = cls.system_start_date()
                     dt_end = current_date_str
                 else:
                     # Earlier SRO gets 1975 up to transition + 1
@@ -1319,7 +1332,7 @@ class ECMatrixPlanner:
                     is_latest = (sro_info["last_seen_year"] == max(s["last_seen_year"] for s in sros_by_era))
                     
                     if is_earliest:
-                        dt_start = cls.SYSTEM_START_DATE
+                        dt_start = cls.system_start_date()
                         dt_end = f"31-Dec-{sro_info['last_seen_year'] + 1}"
                     elif is_latest:
                         dt_start = f"01-Jan-{sro_info['first_seen_year'] - 1}"
@@ -1363,9 +1376,9 @@ class ECMatrixPlanner:
                     "search_mode": "SURVEY_WISE",
                     "survey_no": ps_no,
                     "subdivision_no": psub_no,
-                    "date_start": cls.SYSTEM_START_DATE,
+                    "date_start": cls.system_start_date(),
                     "date_end": cutoff_date_str,
-                    "rationale": f"Parent land verification on Survey {ps_no}/{psub_no or '*'} before subdivision ({cls.SYSTEM_START_DATE} to {cutoff_date_str})."
+                    "rationale": f"Parent land verification on Survey {ps_no}/{psub_no or '*'} before subdivision ({cls.system_start_date()} to {cutoff_date_str})."
                 })
                 job_seq += 1
 
@@ -1422,9 +1435,9 @@ class ECMatrixPlanner:
                         "search_mode": "SURVEY_WISE",
                         "survey_no": ls_no,
                         "subdivision_no": lsub_no,
-                        "date_start": cls.SYSTEM_START_DATE,
+                        "date_start": cls.system_start_date(),
                         "date_end": layout_end_date,
-                        "rationale": f"Pre-layout promoter land encumbrance check on auxiliary layout survey {ls_no}/{lsub_no or '*'} ({cls.SYSTEM_START_DATE} to {layout_end_date})."
+                        "rationale": f"Pre-layout promoter land encumbrance check on auxiliary layout survey {ls_no}/{lsub_no or '*'} ({cls.system_start_date()} to {layout_end_date})."
                     })
                     job_seq += 1
 
@@ -1455,7 +1468,7 @@ class ECMatrixPlanner:
                     sro_info["sro_id"] = uq_sro_id
                 rationale = (
                     f"Count-first combined search: every verbatim deed survey and village "
-                    f"in the current SRO {sro_name or '(unspecified)'}, {cls.SYSTEM_START_DATE} to {current_date_str}. "
+                    f"in the current SRO {sro_name or '(unspecified)'}, {cls.system_start_date()} to {current_date_str}. "
                     f"Predecessor offices are not searched separately; the portal includes linked old SROs. "
                     f"Hierarchy expansion is not applied to search rows."
                 )
@@ -1470,7 +1483,7 @@ class ECMatrixPlanner:
                     "unsourced_sros": unsourced_sros,
                     "surveys": [[a, b] for a, b in union_pairs],
                     "survey_meta": survey_meta,
-                    "date_start": cls.SYSTEM_START_DATE,
+                    "date_start": cls.system_start_date(),
                     "date_end": current_date_str,
                     "search_mode": "SURVEY_WISE",
                     "rationale": rationale,

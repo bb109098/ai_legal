@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "llm_missing_deed_fetch_command_v1",
+  "title": "Fetch missing deed command",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "command",
+    "reason",
+    "document_id",
+    "document_number",
+    "registration_year",
+    "priority",
+    "idempotency_key",
+    "approval"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "llm_missing_deed_fetch_command_v1" },
+    "command": { "type": "string", "const": "FETCH_MISSING_DEED" },
+    "reason": { "type": "string", "minLength": 8 },
+    "document_id": { "type": "string", "minLength": 3 },
+    "document_number": { "type": "string", "minLength": 1 },
+    "registration_year": { "type": "string", "pattern": "^\\d{4}$" },
+    "sro_name_hint": { "type": ["string", "null"] },
+    "sro_id_hint": { "type": ["string", "null"] },
+    "book_hint": { "type": ["string", "null"] },
+    "cited_by": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "priority": { "type": "string", "enum": ["required", "helpful"] },
+    "idempotency_key": { "type": "string", "minLength": 3 },
+    "approval": { "type": "string", "const": "human_required" }
+  }
+}

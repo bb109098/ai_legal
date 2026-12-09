@@ -40,6 +40,10 @@ LLM_PACK_DIR_REL = Path("FINAL_OUTPUT") / "LLM_Review_Pack"
 LLM_PACK_ZIP_REL = Path("FINAL_OUTPUT") / "LLM_Review_Pack.zip"
 LLM_REPORT_HTML_REL = Path("FINAL_OUTPUT") / "LLM_Reasoned_Report.html"
 LLM_REPORT_JSON_REL = Path("FINAL_OUTPUT") / "LLM_Reasoned_Report.json"
+ADVOCATE_PACK_DIR_REL = Path("FINAL_OUTPUT") / "Advocate_Opinion_Pack"
+ADVOCATE_PACK_ZIP_REL = Path("FINAL_OUTPUT") / "Advocate_Opinion_Pack.zip"
+ADVOCATE_HTML_REL = Path("FINAL_OUTPUT") / "Advocate_Opinion.html"
+ADVOCATE_JSON_REL = Path("FINAL_OUTPUT") / "Advocate_Opinion.json"
 
 MAX_UPLOAD_BYTES = 25 * 1024 * 1024
 MAX_UPLOAD_FILES = 10
@@ -264,6 +268,39 @@ class JobStore:
         p = self._run_path(job, LLM_REPORT_JSON_REL)
         return p if p and p.is_file() else None
 
+    def advocate_pack_zip_path(self, job: Dict[str, Any]) -> Optional[Path]:
+        p = self._run_path(job, ADVOCATE_PACK_ZIP_REL)
+        return p if p and p.is_file() else None
+
+    def advocate_html_path(self, job: Dict[str, Any]) -> Optional[Path]:
+        p = self._run_path(job, ADVOCATE_HTML_REL)
+        if p and p.is_file():
+            return p
+        # Prefer customer/ subfolder when organized
+        alt = self._run_path(job, Path("FINAL_OUTPUT") / "customer" / "Advocate_Opinion.html")
+        return alt if alt and alt.is_file() else None
+
+    def ensure_advocate_pack(self, job: Dict[str, Any]) -> Path:
+        run_dir = job.get("run_dir") or ""
+        if not run_dir or not Path(run_dir).is_dir():
+            raise FileNotFoundError("This case has no completed run folder.")
+        if str(REPO_ROOT) not in sys.path:
+            sys.path.insert(0, str(REPO_ROOT))
+        from engines.engine_d.build_advocate_opinion_pack import (
+            build_advocate_opinion_pack,
+            ADVOCATE_PACK_DIR_NAME,
+        )
+        import zipfile
+        pack_dir = build_advocate_opinion_pack(Path(run_dir))
+        zip_path = Path(run_dir) / ADVOCATE_PACK_ZIP_REL
+        if zip_path.exists():
+            zip_path.unlink()
+        with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for p in sorted(pack_dir.rglob("*")):
+                if p.is_file():
+                    zf.write(p, arcname=str(Path(ADVOCATE_PACK_DIR_NAME) / p.relative_to(pack_dir)))
+        return pack_dir
+
     def ensure_llm_pack(self, job: Dict[str, Any]) -> Path:
         """Build/refresh LLM Review Pack + zip under the job run FINAL_OUTPUT (post-run only)."""
         run_dir = job.get("run_dir") or ""
@@ -382,6 +419,8 @@ class JobStore:
             "report_ready": bool(self.report_path(job)),
             "llm_pack_ready": bool(self.llm_pack_zip_path(job) or self.llm_pack_dir(job)),
             "llm_report_ready": bool(self.llm_report_html_path(job)),
+            "advocate_pack_ready": bool(self.advocate_pack_zip_path(job)),
+            "advocate_report_ready": bool(self.advocate_html_path(job)),
             "bundle_complete": job.get("bundle_complete"),
             "uploads": job.get("uploads", []),
             "captcha_id": self.captcha_id(job["id"]) if status == "waiting_captcha" else "",

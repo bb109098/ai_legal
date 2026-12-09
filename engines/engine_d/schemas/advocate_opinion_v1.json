@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "advocate_opinion_v1",
+  "title": "Advocate Preliminary Title Opinion",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "prompt_version",
+    "opinion_heading",
+    "bottom_line",
+    "property_description",
+    "opinion_narrative",
+    "chain_narrative",
+    "encumbrances_narrative",
+    "gaps_and_cautions",
+    "requisitions",
+    "fetch_commands",
+    "citations_used"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "advocate_opinion_v1" },
+    "prompt_version": { "type": "string", "const": "advocate-opinion-v1" },
+    "opinion_heading": { "type": "string", "minLength": 8 },
+    "bottom_line": {
+      "type": "string",
+      "enum": [
+        "PROCEED_WITH_CONDITIONS",
+        "PROVISIONAL_INCOMPLETE_SEARCH",
+        "NOT_SAFE_YET",
+        "HIGH_RISK_DEFECT"
+      ]
+    },
+    "property_description": { "type": "string", "minLength": 20 },
+    "opinion_narrative": { "type": "string", "minLength": 40 },
+    "chain_narrative": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["document_id", "prose"],
+        "properties": {
+          "document_id": { "type": "string", "minLength": 1 },
+          "prose": { "type": "string", "minLength": 8 }
+        }
+      }
+    },
+    "encumbrances_narrative": { "type": "string" },
+    "gaps_and_cautions": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "requisitions": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "fetch_commands": {
+      "type": "array",
+      "items": { "$ref": "llm_missing_deed_fetch_command_v1.json" }
+    },
+    "internal_notes": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "citations_used": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 }
+    }
+  }
+}

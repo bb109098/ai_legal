@@ -23,7 +23,12 @@ import re
 import time
 from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
-from engines.engine_b.ec_constants import rest_cooldown_jitter_s, rest_cooldown_s, rest_max_download_records
+from engines.engine_b.ec_constants import (
+    ec_system_start_date,
+    rest_cooldown_jitter_s,
+    rest_cooldown_s,
+    rest_max_download_records,
+)
 from engines.engine_b.ec_rest_footer import (
     FooterCountError,
     extract_pdf_text,
@@ -505,7 +510,7 @@ def _run_one_union(
     from ec_date_splitter import ECDateSplitter
     try:
         date_start, date_end, date_note = ECDateSplitter.clamp_search_period(
-            str(union.get("date_start") or "01-Jan-1975"),
+            str(union.get("date_start") or ec_system_start_date()),
             str(union.get("date_end") or format_rest_date(yesterday_ist(today))),
             today=today,
         )

@@ -189,7 +189,13 @@ def _span_from_pdfs(paths: List[str], plan: Optional[Dict[str, Any]]) -> Tuple[s
     if starts and ends:
         return _fmt(min(starts)), _fmt(max(ends))
     # Fall back to the planned overall window
-    qs = list((plan or {}).get("queries") or {}).values() if isinstance((plan or {}).get("queries"), dict) else []
+    _q = (plan or {}).get("queries")
+    if isinstance(_q, dict):
+        qs = list(_q.values())
+    elif isinstance(_q, list):
+        qs = list(_q)
+    else:
+        qs = []
     for q in qs:
         a, b = _parse_date(q.get("date_start")), _parse_date(q.get("date_end"))
         if a:
@@ -198,7 +204,18 @@ def _span_from_pdfs(paths: List[str], plan: Optional[Dict[str, Any]]) -> Tuple[s
             ends.append(b)
     if starts and ends:
         return _fmt(min(starts)), _fmt(max(ends))
-    return "01-Jan-1975", datetime.now().strftime("%d-%b-%Y")
+    try:
+        from ec_constants import ec_system_start_date as _ec_start
+        floor = _ec_start()
+    except ImportError:
+        try:
+            from engines.engine_b.ec_constants import ec_system_start_date as _ec_start
+            floor = _ec_start()
+        except ImportError:
+            floor = "01-Jan-1975"
+    except Exception:
+        floor = "01-Jan-1975"
+    return floor, datetime.now().strftime("%d-%b-%Y")
 
 
 def _find_deeds(run_dir: str) -> List[Dict[str, str]]:

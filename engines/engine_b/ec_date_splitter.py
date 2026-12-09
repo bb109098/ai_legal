@@ -17,7 +17,21 @@ class ECDateSplitter:
     """Adaptive date interval divider and manager."""
 
     DATE_FORMAT = "%d-%b-%Y"  # e.g., "01-Jan-1975", "10-Nov-2026"
-    SYSTEM_START_DATE = "01-Jan-1975"
+    SYSTEM_START_DATE = "01-Jan-1975"  # archival default; prefer system_start_date()
+
+    @classmethod
+    def system_start_date(cls) -> str:
+        try:
+            from ec_constants import ec_system_start_date
+            return ec_system_start_date()
+        except ImportError:
+            try:
+                from engines.engine_b.ec_constants import ec_system_start_date
+                return ec_system_start_date()
+            except ImportError:
+                return cls.SYSTEM_START_DATE
+        except Exception:
+            return cls.SYSTEM_START_DATE
 
     @classmethod
     def parse_date(cls, date_str: str) -> datetime:
@@ -41,13 +55,15 @@ class ECDateSplitter:
 
         The encumbrance search cannot end today or in the future: the last
         allowed day is yesterday in Asia/Calcutta. The start cannot be before
-        01-Jan-1975. Returns ``(start, end, note)``. ``note`` is empty when the
+        the configured EC floor (default 01-Jan-1975; override AI_LEGAL_EC_START_DATE).
+        Returns ``(start, end, note)``. ``note`` is empty when the
         dates were already legal. Raises ``ValueError`` when the range is empty
         after the check, so the caller does not spend a request on it.
         """
         start = cls.parse_date(start_date_str)
         end = cls.parse_date(end_date_str)
-        floor = cls.parse_date(cls.SYSTEM_START_DATE)
+        floor_s = cls.system_start_date()
+        floor = cls.parse_date(floor_s)
         if today is None:
             try:
                 from zoneinfo import ZoneInfo
@@ -59,7 +75,7 @@ class ECDateSplitter:
         cap = datetime(today.year, today.month, today.day) - timedelta(days=1)
         notes = []
         if start < floor:
-            notes.append("start %s is before %s" % (cls.format_date(start), cls.SYSTEM_START_DATE))
+            notes.append("start %s is before %s" % (cls.format_date(start), floor_s))
             start = floor
         if end > cap:
             notes.append(

@@ -192,6 +192,60 @@ def rest_cooldown_jitter_s() -> float:
 
 
 # ---------------------------------------------------------------------------
+# EC search start floor (portal windows). Default remains 01-Jan-1975.
+# Pilot: set AI_LEGAL_EC_START_DATE=01-Jan-1990 for EC-from-1990; pre-floor
+# history is expected via PR/citation deeds only (honest coverage disclosure).
+# ---------------------------------------------------------------------------
+EC_SYSTEM_START_DATE_DEFAULT = "01-Jan-1975"
+ENV_EC_START_DATE = "AI_LEGAL_EC_START_DATE"
+
+
+def ec_system_start_date() -> str:
+    """Effective EC search floor (DD-Mon-YYYY). Invalid env values fall back to default."""
+    import re
+    from datetime import datetime
+
+    raw = (os.environ.get(ENV_EC_START_DATE) or "").strip()
+    if not raw:
+        return EC_SYSTEM_START_DATE_DEFAULT
+    for fmt in ("%d-%b-%Y", "%Y-%m-%d", "%d/%m/%Y"):
+        try:
+            dt = datetime.strptime(raw, fmt)
+            # Never allow a floor earlier than the archival default.
+            floor = datetime.strptime(EC_SYSTEM_START_DATE_DEFAULT, "%d-%b-%Y")
+            if dt < floor:
+                return EC_SYSTEM_START_DATE_DEFAULT
+            return dt.strftime("%d-%b-%Y")
+        except ValueError:
+            continue
+    if re.match(r"^\d{4}$", raw):
+        try:
+            dt = datetime.strptime(f"01-Jan-{raw}", "%d-%b-%Y")
+            floor = datetime.strptime(EC_SYSTEM_START_DATE_DEFAULT, "%d-%b-%Y")
+            if dt < floor:
+                return EC_SYSTEM_START_DATE_DEFAULT
+            return dt.strftime("%d-%b-%Y")
+        except ValueError:
+            pass
+    return EC_SYSTEM_START_DATE_DEFAULT
+
+
+def ec_coverage_disclosure(start_date: str | None = None) -> str:
+    """Honest coverage sentence for opinions / bundle README."""
+    start = start_date or ec_system_start_date()
+    if start == EC_SYSTEM_START_DATE_DEFAULT:
+        return (
+            f"Encumbrance Certificate searches in this run are planned from {start}. "
+            "Earlier history, if any, depends on deed citations and fetched parent deeds."
+        )
+    return (
+        f"Encumbrance Certificate searches in this run are planned from {start} "
+        f"(AI_LEGAL_EC_START_DATE). History before {start} is not covered by EC windows "
+        "and is expected only via prior-deed / PR citations and fetched parent deeds."
+    )
+
+
+# ---------------------------------------------------------------------------
 # Ward / Block (TSLR municipal) EC search — OFF by product decision
 # ---------------------------------------------------------------------------
 # Owner: do not plan or execute TNREGINET Ward/Block Wise EC searches. They burn

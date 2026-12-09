@@ -330,6 +330,58 @@ def create_app(data_dir: Optional[Path] = None, saved_run_dirs: Optional[List[Pa
         name = f"LLM_Reasoned_Report_{job['doc']}_{job['year']}.html"
         return FileResponse(p, media_type="text/html; charset=utf-8", filename=name, headers=NO_STORE)
 
+    @app.post("/api/jobs/{job_id}/advocate-pack")
+    def advocate_pack_build(job_id: str):
+        """Build/refresh the Advocate Opinion Pack (post-run; no portal)."""
+        job = _job(job_id)
+        if not store.report_path(job):
+            raise HTTPException(409, "The Python report is not ready yet.")
+        try:
+            pack_dir = store.ensure_advocate_pack(job)
+        except FileNotFoundError as e:
+            raise HTTPException(404, str(e)) from e
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(500, f"Could not build advocate pack: {e}") from e
+        return {
+            "ok": True,
+            "pack_dir": str(pack_dir),
+            "advocate_pack_ready": True,
+            "advocate_report_ready": bool(store.advocate_html_path(job)),
+        }
+
+    @app.get("/api/jobs/{job_id}/advocate-pack/download")
+    def advocate_pack_download(job_id: str):
+        job = _job(job_id)
+        z = store.advocate_pack_zip_path(job)
+        if z is None and store.report_path(job):
+            try:
+                store.ensure_advocate_pack(job)
+            except Exception as e:  # noqa: BLE001
+                raise HTTPException(500, f"Could not build advocate pack: {e}") from e
+            z = store.advocate_pack_zip_path(job)
+        if z is None:
+            raise HTTPException(404, "Advocate Opinion Pack is not available.")
+        name = f"Advocate_Opinion_Pack_{job['doc']}_{job['year']}.zip"
+        return FileResponse(z, media_type="application/zip", filename=name, headers=NO_STORE)
+
+    @app.get("/api/jobs/{job_id}/advocate-report")
+    def advocate_report_view(job_id: str):
+        job = _job(job_id)
+        p = store.advocate_html_path(job)
+        if p is None:
+            raise HTTPException(404, "The advocate opinion is not ready.")
+        return FileResponse(p, media_type="text/html; charset=utf-8", headers={
+            **NO_STORE, "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:"})
+
+    @app.get("/api/jobs/{job_id}/advocate-report/download")
+    def advocate_report_download(job_id: str):
+        job = _job(job_id)
+        p = store.advocate_html_path(job)
+        if p is None:
+            raise HTTPException(404, "The advocate opinion is not ready.")
+        name = f"Advocate_Opinion_{job['doc']}_{job['year']}.html"
+        return FileResponse(p, media_type="text/html; charset=utf-8", filename=name, headers=NO_STORE)
+
     @app.post("/api/jobs/{job_id}/llm-report")
     def llm_report_generate(job_id: str):
         """Optional: call LLM API and write LLM_Reasoned_Report.* (post-run only)."""

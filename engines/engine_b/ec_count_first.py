@@ -47,6 +47,7 @@ from ec_constants import (
     split_target_records, print_max_attempts, print_circuit_breaker,
     MIN_DATE_SPAN_DAYS, ABSOLUTE_MIN_SPAN_DAYS,
     print_scope, rows_first, PRINT_SCOPE_FULL_PERIOD, PRINT_SCOPE_WINDOW,
+    ec_system_start_date,
 )
 from ec_timing import pin_as_on_date, now_ist
 from ec_window_cache import ECWindowCache
@@ -202,7 +203,7 @@ def queries_for_resume(
             "sro_meta": list(rec.get("sro_meta") or []),
             "unsourced_villages": list(rec.get("unsourced_villages") or []),
             "unsourced_sros": list(rec.get("unsourced_sros") or []),
-            "date_start": rec.get("date_start") or "01-Jan-1975",
+            "date_start": rec.get("date_start") or ec_system_start_date(),
             "date_end": rec.get("date_end") or "",
             "search_mode": rec.get("search_mode") or "SURVEY_WISE",
             "rationale": rec.get("rationale") or "Resumed count-first query; verified windows are reused.",
@@ -224,7 +225,7 @@ def queries_for_resume(
         sro = uq.get("sro_name") or ""
         sro_id = str(uq.get("sro_id") or uq.get("sroId") or "").strip()
         sro_k = str(sro).strip().casefold()
-        dates = (uq.get("date_start") or "01-Jan-1975", uq.get("date_end") or "")
+        dates = (uq.get("date_start") or ec_system_start_date(), uq.get("date_end") or "")
         bucket = missing_by_sro.setdefault(sro_k, {"sro_name": sro, "sro_id": sro_id, "dates": dates,
                                                   "villages": OrderedDict(), "surveys": []})
         if not bucket.get("sro_name") and sro:

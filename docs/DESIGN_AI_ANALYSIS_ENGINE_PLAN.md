@@ -1,5 +1,11 @@
 # Plan v3 (DRAFT): AI-led title analysis layer for Ai_legal (Engine D, AI reasoner)
 
+> **HISTORICAL — frozen 2026-12-09.** This document describes an earlier *agentic* Engine D design.
+> What shipped is a **post-run single-shot** Engine D (`llm_reasoned_report_v1` debug path) plus the
+> **customer** `advocate_opinion_v1` pack/prompt/schema/renderer (see `engines/engine_d/` and
+> `scripts/advocate_opinion.py`). The LLM never calls the portal; missing deeds emit
+> `FETCH_MISSING_DEED` commands only. Do not treat agentic portal tools in this draft as product intent.
+
 **Status: DRAFT FOR DISCUSSION, NOT FINAL (issue-collection phase).** PLAN ONLY. No code is changed by this document.
 Nothing here is locked. The purpose of this phase is to **bring out all the issues and all the ways a chain can break**
 (section 7), then plan the design around them. Thresholds, rule lists and model/tier choices are proposals for review.
