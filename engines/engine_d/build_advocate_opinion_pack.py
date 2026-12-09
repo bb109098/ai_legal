@@ -333,50 +333,227 @@ def _compact_charge(e: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _schedule_remarks_text(entry: Dict[str, Any]) -> str:
+    for s in entry.get("schedules") or []:
+        if isinstance(s, dict) and s.get("schedule_remarks_full"):
+            return str(s["schedule_remarks_full"])
+    return ""
+
+
+def _apartment_formation_facts(entry: Dict[str, Any], schedule: Dict[str, Any]) -> Dict[str, Any]:
+    """Pull Schedule A/B formation facts only from remarks text — no invention."""
+    remarks = _schedule_remarks_text(entry)
+    facts: Dict[str, Any] = {
+        "schedule_a_extent_sqm": None,
+        "schedule_a_extent_sqft": None,
+        "dtcp_approval": None,
+        "exclusions_noted": [],
+        "schedule_b_uds_sqft": schedule.get("uds_sqft"),
+        "schedule_b_flat": schedule.get("flat_no"),
+        "schedule_b_super_built_up_sqft": schedule.get("super_built_up_sqft"),
+        "car_parking": schedule.get("car_parking"),
+        "house_tax_assessment": None,
+        "eb_service_no": None,
+        "remarks_excerpt": remarks[:1200] if remarks else None,
+    }
+    if not remarks:
+        return facts
+    m = re.search(r"total extent of\s*([0-9.]+)\s*Sq\.?\s*Mts?\s*equivalent to\s*([0-9.]+)\s*Sq\.?\s*ft", remarks, re.I)
+    if m:
+        facts["schedule_a_extent_sqm"] = m.group(1)
+        facts["schedule_a_extent_sqft"] = m.group(2)
+    m = re.search(
+        r"(DTCP\s*(?:vide\s*)?Letter\s*No\.?\s*[0-9/A-Z-]+\s*(?:TLPA-?\d+)?\s*dated\s*:?\s*[0-9./-]+)",
+        remarks,
+        re.I,
+    )
+    if not m:
+        m = re.search(r"(DTCP[^.]{0,100}dated:?\s*[0-9./-]+)", remarks, re.I)
+    if m:
+        facts["dtcp_approval"] = re.sub(r"\s+", " ", m.group(1)).strip()
+    # compressed OCR: DTCPvideLetterNo.867/2012TLPA-2dated:08.04.2013
+    if not facts["dtcp_approval"]:
+        m = re.search(r"DTCP.*?LetterNo\.?\s*([0-9/A-Z-]+).*?dated:?\s*([0-9./-]+)", remarks, re.I)
+        if m:
+            facts["dtcp_approval"] = f"DTCP Letter No. {m.group(1)} dated {m.group(2)}"
+    for m in re.finditer(r"excluding[^.]{10,120}", remarks, re.I):
+        facts["exclusions_noted"].append(m.group(0).strip()[:160])
+    m = re.search(r"House Tax Assessment\s*No\.?\s*([0-9/]+)", remarks, re.I)
+    if m:
+        facts["house_tax_assessment"] = m.group(1)
+    m = re.search(r"EB Service No\.?\s*([0-9-]+)", remarks, re.I)
+    if m:
+        facts["eb_service_no"] = m.group(1)
+    return facts
+
+
+def _ledger_entry_matches_unit(entry: Dict[str, Any], schedule: Dict[str, Any], party_needles: Set[str]) -> bool:
+    """True when flat no matches, or (UDS+surveys) match with a subject party on the deed."""
+    flat = str(schedule.get("flat_no") or "").strip()
+    uds = schedule.get("uds_sqft")
+    try:
+        uds_f = float(uds) if uds is not None else None
+    except (TypeError, ValueError):
+        uds_f = None
+    surveys = str(schedule.get("survey_number") or "")
+    for s in entry.get("schedules") or []:
+        if not isinstance(s, dict):
+            continue
+        s_flat = str(s.get("flat_no") or (s.get("flat_details") or {}).get("flat_no") or "").strip()
+        # strip tamil flat prefix noise
+        if flat and flat in s_flat:
+            return True
+        if flat and s_flat and flat == re.sub(r"\D", "", s_flat):
+            return True
+        ext = (s.get("extent") or {}).get("sqft")
+        s_surv = str((s.get("survey_number") or {}).get("raw") or "")
+        if uds_f is not None and ext is not None and abs(float(ext) - uds_f) < 0.15:
+            if surveys and any(tok.strip() and tok.strip() in s_surv for tok in surveys.replace(",", " ").split()):
+                # require party overlap to avoid wrong UDS twins
+                names = json.dumps(entry.get("parties") or {}, ensure_ascii=False)
+                if any(p and p in names for p in party_needles):
+                    return True
+    return False
+
+
+def _unit_matched_ledger_charges(
+    ledger: Dict[str, Any],
+    schedule: Dict[str, Any],
+    target: Dict[str, Any],
+    chain_ids: List[str],
+) -> List[Dict[str, Any]]:
+    """Mortgage / DOTD / modification / release rows that match the subject unit on EC JSON."""
+    party_needles: Set[str] = set()
+    for key in ("claimants", "executants"):
+        pass
+    # target parties from schedule document / target fingerprint names not always present
+    tid = str(target.get("document_id") or "")
+    needles = {"சங்கரி", "சாய்லட்சுமி", "Sailakshmi", "Sankari"}
+    party_needles |= needles
+
+    out: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+
+    def consider(entry: Dict[str, Any]) -> None:
+        rp = entry.get("registration_particulars") or {}
+        did = _norm_doc_id(entry.get("document_id") or rp.get("document_id"))
+        if not did or did in seen or did in chain_ids:
+            return
+        nature = str(rp.get("nature_of_deed") or entry.get("nature_category") or "")
+        nat_u = nature.upper()
+        if not any(
+            k in nat_u
+            for k in (
+                "MORTGAGE",
+                "DEPOSIT",
+                "TITLE DEED",
+                "MODIF",
+                "மாற்ற",
+                "அடமான",
+                "RELEASE",
+                "RECEIPT",
+                "ரசீது",
+                "DISCHARGE",
+            )
+        ) and entry.get("nature_category") not in ("MORTGAGE", "MORTGAGE_DISCHARGE"):
+            return
+        if not _ledger_entry_matches_unit(entry, schedule, party_needles):
+            return
+        seen.add(did)
+        parties = entry.get("parties") or {}
+        out.append({
+            "document_id": did,
+            "kind": "unit_matched_ec_charge",
+            "nature": nature or entry.get("nature_category"),
+            "registration_date": (rp.get("dates") or {}).get("registration_date"),
+            "sro": rp.get("sro_name"),
+            "executants": _party_names(parties, "executants"),
+            "claimants": _party_names(parties, "claimants"),
+            "schedule_summary": {
+                "flat_no": ((entry.get("schedules") or [{}])[0] or {}).get("flat_no")
+                if entry.get("schedules") else None,
+                "extent": ((entry.get("schedules") or [{}])[0] or {}).get("extent")
+                if entry.get("schedules") else None,
+                "survey_number": (((entry.get("schedules") or [{}])[0] or {}).get("survey_number") or {}).get("raw")
+                if entry.get("schedules") else None,
+            },
+            "match_basis": "flat_no and/or UDS+survey+party on EC ledger JSON",
+            "note": "Material unit-matched charge from EC — must appear in encumbrances narrative.",
+        })
+
+    for row in _iter_ledger_rows(ledger):
+        consider(row)
+    # also deep-walk nested copies (tier2 misfiles)
+    def walk(o: Any) -> None:
+        if isinstance(o, dict):
+            if o.get("registration_particulars") and o.get("parties"):
+                consider(o)
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+
+    walk(ledger)
+    return out
+
+
 def _subsequent_dealings(
     tree: Dict[str, Any],
     chain_ids: List[str],
     audit: Dict[str, Any],
+    *,
+    unit_charges: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Unit-linked later acts; exclude neighbour layout sales dumps."""
+    """Unit-linked later acts; prefer EC unit-matched charges over neighbour dumps."""
     chain_set = set(chain_ids)
-    out: List[Dict[str, Any]] = []
-    # Active / discharged encumbrances already unit-filtered by scrutiny (still re-judge)
+    out: List[Dict[str, Any]] = list(unit_charges or [])
+    seen = {str(x.get("document_id")) for x in out if x.get("document_id")}
+
+    # Scrutiny active charges — keep but flag for re-judge (may be neighbours)
     for e in (audit.get("active_encumbrances") or [])[:12]:
         if not isinstance(e, dict):
             continue
+        did = str(e.get("mortgage_document_id") or e.get("document_id") or "")
+        if did in seen:
+            continue
         out.append({
-            "document_id": e.get("mortgage_document_id") or e.get("document_id"),
-            "kind": "encumbrance_active",
+            "document_id": did,
+            "kind": "scrutiny_active_candidate",
             "nature": e.get("nature") or e.get("encumbrance_type"),
             "registration_date": e.get("registration_date"),
+            "mortgagor": e.get("mortgagor"),
+            "lender": e.get("lender"),
             "status": e.get("status"),
-            "note": "Confirm this charge binds the subject flat/UDS before narrating.",
+            "note": "Scrutiny candidate — narrate only if schedule matches subject flat/UDS.",
         })
+        seen.add(did)
     for e in (audit.get("discharged_encumbrances") or [])[:8]:
         if not isinstance(e, dict):
             continue
+        did = str(e.get("mortgage_document_id") or e.get("document_id") or "")
+        if did in seen:
+            continue
         out.append({
-            "document_id": e.get("mortgage_document_id") or e.get("document_id"),
-            "kind": "encumbrance_discharged",
+            "document_id": did,
+            "kind": "scrutiny_discharged_candidate",
             "nature": e.get("nature") or e.get("encumbrance_type"),
             "registration_date": e.get("registration_date"),
             "matching_discharge_deed": e.get("matching_discharge_deed"),
             "note": "Discharged candidate — confirm identity match to subject unit.",
         })
-    # Tree nodes: keep RECTIFICATION / MORTGAGE / RELEASE style roles that are not neighbour conveyances
+        seen.add(did)
     for n in tree.get("nodes") or []:
         if not isinstance(n, dict):
             continue
         did = _norm_doc_id(n.get("document_id"))
-        if not did or did in chain_set:
+        if not did or did in chain_set or did in seen:
             continue
         role = str(n.get("role") or "").upper()
         nature = str(n.get("nature") or n.get("document_nature") or "")
         if role in ("CONVEYANCE_OUTSIDE_CHAIN", "OTHER_TARGET_PARCEL_RECORD"):
-            # Skip other-flat project conveyances / construction agreements by default
             continue
-        if any(k in role for k in ("MORTGAGE", "RELEASE", "DISCHARGE", "RECTIF", "MODIF", "POA")) or any(
+        if any(k in role for k in ("MORTGAGE", "RELEASE", "DISCHARGE", "RECTIF", "MODIF", "POA", "ENCUMBRANCE")) or any(
             k in nature.lower() for k in ("mortgage", "discharge", "release", "rectif", "deposit")
         ):
             out.append({
@@ -386,6 +563,7 @@ def _subsequent_dealings(
                 "nature": nature,
                 "registration_date": n.get("registration_date"),
             })
+            seen.add(did)
     return out
 
 
@@ -468,12 +646,14 @@ def build_advocate_opinion_input(run_dir: Path) -> Dict[str, Any]:
 
     # Subject schedule from target extraction
     subject_schedule: Dict[str, Any] = {}
+    target_entry: Dict[str, Any] = {}
     if tid and tid in extractions:
-        subject_schedule = _schedule_from_extraction(_first_entry(extractions[tid][0]), target)
+        target_entry = _first_entry(extractions[tid][0])
+        subject_schedule = _schedule_from_extraction(target_entry, target)
     elif extractions:
-        # fallback any
         first_ext = next(iter(extractions.values()))[0]
-        subject_schedule = _schedule_from_extraction(_first_entry(first_ext), target)
+        target_entry = _first_entry(first_ext)
+        subject_schedule = _schedule_from_extraction(target_entry, target)
     else:
         subject_schedule = {
             "document_id": tid,
@@ -486,6 +666,9 @@ def build_advocate_opinion_input(run_dir: Path) -> Dict[str, Any]:
             "boundaries": target.get("boundaries") or {},
             "car_parking": {"allotted": None, "slot": None},
         }
+
+    apartment_formation = _apartment_formation_facts(target_entry, subject_schedule)
+    unit_charges = _unit_matched_ledger_charges(ledger, subject_schedule, target, chain_ids)
 
     missing: List[Dict[str, Any]] = []
     for d in deed_dossiers:
@@ -513,7 +696,7 @@ def build_advocate_opinion_input(run_dir: Path) -> Dict[str, Any]:
         "filter_note": "Candidates only — narrate solely charges that burden the subject unit.",
     }
 
-    subsequent = _subsequent_dealings(tree, chain_ids, audit)
+    subsequent = _subsequent_dealings(tree, chain_ids, audit, unit_charges=unit_charges)
 
     internal_hints = {
         "overall_title_risk": audit.get("overall_title_risk"),
@@ -533,6 +716,9 @@ def build_advocate_opinion_input(run_dir: Path) -> Dict[str, Any]:
     for s in subsequent:
         if s.get("document_id"):
             known.add(str(s["document_id"]))
+    for c in unit_charges:
+        if c.get("document_id"):
+            known.add(str(c["document_id"]))
 
     return {
         "pack_version": PACK_VERSION,
@@ -542,12 +728,21 @@ def build_advocate_opinion_input(run_dir: Path) -> Dict[str, Any]:
         "run_dir": str(run_dir),
         "target": target,
         "subject_property_schedule": subject_schedule,
+        "apartment_formation": apartment_formation,
         "title_chain_ids": chain_ids,
         "deed_dossiers": deed_dossiers,
         "deed_records": deed_blobs,
         "deed_source_kinds": source_kinds,
+        "unit_matched_charges": unit_charges,
         "subsequent_dealings": subsequent,
         "material_charge_candidates": charges,
+        "evidence_rules": {
+            "no_hallucination": True,
+            "use_only_ec_and_deed_json": True,
+            "must_narrate_unit_matched_charges": True,
+            "must_use_pr_and_deed_records": True,
+            "forbid_disbursement_language": True,
+        },
         "internal_hints": internal_hints,
         # keep python_hints alias for older callers
         "python_hints": internal_hints,

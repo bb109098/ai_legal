@@ -26,28 +26,40 @@ def _bullets(items: Optional[List[Any]], ordered: bool = False) -> str:
 
 
 def _css() -> str:
+    # Legal memorandum look: white paper, black ink, Times, clear hierarchy, no website chrome.
     return """
-  :root { --ink:#1b1b1b; --muted:#5a5a5a; --line:#d6d0c6; --paper:#fbfaf7; --accent:#1f4d3a; --chip:#eef4f0; }
-  body { margin:0; font:16px/1.55 Georgia,'Times New Roman',serif; color:var(--ink); background:var(--paper); }
-  main { max-width:860px; margin:0 auto; padding:2.25rem 1.25rem 3rem; }
-  .eyebrow { font:12px/1.2 ui-sans-serif,system-ui,sans-serif; letter-spacing:.08em; text-transform:uppercase; color:var(--accent); }
-  h1 { font-size:1.7rem; margin:.4rem 0 .35rem; font-weight:600; }
-  h2 { font-size:1.08rem; margin:1.7rem 0 .55rem; color:var(--accent); border-bottom:1px solid var(--line); padding-bottom:.25rem; }
-  h3 { font-size:1rem; margin:1.1rem 0 .35rem; font-weight:600; }
-  .meta { color:var(--muted); font:13px/1.4 ui-sans-serif,system-ui,sans-serif; }
-  .badge { display:inline-block; margin-top:.55rem; padding:.35rem .75rem; border:1px solid var(--line); background:var(--chip); font:13px/1.3 ui-sans-serif,system-ui,sans-serif; }
-  .schedule { width:100%; border-collapse:collapse; margin:.4rem 0 1rem; font:14px/1.45 ui-sans-serif,system-ui,sans-serif; }
-  .schedule th, .schedule td { text-align:left; padding:.4rem .5rem; border-bottom:1px solid var(--line); vertical-align:top; }
-  .schedule th { width:32%; color:var(--muted); font-weight:600; }
-  .flow { display:flex; flex-wrap:wrap; gap:.45rem; align-items:center; margin:.6rem 0 1rem; }
-  .flow .node { border:1px solid var(--line); background:#fff; padding:.35rem .55rem; font:12px/1.3 ui-sans-serif,system-ui,sans-serif; max-width:11rem; }
-  .flow .arrow { color:var(--accent); font:14px/1 ui-sans-serif,system-ui,sans-serif; }
-  .chapter { margin:1rem 0 1.25rem; padding-bottom:.6rem; border-bottom:1px dashed var(--line); }
-  .chapter .sub { color:var(--muted); font:13px/1.4 ui-sans-serif,system-ui,sans-serif; margin:.15rem 0 .5rem; }
-  ol.req, ul { padding-left:1.2rem; }
-  li { margin:.4rem 0; }
-  .muted { color:var(--muted); }
-  footer { margin-top:2rem; font:12px/1.45 ui-sans-serif,system-ui,sans-serif; color:var(--muted); border-top:1px solid var(--line); padding-top:.8rem; }
+  :root { --ink:#000; --muted:#333; --line:#000; --paper:#fff; }
+  @page { margin: 22mm 20mm; }
+  body { margin:0; background:#fff; color:var(--ink);
+    font: 12pt/1.7 "Times New Roman", Times, serif; }
+  main { max-width: 190mm; margin: 0 auto; padding: 18mm 16mm 24mm; }
+  .letterhead { text-align:center; margin-bottom: 14pt; padding-bottom: 8pt; border-bottom: 1.5pt solid #000; }
+  .letterhead .firm { font-size: 11pt; letter-spacing: .12em; text-transform: uppercase; }
+  .letterhead .doc-type { font-size: 13pt; font-weight: bold; margin-top: 6pt; }
+  h1 { font-size: 13pt; font-weight: bold; text-align: center; margin: 14pt 0 8pt; line-height: 1.35; }
+  h2 { font-size: 12pt; font-weight: bold; margin: 16pt 0 6pt; text-transform: none;
+    border-bottom: 0.75pt solid #000; padding-bottom: 2pt; }
+  h3 { font-size: 12pt; font-weight: bold; margin: 12pt 0 4pt; }
+  .meta { text-align: center; font-size: 10.5pt; margin: 0 0 10pt; }
+  .badge { display:block; text-align:center; margin: 8pt 0 14pt; font-size: 11pt; font-weight: bold;
+    border: 0.75pt solid #000; padding: 6pt 8pt; }
+  p { margin: 0 0 8pt; text-align: justify; text-indent: 0; }
+  .schedule { width:100%; border-collapse: collapse; margin: 6pt 0 12pt; font-size: 11pt; line-height: 1.45; }
+  .schedule th, .schedule td { text-align:left; padding: 4pt 6pt; border: 0.5pt solid #000; vertical-align: top; }
+  .schedule th { width: 34%; font-weight: bold; background: #f7f7f7; }
+  .flow { margin: 8pt 0 12pt; font-size: 10.5pt; line-height: 1.5; }
+  .flow .node { display:inline-block; border: 0.5pt solid #000; padding: 3pt 6pt; margin: 2pt 0; }
+  .flow .arrow { display:inline-block; margin: 0 4pt; font-weight: bold; }
+  .chapter { margin: 0 0 12pt; padding: 0 0 8pt; border-bottom: 0.5pt solid #999; }
+  .chapter .sub { font-size: 10.5pt; margin: 0 0 6pt; font-style: italic; }
+  ol, ul { margin: 4pt 0 10pt; padding-left: 22pt; }
+  li { margin: 4pt 0; text-align: justify; }
+  .muted { color: var(--muted); }
+  footer { margin-top: 18pt; font-size: 9.5pt; border-top: 0.75pt solid #000; padding-top: 6pt; line-height: 1.45; }
+  @media print {
+    main { padding: 0; max-width: none; }
+    .chapter { break-inside: avoid; }
+  }
 """
 
 
@@ -153,41 +165,44 @@ def _render_v2(opinion: Dict[str, Any], *, ref_no: str, generated: str, doc_line
 </head>
 <body>
 <main>
-  <div class="eyebrow">Preliminary Title Opinion</div>
+  <div class="letterhead">
+    <div class="firm">Preliminary Title Opinion</div>
+    <div class="doc-type">Memorandum of Title</div>
+  </div>
   <h1>{heading}</h1>
-  <div class="meta">Ref {_esc(ref_no or 'PTSR')} · {_esc(generated)}{(' · ' + _esc(doc_line)) if doc_line else ''}</div>
-  <div class="badge">{label}</div>
+  <div class="meta">Reference: {_esc(ref_no or 'PTSR')}<br/>Date: {_esc(generated)}{('<br/>' + _esc(doc_line)) if doc_line else ''}</div>
+  <div class="badge">Opinion in brief: {label}</div>
 
-  <h2>1. Subject property</h2>
+  <h2>I. Subject property</h2>
   {_schedule_table(sched)}
 
-  <h2>2. Opinion</h2>
+  <h2>II. Opinion</h2>
   {opinion_html}
 
-  <h2>3. Title flow</h2>
+  <h2>III. Flow of title</h2>
   {_flowchart(flow)}
 
-  <h2>4. Story of title</h2>
+  <h2>IV. Narration of title documents</h2>
   {_chapters_html(chapters)}
 
-  <h2>5. Subsequent dealings</h2>
+  <h2>V. Dealings after / beside the chain</h2>
   {_paras(str(opinion.get('subsequent_dealings_narrative') or ''))}
 
-  <h2>6. Encumbrances affecting this property</h2>
+  <h2>VI. Encumbrances affecting the subject property</h2>
   {_paras(str(opinion.get('encumbrances_narrative') or ''))}
 
-  <h2>7. Cautions</h2>
+  <h2>VII. Cautions</h2>
   {_bullets(opinion.get('cautions'))}
 
-  <h2>8. Requisitions</h2>
+  <h2>VIII. Requisitions</h2>
   {_bullets(opinion.get('requisitions'), ordered=True)}
 
-  <h2>9. Closing</h2>
-  <p>This is a preliminary opinion prepared from the official records and extracts available for this matter.
-  It is not a substitute for final advice on original documents by the instructing advocate, and it does not
-  certify absolute clear title.</p>
+  <h2>IX. Closing</h2>
+  <p>This preliminary opinion is based on the registered extracts and converted records placed in the brief.
+  It does not certify absolute clear title and does not replace scrutiny of original certified copies by the
+  instructing advocate.</p>
 
-  <footer>Preliminary title opinion for the client / lending bank. Internal process notes omitted.</footer>
+  <footer>End of preliminary title opinion. Staff process notes and fetch commands are omitted from this client copy.</footer>
 </main>
 </body>
 </html>

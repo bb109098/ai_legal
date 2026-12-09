@@ -16,7 +16,8 @@ _ENGINE_NOISE = re.compile(
     r"\b(TIER\s*[12]|DISPOSITION|WARD_BLOCK|PORTAL_DAILY_LIMIT|EC_SERIAL|"
     r"documents_removed|disagreements_with_python|EC_LEDGER_RESOLVED|"
     r"python scrutiny|portal budget|daily limit|unable to trace|not on disk|"
-    r"not on the pack|automated coverage|run_dir|job id|engine [abcd])\b"
+    r"not on the pack|automated coverage|run_dir|job id|engine [abcd]|"
+    r"disbursement|lending bank|fit for disbursement|credit sanction)\b"
     r"|pack facts|/run_|webapp_data",
     re.I,
 )
@@ -182,6 +183,24 @@ def _validate_v2(
         _scan_noise(f"cautions[{i}]", str(g), errors)
     for i, r in enumerate(obj.get("requisitions") or []):
         _scan_noise(f"requisitions[{i}]", str(r), errors)
+
+    # Unit-matched EC charges must be mentioned in encumbrances or subsequent narrative
+    unit_charges = []
+    if pack_input:
+        unit_charges = [
+            str(c.get("document_id"))
+            for c in (pack_input.get("unit_matched_charges") or [])
+            if isinstance(c, dict) and c.get("document_id")
+        ]
+    enc_blob = (
+        str(obj.get("encumbrances_narrative") or "")
+        + " "
+        + str(obj.get("subsequent_dealings_narrative") or "")
+    ).lower()
+    for did in unit_charges:
+        short = did.split("/")[0]
+        if short not in enc_blob and did.lower() not in enc_blob:
+            errors.append(f"unit-matched charge {did} not narrated in encumbrances/subsequent dealings")
 
 
 def validate_advocate_opinion(

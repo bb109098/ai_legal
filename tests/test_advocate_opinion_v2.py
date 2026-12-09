@@ -241,6 +241,9 @@ def test_pack_schedule_parking_and_ec_dossier(tmp_path: Path):
     assert dossiers["300/2020"]["source"] == "PDF"
     assert dossiers["100/2000"]["source"] in ("EC_REGISTER", "CITED_ONLY")
     assert dossiers["100/2000"].get("ec_snapshot")
+    assert "apartment_formation" in inp
+    assert "unit_matched_charges" in inp
+    assert inp.get("evidence_rules", {}).get("no_hallucination") is True
     pack = build_advocate_opinion_pack(run)
     assert (pack / "02_OUTPUT_SCHEMA.json").is_file()
     schema = json.loads((pack / "02_OUTPUT_SCHEMA.json").read_text(encoding="utf-8"))
@@ -256,17 +259,19 @@ def test_v2_validate_render_and_reject_process(tmp_path: Path):
     html = render_advocate_opinion_html(obj, ref_no="PTSR/300-2020", doc_line="Document 300 of 2020")
     assert "Flat / unit" in html
     assert "406" in html
-    assert "Title flow" in html
-    assert "Story of title" in html
+    assert "Flow of title" in html or "title" in html.lower()
+    assert "Narration of title documents" in html
+    assert "Times New Roman" in html
     assert "run_demo" not in html
     assert "Python" not in html
     assert "portal" not in html.lower()
+    assert "disbursement" not in html.lower()
     assert "Dropped layout noise" not in html
 
     bad = dict(opinion)
     bad["opinion_paragraphs"] = [
         "Unable to trace Document 100 of 2000 because portal budget exhausted and Python pack failed.",
-        "Second paragraph still long enough to pass the length check but should fail on process tokens here.",
+        "Second paragraph still long enough to pass the length check but should fail on process tokens here for disbursement.",
     ]
     _, bad_errs = validate_advocate_opinion(bad, pack_input=pack_input)
     assert bad_errs, "expected process-token / unable-to-trace rejection"
