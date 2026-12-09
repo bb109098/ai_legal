@@ -24,6 +24,54 @@ _FETCH_SCHEMA_PATH = _ENGINE_D / "schemas" / "llm_missing_deed_fetch_command_v1.
 _DOC_RE = re.compile(r"(\d{1,7})[/_](\d{4})")
 
 
+def counsel_nature(raw: Any) -> str:
+    """Map portal/Tamil nature to counsel English label."""
+    s = str(raw or "").strip()
+    if not s:
+        return "Nature not stated on extract"
+    low = s.lower()
+    if "அதிகார" in s or "power of attorney" in low or re.search(r"\b(poa|gpa|spa)\b", low):
+        return "Power of Attorney"
+    if "rectif" in low or "திருத்த" in s:
+        return "Rectification deed"
+    if "construct" in low or "கட்டுமான" in s:
+        return "Construction agreement"
+    if "deposit" in low and "title" in low:
+        return "Deposit of Title Deeds"
+    if "receipt" in low or "reconvey" in low or "ரசீது" in s:
+        return "Receipt / reconveyance"
+    if "mortgage" in low or "அடமான" in s:
+        return "Mortgage / deposit of title deeds"
+    if "sale" in low or "விற்பனை" in s:
+        return "Sale deed"
+    if "conveyance" in low:
+        return "Conveyance"
+    return s
+
+
+def classify_property_shape(target: Dict[str, Any], schedule: Dict[str, Any]) -> str:
+    pclass = str(target.get("property_class") or schedule.get("property_class") or "").upper()
+    if (
+        pclass in ("FLAT_APARTMENT", "UNDIVIDED_SHARE")
+        or schedule.get("flat_no")
+        or schedule.get("uds_sqft")
+        or schedule.get("super_built_up_sqft")
+        or str(schedule.get("extent_kind") or "").upper() == "UDS"
+    ):
+        return "apartment_uds"
+    if pclass in ("LAYOUT_PLOT",) or (schedule.get("survey_number") and not schedule.get("flat_no")):
+        # weak layout signal — prefer mixed if agricultural
+        if pclass in ("AGRICULTURAL_LAND",):
+            return "rural_ryotwari"
+        if pclass in ("LAYOUT_PLOT", "PLOT_WITH_BUILDING"):
+            return "layout_plot"
+    if pclass in ("AGRICULTURAL_LAND",):
+        return "rural_ryotwari"
+    if pclass:
+        return "mixed_or_unclassified"
+    return "mixed_or_unclassified"
+
+
 def _load_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
@@ -298,9 +346,17 @@ def _dossier_from_pdf(doc_id: str, ext: Dict[str, Any], source_kind: str) -> Dic
     schedules = entry.get("schedules") or []
     s0 = schedules[0] if schedules and isinstance(schedules[0], dict) else {}
     src = "PDF" if source_kind == "PDF" else "EC_REGISTER"
+    raw_nature = rp.get("nature") or entry.get("nature") or rp.get("document_type") or rp.get("nature_of_deed")
+    pr_ids = []
+    for pr in entry.get("pr_lineage") or []:
+        if isinstance(pr, dict):
+            did = _norm_doc_id(pr.get("document_id") or pr.get("formatted") or f"{pr.get('doc_no')}/{pr.get('year')}")
+            if did:
+                pr_ids.append(did)
     return {
         "document_id": doc_id,
-        "nature": rp.get("nature") or entry.get("nature") or rp.get("document_type"),
+        "nature": raw_nature,
+        "counsel_nature": counsel_nature(raw_nature),
         "registration_date": (rp.get("dates") or {}).get("registration_date") or rp.get("registration_date"),
         "sro": rp.get("sro_name"),
         "parties": {
@@ -314,9 +370,129 @@ def _dossier_from_pdf(doc_id: str, ext: Dict[str, Any], source_kind: str) -> Dic
             "floor": (s0.get("flat_details") or {}).get("floor_no") or s0.get("floor_no"),
             "boundaries": s0.get("boundaries"),
         },
+        "pr_citations": pr_ids,
         "source": src,
         "extraction": ext,
         "ec_snapshot": None,
+    }
+
+
+def _related_construction_agreements(tree: Dict[str, Any], schedule: Dict[str, Any], chain_ids: List[str]) -> List[Dict[str, Any]]:
+    """Pre-filter construction agreements that share subject flat/UDS surveys — not full neighbour dump."""
+    flat = str(schedule.get("flat_no") or "").strip()
+    surveys = str(schedule.get("survey_number") or "")
+    out: List[Dict[str, Any]] = []
+    for n in tree.get("nodes") or []:
+        if not isinstance(n, dict):
+            continue
+        did = _norm_doc_id(n.get("document_id"))
+        if not did or did in chain_ids:
+            continue
+        nature = str(n.get("nature") or n.get("document_nature") or "")
+        if not re.search(r"construct|கட்டுமான|agreement", nature, re.I):
+            continue
+        # Keep as related project CA when same surveys appear in node blob or role is OTHER_TARGET
+        blob = json.dumps(n, ensure_ascii=False)
+        if flat and flat in blob:
+            match = "flat_no"
+        elif surveys and any(tok.strip() and tok.strip() in blob for tok in surveys.replace(",", " ").split()[:4]):
+            match = "survey_overlap"
+        else:
+            # still list a short capped set of CAs on same project for apartment_uds narrative context
+            if str(n.get("role") or "") != "OTHER_TARGET_PARCEL_RECORD":
+                continue
+            match = "same_project_other_unit"
+        if match == "same_project_other_unit" and len([x for x in out if x.get("match") == "same_project_other_unit"]) >= 3:
+            continue
+        out.append({
+            "document_id": did,
+            "nature": nature,
+            "counsel_nature": counsel_nature(nature),
+            "role": n.get("role"),
+            "match": match,
+            "note": (
+                "Unit-linked construction agreement — narrate if it explains flat formation."
+                if match != "same_project_other_unit"
+                else "Other-unit construction agreement in same project — do not treat as subject title unless schedule matches."
+            ),
+        })
+    return out
+
+
+def _python_marked_records(
+    audit: Dict[str, Any],
+    unit_charges: List[Dict[str, Any]],
+    *,
+    chain_ids: Optional[List[str]] = None,
+    max_handoff: int = 40,
+) -> List[Dict[str, Any]]:
+    """Frozen Python-marked pointers for the LLM (unit charges + capped handoff)."""
+    out: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    chain_set = set(chain_ids or [])
+    for c in unit_charges:
+        did = str(c.get("document_id") or "")
+        if did and did not in seen:
+            out.append({**c, "mark_source": "unit_matched_ec"})
+            seen.add(did)
+    handoff = list(audit.get("llm_handoff_candidates") or [])
+    # Prefer handoff docs that touch the chain or look like mortgage/POA/CA
+    def _prio(cand: Dict[str, Any]) -> int:
+        did = str(cand.get("document_id") or cand.get("doc_id") or "")
+        nat = str(cand.get("nature") or cand.get("document_nature") or cand.get("category") or "")
+        score = 0
+        if did in chain_set:
+            score += 10
+        if re.search(r"mortgage|deposit|poa|power|construct|rectif|sale", nat, re.I):
+            score += 5
+        return -score
+
+    handoff.sort(key=_prio)
+    for cand in handoff:
+        if not isinstance(cand, dict):
+            continue
+        did = str(cand.get("document_id") or cand.get("doc_id") or "")
+        if not did or did in seen:
+            continue
+        out.append({
+            "document_id": did,
+            "mark_source": "llm_handoff_candidates",
+            "nature": cand.get("nature") or cand.get("document_nature"),
+            "counsel_nature": counsel_nature(cand.get("nature") or cand.get("document_nature")),
+            "reason": cand.get("reason") or cand.get("why") or cand.get("category"),
+            "note": "Python-marked for review — narrate only if schedule matches subject; else caution.",
+        })
+        seen.add(did)
+        if len([x for x in out if x.get("mark_source") == "llm_handoff_candidates"]) >= max_handoff:
+            break
+    return out
+
+
+def _pr_route(chain_ids: List[str], dossiers: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Chronological chain plus LLM read order (main first, then priors)."""
+    by_id = {d["document_id"]: d for d in dossiers if d.get("document_id")}
+    route = []
+    for i, cid in enumerate(chain_ids):
+        d = by_id.get(cid) or {"document_id": cid}
+        route.append({
+            "step": i + 1,
+            "document_id": cid,
+            "counsel_nature": d.get("counsel_nature") or counsel_nature(d.get("nature")),
+            "source": d.get("source"),
+            "pr_citations": d.get("pr_citations") or [],
+            "read": "main_target" if i == len(chain_ids) - 1 else "prior_in_chain",
+        })
+    if len(chain_ids) >= 1:
+        ordered_ids = [chain_ids[-1]] + list(reversed(chain_ids[:-1]))
+    else:
+        ordered_ids = list(chain_ids)
+    return {
+        "chain_chronological": route,
+        "llm_read_order": ordered_ids,
+        "instruction": (
+            "Read the main/target deed first (last id in title_chain_ids), then each prior "
+            "in llm_read_order, following pr_citations where present."
+        ),
     }
 
 
@@ -632,13 +808,19 @@ def build_advocate_opinion_input(run_dir: Path) -> Dict[str, Any]:
             has_facts = bool(snap.get("nature") or snap.get("registration_date") or snap.get("parties"))
             source = "EC_REGISTER" if has_facts else "CITED_ONLY"
             source_kinds[cid] = source
+            raw_n = snap.get("nature")
+            # Prefer tree nature when snap is thin
+            if tree_by_id.get(cid):
+                raw_n = raw_n or tree_by_id[cid].get("nature") or tree_by_id[cid].get("document_nature")
             deed_dossiers.append({
                 "document_id": cid,
-                "nature": snap.get("nature"),
+                "nature": raw_n,
+                "counsel_nature": counsel_nature(raw_n),
                 "registration_date": snap.get("registration_date"),
                 "sro": snap.get("sro_name"),
                 "parties": snap.get("parties") or {},
                 "schedule_summary": {"snippets": snap.get("schedule_snippets") or []},
+                "pr_citations": [],
                 "source": source,
                 "extraction": None,
                 "ec_snapshot": snap,
@@ -669,6 +851,10 @@ def build_advocate_opinion_input(run_dir: Path) -> Dict[str, Any]:
 
     apartment_formation = _apartment_formation_facts(target_entry, subject_schedule)
     unit_charges = _unit_matched_ledger_charges(ledger, subject_schedule, target, chain_ids)
+    property_shape = classify_property_shape(target, subject_schedule)
+    related_cas = _related_construction_agreements(tree, subject_schedule, chain_ids)
+    python_marked = _python_marked_records(audit, unit_charges, chain_ids=chain_ids)
+    pr_route = _pr_route(chain_ids, deed_dossiers)
 
     missing: List[Dict[str, Any]] = []
     for d in deed_dossiers:
@@ -727,24 +913,38 @@ def build_advocate_opinion_input(run_dir: Path) -> Dict[str, Any]:
         "run_id": run_dir.name,
         "run_dir": str(run_dir),
         "target": target,
+        "property_shape": property_shape,
         "subject_property_schedule": subject_schedule,
         "apartment_formation": apartment_formation,
         "title_chain_ids": chain_ids,
+        "pr_route": pr_route,
         "deed_dossiers": deed_dossiers,
         "deed_records": deed_blobs,
         "deed_source_kinds": source_kinds,
+        "python_marked_records": python_marked,
+        "related_construction_agreements": related_cas,
         "unit_matched_charges": unit_charges,
         "subsequent_dealings": subsequent,
         "material_charge_candidates": charges,
+        "product": {
+            "kind": "preliminary_title_check",
+            "not_a_legal_opinion": True,
+            "ai_generated": True,
+            "not_advocates": True,
+            "customer_promise": (
+                "Narrate how title appears to derive from main deed, PR links, and Python-marked "
+                "records; state unit mortgages; tell where to obtain certified copies — do not assure clear title."
+            ),
+        },
         "evidence_rules": {
             "no_hallucination": True,
             "use_only_ec_and_deed_json": True,
             "must_narrate_unit_matched_charges": True,
             "must_use_pr_and_deed_records": True,
             "forbid_disbursement_language": True,
+            "forbid_no_encumbrance_when_unit_charges": True,
         },
         "internal_hints": internal_hints,
-        # keep python_hints alias for older callers
         "python_hints": internal_hints,
         "missing_cited_documents": missing,
         "known_document_ids": sorted(known),
@@ -769,25 +969,31 @@ def build_advocate_opinion_pack(run_dir: Path) -> Path:
         shutil.rmtree(pack_dir)
     pack_dir.mkdir(parents=True)
 
-    system_prompt = _PROMPT_PATH.read_text(encoding="utf-8")
+    review_input = build_advocate_opinion_input(run_dir)
+    try:
+        from engines.engine_d.compose_system_prompt import compose_advocate_system_prompt
+        system_prompt = compose_advocate_system_prompt(
+            property_shape=str(review_input.get("property_shape") or "")
+        )
+    except Exception:
+        system_prompt = _PROMPT_PATH.read_text(encoding="utf-8")
     schema = _load_json(_SCHEMA_PATH)
     fetch_schema = _load_json(_FETCH_SCHEMA_PATH)
-    review_input = build_advocate_opinion_input(run_dir)
 
     (pack_dir / "00_SYSTEM_PROMPT.md").write_text(system_prompt, encoding="utf-8")
     _write_json(pack_dir / "01_INPUT.json", review_input)
     _write_json(pack_dir / "02_OUTPUT_SCHEMA.json", schema)
     _write_json(pack_dir / "02b_FETCH_COMMAND_SCHEMA.json", fetch_schema)
     (pack_dir / "README.txt").write_text(
-        f"""Advocate Opinion Pack ({PACK_VERSION})
-=====================================
-00_SYSTEM_PROMPT.md — advocate-opinion-v2 (bank-style customer memo)
-01_INPUT.json — subject schedule + deed dossiers (PDF|EC_REGISTER) + subsequent dealings
+        f"""Advocate Opinion Pack ({PACK_VERSION}) — Preliminary Title Check
+================================================================
+00_SYSTEM_PROMPT.md — skill-composed (advocate-title-opinion-tn)
+01_INPUT.json — property_shape, schedule, pr_route, dossiers, python_marked_records, unit charges
 02_OUTPUT_SCHEMA.json — advocate_opinion_v2
 02b_FETCH_COMMAND_SCHEMA.json — FETCH_MISSING_DEED (staff only)
 
+Product: narrate title derivation + unit mortgages; AI-generated preliminary check; not a legal opinion.
 Customer HTML: FINAL_OUTPUT/customer/Advocate_Opinion.html
-Staff Scrutiny_Report remains unchanged. Never expose internal_hints to the client.
 """,
         encoding="utf-8",
     )

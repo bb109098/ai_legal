@@ -215,17 +215,17 @@ def _render_v2(opinion: Dict[str, Any], *, ref_no: str, generated: str, doc_line
 <body>
 <main>
   <div class="letterhead">
-    <div class="firm">Preliminary Title Opinion</div>
-    <div class="doc-type">Memorandum of Title</div>
+    <div class="firm">Preliminary Title Check</div>
+    <div class="doc-type">Memorandum of Title (AI-assisted)</div>
   </div>
   <h1>{heading}</h1>
   <div class="meta">Reference: {_esc(ref_no or 'PTSR')}<br/>Date: {_esc(generated)}{('<br/>' + _esc(doc_line)) if doc_line else ''}</div>
-  <div class="badge">Opinion in brief: {label}</div>
+  <div class="badge">In brief: {label}</div>
 
   <h2>I. Subject property</h2>
   {_schedule_table(sched)}
 
-  <h2>II. Opinion</h2>
+  <h2>II. How title appears to derive</h2>
   {opinion_html}
 
   <h2>III. Flow of title</h2>
@@ -237,21 +237,21 @@ def _render_v2(opinion: Dict[str, Any], *, ref_no: str, generated: str, doc_line
   <h2>V. Dealings after / beside the chain</h2>
   {_paras(str(opinion.get('subsequent_dealings_narrative') or ''))}
 
-  <h2>VI. Encumbrances affecting the subject property</h2>
+  <h2>VI. Mortgages and deposits on the subject property</h2>
   {_paras(str(opinion.get('encumbrances_narrative') or ''))}
 
   <h2>VII. Cautions</h2>
   {_bullets(opinion.get('cautions'))}
 
-  <h2>VIII. Requisitions</h2>
+  <h2>VIII. What you should verify</h2>
   {_bullets(opinion.get('requisitions'), ordered=True)}
 
-  <h2>IX. Closing</h2>
-  <p>This preliminary opinion is based on the registered extracts and converted records placed in the brief.
-  It does not certify absolute clear title and does not replace scrutiny of original certified copies by the
-  instructing advocate.</p>
+  <h2>IX. Disclaimer</h2>
+  <p>We are not advocates. This report is AI-generated from encumbrance and deed extracts available in this
+  brief. It is a <strong>preliminary title check</strong>, not a legal opinion. Obtain certified copies of each
+  material document from the Sub-Registrar Office and have them verified before relying on title.</p>
 
-  <footer>End of preliminary title opinion. Staff process notes and fetch commands are omitted from this client copy.</footer>
+  <footer>End of preliminary title check. Staff process notes omitted from this client copy.</footer>
 </main>
 </body>
 </html>

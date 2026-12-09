@@ -201,6 +201,39 @@ def _validate_v2(
         short = did.split("/")[0]
         if short not in enc_blob and did.lower() not in enc_blob:
             errors.append(f"unit-matched charge {did} not narrated in encumbrances/subsequent dealings")
+    if unit_charges and re.search(r"\bno encumbrance\b|\bno charge\b|\bno mortgage\b", enc_blob):
+        errors.append("must not claim no encumbrance/charge when unit_matched_charges exist")
+
+    # Incomplete EC from Engine C → provisional framing required
+    if pack_input:
+        hints = pack_input.get("internal_hints") or pack_input.get("python_hints") or {}
+        risk = str(hints.get("overall_title_risk") or "")
+        if "INCOMPLETE" in risk.upper():
+            label = str(obj.get("bottom_line_label") or "") + " " + str(obj.get("bottom_line") or "")
+            paras = " ".join(str(p) for p in (obj.get("opinion_paragraphs") or []))
+            blob = (label + " " + paras).lower()
+            if obj.get("bottom_line") not in (
+                "PROVISIONAL_INCOMPLETE_SEARCH",
+                "PROCEED_WITH_CONDITIONS",
+                "NOT_SAFE_YET",
+            ):
+                errors.append("incomplete EC coverage requires provisional/conditional bottom_line")
+            if not re.search(r"provisional|subject to|verify|certified copy|incomplete", blob):
+                errors.append("incomplete EC: customer text must signal provisional / verify framing")
+
+    # Ban "authority deed" when a dossier is labelled Power of Attorney
+    has_poa = False
+    if pack_input:
+        for d in pack_input.get("deed_dossiers") or []:
+            if isinstance(d, dict) and str(d.get("counsel_nature") or "") == "Power of Attorney":
+                has_poa = True
+                break
+    if has_poa:
+        cust = json.dumps({k: obj.get(k) for k in obj if k != "internal_notes"}, ensure_ascii=False)
+        if re.search(r"authority deed", cust, re.I):
+            errors.append("use Power of Attorney, not authority deed")
+        if not re.search(r"Power of Attorney", cust):
+            errors.append("Power of Attorney deed present in pack but not named in customer text")
 
 
 def validate_advocate_opinion(

@@ -1,0 +1,192 @@
+{
+  "schema_version": "advocate_opinion_v2",
+  "prompt_version": "advocate-opinion-v2",
+  "opinion_heading": "Preliminary Title Check — Apartment Flat No. 406, Document 8511 of 2025 (Trichy Joint I)",
+  "bottom_line": "PROCEED_WITH_CONDITIONS",
+  "bottom_line_label": "Preliminary check only — title derivation narrated below; verify certified copies and Canara Bank deposit 8520/2025",
+  "property_schedule": {
+    "flat_no": "406",
+    "floor": "4",
+    "block": "C",
+    "apartment_name": "No.26",
+    "uds_sqft": 529.2,
+    "super_built_up_sqft": "1323",
+    "built_up_sqft": null,
+    "carpet_sqft": null,
+    "car_parking": "One covered car parking in the stilt floor (as stated in Schedule B on the extract)",
+    "survey_number": "6/1A, 6/1B, 6/2, 7",
+    "street": "Old Raquet Court Lane / V.O.C. Road",
+    "village": "Ward K, K. Abishekapuram, Trichy Town",
+    "boundaries": "North: Milaguparai road\nEast: V.O.C. Road\nSouth: Government Medical College\nWest: Roshan Mahal",
+    "sro_name": "Trichy Joint I",
+    "schedule_prose": "The subject property is Apartment Flat No. 406 on the fourth floor of Block C in building No.26 (Unit 6), together with an undivided share of land measuring 529.20 square feet (49.16 sq.m.) in Survey Nos. 6/1A, 6/1B, 6/2 and 7, and one covered car parking in the stilt floor. The super built-up area stated on Schedule B of the extract is 1,323 square feet. The parent land described in Schedule A is a total extent of 4,805 square metres equivalent to 51,721 square feet at Old Raquet Court Lane, V.O.C. Road, Ward K, with House Tax Assessment No. 086/045/06327 and EB Service No. 06-211-015-2275 as recorded on the remarks. The four boundaries are Milaguparai road (north), Government Medical College (south), V.O.C. Road (east) and Roshan Mahal (west). Registration is at the Sub-Registrar Office, Trichy Joint I."
+  },
+  "opinion_paragraphs": [
+    "This is a preliminary title check based on the main sale Document 8511 of 2025, the prior deeds linked in the Python/EC chain, and the Python-marked records for this property. Apartment Flat No. 406 (Block C, fourth floor) carries undivided share 529.20 square feet in Survey Nos. 6/1A, 6/1B, 6/2 and 7 at Trichy Joint I. Schedule A on the extract describes parent land of 4,805 sq.m. / 51,721 sq.ft. with DTCP Letter No. 867/2012 TLPA-2 dated 08.04.2013; Schedule B states the UDS, flat, super built-up 1,323 sq.ft., and covered stilt parking.",
+    "Reading the target deed first and then the priors: title into the vendor Sailakshmi is shown through Conveyance 7216 of 2011, Power of Attorney 6413 of 2015, Sale 6311 of 2020 of the undivided share, and Rectification 4681 of 2021; Sailakshmi then sells to Sankari P under Document 8511 of 2025. Document 4445 of 1994 is cited into 7216 of 2011 — obtain its certified copy and verify. Construction agreements in the same survey cluster are on the marked project records and help explain how flats were built on the parent land; they are not treated as the customer’s title deed unless schedule-matched.",
+    "On the same date as the sale, Deposit of Title Deeds Document 8520 of 2025 by Sankari P in favour of Canara Bank matches Flat No. 406 and UDS 529.20. The check does not certify clear title; certified copies from the SRO must be obtained and verified, and the Canara deposit must be addressed."
+  ],
+  "title_flow": {
+    "nodes": [
+      {
+        "id": "4445/1994",
+        "label": "4445/1994 — cited prior deed"
+      },
+      {
+        "id": "7216/2011",
+        "label": "7216/2011 — Conveyance"
+      },
+      {
+        "id": "6413/2015",
+        "label": "6413/2015 — Power of Attorney"
+      },
+      {
+        "id": "6311/2020",
+        "label": "6311/2020 — Sale"
+      },
+      {
+        "id": "4681/2021",
+        "label": "4681/2021 — Rectification"
+      },
+      {
+        "id": "8511/2025",
+        "label": "8511/2025 — Sale (target)"
+      },
+      {
+        "id": "8520/2025",
+        "label": "8520/2025 — Deposit of Title Deeds (Canara Bank)"
+      }
+    ],
+    "edges": [
+      {
+        "from": "4445/1994",
+        "to": "7216/2011",
+        "label": "prior title cited"
+      },
+      {
+        "from": "7216/2011",
+        "to": "6413/2015",
+        "label": "power of attorney"
+      },
+      {
+        "from": "6413/2015",
+        "to": "6311/2020",
+        "label": "sale of unit share"
+      },
+      {
+        "from": "6311/2020",
+        "to": "4681/2021",
+        "label": "rectified"
+      },
+      {
+        "from": "4681/2021",
+        "to": "8511/2025",
+        "label": "vendor sells"
+      },
+      {
+        "from": "8511/2025",
+        "to": "8520/2025",
+        "label": "same-day deposit"
+      }
+    ]
+  },
+  "deed_chapters": [
+    {
+      "document_id": "4445/1994",
+      "heading": "Document 4445 of 1994 — cited prior deed",
+      "nature": "Cited prior deed (encumbrance register / chain citation)",
+      "date": null,
+      "parties_line": "Parties to be confirmed on the certified copy",
+      "narrative": "Document 4445 of 1994 is cited in the chain as the prior title into Document 7216 of 2011. On the extracts in this brief, the certified copy is not yet on the file; the encumbrance register and chain citation identify the document number and year. Obtain the certified copy from the Sub-Registrar and verify parties, nature, and schedule against Document 7216 of 2011 before relying on this link."
+    },
+    {
+      "document_id": "7216/2011",
+      "heading": "Document 7216 of 2011 — Conveyance",
+      "nature": "Conveyance (Metro / urban authority class) — Sale / conveyance of land",
+      "date": "21-Oct-2011",
+      "parties_line": "Executants: Haffez, Nisar Ahamed, Shahida Begam, Shafi Ahamed and Irshad Ahamed; Claimant: Kailasam",
+      "narrative": "By Document 7216 of 2011, registered on 21 October 2011 at Trichy Joint I, the named executants conveyed to Kailasam. The deed extract places the land in Survey Nos. 6/2 and part, with an extent of 4,008.50 square feet (372.4 sq.m.). This conveyance is the early mid-chain transfer of the parent land interest from which later apartment undivided shares in Survey Nos. 6/1A, 6/1B, 6/2 and 7 are derived. It must be read with the cited prior Document 4445 of 1994 and with the later authority and sale deeds that transfer the Schedule B flat interest."
+    },
+    {
+      "document_id": "6413/2015",
+      "heading": "Document 6413 of 2015 — Power of Attorney",
+      "nature": "Power of Attorney",
+      "date": "02-Nov-2015",
+      "parties_line": "Executants: Nisar Ahamed, Shahida Begum and Shafi Ahamed; Claimant: Kailasam",
+      "narrative": "Document 6413 of 2015, registered on 2 November 2015, is a Power of Attorney (அதிகார ஆவணம்) relating to the property, executed by Nisar Ahamed, Shahida Begum and Shafi Ahamed in favour of Kailasam. The schedule on the register-backed extract refers to Survey Nos. 6/1A, 6/1B, 6/2 and 7 — the same survey cluster that later carries Flat No. 406 and undivided share 529.20 square feet. This instrument does not itself sell the flat; it confers authority for dealings. Produce the registered Power of Attorney and confirm it was in force when Document 6311 of 2020 and related instruments were executed."
+    },
+    {
+      "document_id": "6311/2020",
+      "heading": "Document 6311 of 2020 — Sale deed",
+      "nature": "Sale deed",
+      "date": "11-Dec-2020",
+      "parties_line": "Executants: Kailasam family parties (as on extract); Claimant: Sailakshmi",
+      "narrative": "Sale Deed Document 6311 of 2020, registered on 11 December 2020, conveys to Sailakshmi an undivided share of 529.20 square feet in Survey Nos. 6/1A, 6/1B, 6/2 and 7 — the Schedule B land share of the subject flat. On the project records, construction agreements appear for flats in the same survey cluster; the subject unit interest into Sailakshmi is carried here as this UDS sale (as later rectified), not as a sale of the entire apartment building. Document 4681 of 2021 rectifies this sale; Document 8511 of 2025 is Sailakshmi’s onward sale of the flat interest to Sankari P."
+    },
+    {
+      "document_id": "4681/2021",
+      "heading": "Document 4681 of 2021 — Rectification deed",
+      "nature": "Rectification deed",
+      "date": "26-Aug-2021",
+      "parties_line": "Between the Kailasam-side executants and Sailakshmi (as on extract)",
+      "narrative": "Rectification Deed Document 4681 of 2021, registered on 26 August 2021, stands between the same parties as Document 6311 of 2020 and corrects that earlier sale. It continues to describe the undivided share of 529.20 square feet in Survey Nos. 6/1A, 6/1B, 6/2 and 7. The two instruments are one corrected conveyance into Sailakshmi and must be read together. They do not themselves create the flat; they transfer the Schedule B interest already identified by that undivided share measure."
+    },
+    {
+      "document_id": "8511/2025",
+      "heading": "Document 8511 of 2025 — Sale deed (target)",
+      "nature": "Sale deed",
+      "date": "15-Dec-2025",
+      "parties_line": "Executant: Sailakshmi; Claimant: Sankari P",
+      "narrative": "Sale Deed Document 8511 of 2025, registered on 15 December 2025 at Trichy Joint I, is executed by Sailakshmi in favour of Sankari P. It conveys Apartment Flat No. 406 on the fourth floor of Block C (building No.26, Unit 6), undivided share 529.20 square feet in Survey Nos. 6/1A, 6/1B, 6/2 and 7, super built-up area 1,323 square feet as stated in Schedule B remarks, and one covered car parking in the stilt. Schedule A on the remarks describes the parent land of 4,805 sq.m. / 51,721 sq.ft., DTCP approval Letter No. 867/2012 TLPA-2 dated 08.04.2013, and exclusions of Block-A extent retained by Nisar Ahamed (6,400 sq.ft.) and pathway retained by Hafeez Jan (1,177 sq.ft.). House Tax Assessment No. 086/045/06327 and EB Service No. 06-211-015-2275 are recorded on the same remarks. This deed is the immediate title into the present purchaser."
+    }
+  ],
+  "subsequent_dealings_narrative": "On the same date as the target sale (15 December 2025), Document 8520 of 2025 was registered as a Deposit of Title Deeds. Sankari P (the purchaser under Document 8511 of 2025) is the executant and Canara Bank (கனரா வங்கி) is the claimant. The schedule on that deposit matches the subject unit: Flat No. 406, fourth floor, undivided share 529.20 square feet, Survey Nos. 6/1A, 6/1B, 6/2 and 7, at Trichy Joint I. No separate rectification after Document 8511 of 2025 appears on the extracts examined. Other deposits of title deeds in the same survey cluster that name different executants or different undivided-share extents (for example Document 1152 of 2022 naming சங்கரி with undivided share 508.80 square feet, without Flat No. 406 on that extract) are not treated here as the same instrument as Document 8520 of 2025.",
+  "encumbrances_narrative": "The material encumbrance on Flat No. 406 disclosed on the encumbrance extract is Document 8520 of 2025 — Deposit of Title Deeds by Sankari P in favour of Canara Bank, registered 15 December 2025, over Flat No. 406 and undivided share 529.20 square feet in Survey Nos. 6/1A, 6/1B, 6/2 and 7. Until a registered receipt / reconveyance citing that deposit is produced, or the bank confirms release of the deposit, the charge remains on the record against the subject unit. Deposits and mortgages in the same apartment project that relate to other flats or other undivided-share measures are not narrated as charges on Flat No. 406.",
+  "cautions": [
+    "Document 8520 of 2025 (Deposit of Title Deeds to Canara Bank) matches Flat No. 406 and undivided share 529.20 square feet and is registered on the same day as Document 8511 of 2025; it must not be overlooked.",
+    "The certified copy of Document 4445 of 1994 is not yet on the file. Particulars are from the encumbrance register and chain citation and should be confirmed on the original registered instrument.",
+    "Particulars of Documents 6413 of 2015, 6311 of 2020 and 4681 of 2021 used herein are from register-backed extracts; certified copies should be confirmed.",
+    "Document 6413 of 2015 is a Power of Attorney; the registered power should be produced and confirmed to have been in force on the dates of the subsequent executions.",
+    "Document 1152 of 2022 (Deposit of Title Deeds, Canara Bank, executant சங்கரி, undivided share 508.80 square feet) does not state Flat No. 406 on the extract examined; it is not equated to Document 8520 of 2025 without further schedule identity."
+  ],
+  "requisitions": [
+    "Produce the registered Deposit of Title Deeds Document 8520 of 2025 and either a registered Deed of Receipt / Reconveyance citing 8520/2025 or written confirmation from Canara Bank regarding that deposit on Flat No. 406.",
+    "Obtain the certified copy of Document 4445 of 1994 and place it with the title papers for confirmation of parties, nature and schedule.",
+    "Obtain certified copies of Documents 6413 of 2015, 6311 of 2020 and 4681 of 2021.",
+    "Produce the registered power of attorney / authority underlying Document 6413 of 2015, with proof it was in force on the dates of the subsequent executions.",
+    "Confirm on the certified copy of Document 8511 of 2025 the Flat No. 406, undivided share 529.20 square feet, super built-up area 1,323 square feet, and covered stilt car parking as stated in Schedule B."
+  ],
+  "fetch_commands": [
+    {
+      "schema_version": "llm_missing_deed_fetch_command_v1",
+      "command": "FETCH_MISSING_DEED",
+      "reason": "Cited root of chain; certified copy needed to confirm parties and schedule",
+      "document_id": "4445/1994",
+      "document_number": "4445",
+      "registration_year": "1994",
+      "sro_name_hint": "Trichy Joint 1",
+      "sro_id_hint": null,
+      "book_hint": "1",
+      "cited_by": [
+        "7216/2011"
+      ],
+      "priority": "required",
+      "idempotency_key": "run_20261208_171404_Doc_8511_2025_Trichy_Joint_1:4445/1994",
+      "approval": "human_required"
+    }
+  ],
+  "internal_notes": [
+    "Gold v2 grounded rewrite: narrates unit-matched DOTD 8520/2025 Canara Bank on Flat 406 (missed earlier). No disbursement language.",
+    "1152/2022 Canara named in scrutiny but different UDS 508.8 without flat 406 — caution only, not equated.",
+    "Apartment formation numbers from schedule_remarks_full on 8511/2025 extract."
+  ],
+  "citations_used": [
+    "4445/1994",
+    "7216/2011",
+    "6413/2015",
+    "6311/2020",
+    "4681/2021",
+    "8511/2025",
+    "8520/2025"
+  ]
+}
