@@ -312,9 +312,12 @@ def _schedule_from_extraction(entry: Dict[str, Any], target: Dict[str, Any]) -> 
         car_parking["evidence"] = parking.get("evidence") if isinstance(parking, dict) else None
 
     rp = entry.get("registration_particulars") or {}
+    remarks_full = str(s0.get("schedule_remarks_full") or "")
+    property_type = s0.get("property_type") or target.get("property_class")
     return {
         "document_id": target.get("document_id") or rp.get("document_id"),
         "property_class": target.get("property_class") or s0.get("property_type") or "FLAT_APARTMENT",
+        "property_type": property_type,
         "flat_no": str(flat_no).strip() if flat_no else None,
         "floor": str(floor).strip() if floor else None,
         "block": str(block).strip() if block else None,
@@ -336,6 +339,130 @@ def _schedule_from_extraction(entry: Dict[str, Any], target: Dict[str, Any]) -> 
         },
         "sro_name": target.get("sro_name") or rp.get("sro_name"),
         "extent_kind": target.get("extent_kind") or "UDS",
+        "schedule_remarks_full": remarks_full,
+        "raw_table_properties": s0.get("raw_table_properties") or {},
+    }
+
+
+def _schedule_block_for_llm(sched: Dict[str, Any]) -> Dict[str, Any]:
+    """One schedule row for the LLM — full remarks, property type, deed table fields."""
+    if not isinstance(sched, dict):
+        return {}
+    sur = sched.get("survey_number") if isinstance(sched.get("survey_number"), dict) else {}
+    flat = sched.get("flat_details") if isinstance(sched.get("flat_details"), dict) else {}
+    return {
+        "schedule_id": sched.get("schedule_id"),
+        "property_type": sched.get("property_type"),
+        "village": sched.get("village"),
+        "street": sched.get("street"),
+        "survey_number": sur.get("raw") if sur else sched.get("survey_number"),
+        "survey_number_parsed": sur or None,
+        "extent": sched.get("extent"),
+        "plot_no": sched.get("plot_no"),
+        "flat_no": flat.get("flat_no") or sched.get("flat_no"),
+        "floor_no": flat.get("floor_no") or sched.get("floor_no"),
+        "block_no": flat.get("block_no") or sched.get("block_no") or sched.get("building_block"),
+        "ward_no": sched.get("ward_no") or flat.get("ward_no"),
+        "door_no": sched.get("door_no") or flat.get("door_no"),
+        "apartment_name": sched.get("apartment_name") or flat.get("apartment_name"),
+        "town_survey_no": sched.get("town_survey_no"),
+        "boundaries": sched.get("boundaries"),
+        "raw_table_properties": sched.get("raw_table_properties") or {},
+        "flat_details": flat or None,
+        "schedule_remarks_full": str(sched.get("schedule_remarks_full") or ""),
+        "remarks_facets": sched.get("remarks_facets"),
+    }
+
+
+def _full_table_record_from_entry(
+    doc_id: str,
+    entry: Dict[str, Any],
+    *,
+    source: str,
+) -> Dict[str, Any]:
+    """Full registration-table + schedule base for LLM assessment (main deed and every PR)."""
+    rp = entry.get("registration_particulars") if isinstance(entry.get("registration_particulars"), dict) else {}
+    parties = entry.get("parties") if isinstance(entry.get("parties"), dict) else {}
+    schedules = [s for s in (entry.get("schedules") or []) if isinstance(s, dict)]
+    schedule_blocks = [_schedule_block_for_llm(s) for s in schedules]
+    s0 = schedule_blocks[0] if schedule_blocks else {}
+    property_type = (
+        s0.get("property_type")
+        or (schedules[0].get("property_type") if schedules else None)
+        or rp.get("property_type")
+        or entry.get("property_type")
+    )
+    remarks_parts = [str(b.get("schedule_remarks_full") or "").strip() for b in schedule_blocks if b.get("schedule_remarks_full")]
+    doc_remarks = entry.get("document_remarks") or entry.get("remarks") or rp.get("remarks") or ""
+    if isinstance(doc_remarks, dict):
+        doc_remarks = doc_remarks.get("raw") or doc_remarks.get("full") or json.dumps(doc_remarks, ensure_ascii=False)
+    return {
+        "document_id": doc_id,
+        "source": source,
+        "property_type": property_type,
+        "registration_particulars": {
+            "document_id": rp.get("document_id") or doc_id,
+            "document_number": rp.get("document_number"),
+            "registration_year": rp.get("registration_year"),
+            "sro_name": rp.get("sro_name"),
+            "sro_id": rp.get("sro_id"),
+            "nature": rp.get("nature") or rp.get("nature_of_deed") or entry.get("nature"),
+            "book_type": rp.get("book_type") or rp.get("book_no"),
+            "dates": rp.get("dates") or {
+                "registration_date": rp.get("registration_date"),
+                "execution_date": rp.get("execution_date"),
+            },
+            "consideration": rp.get("consideration") or rp.get("market_value") or entry.get("consideration"),
+        },
+        "parties": {
+            "executants": parties.get("executants") or [],
+            "claimants": parties.get("claimants") or [],
+            "executant_names": _party_names(parties, "executants"),
+            "claimant_names": _party_names(parties, "claimants"),
+        },
+        "schedules": schedule_blocks,
+        "schedule_remarks_full": "\n\n".join(remarks_parts) if remarks_parts else str(doc_remarks or ""),
+        "document_remarks": str(doc_remarks or ""),
+        "pr_lineage": entry.get("pr_lineage") or [],
+        "llm_base": (
+            "Use this full table record (property_type + schedule_remarks_full + schedules) "
+            "as the primary facts for this deed — do not rely on truncated summaries alone."
+        ),
+    }
+
+
+def _full_table_record_from_ec_snapshot(doc_id: str, snap: Dict[str, Any], *, source: str) -> Dict[str, Any]:
+    """When only EC register facts exist — still expose property_type + remarks text if present."""
+    snippets = snap.get("schedule_snippets") or []
+    if not isinstance(snippets, list):
+        snippets = [snippets]
+    remarks = "\n".join(str(s) for s in snippets if s).strip()
+    property_type = snap.get("property_type") or snap.get("property_class")
+    return {
+        "document_id": doc_id,
+        "source": source,
+        "property_type": property_type,
+        "registration_particulars": {
+            "document_id": doc_id,
+            "sro_name": snap.get("sro_name"),
+            "nature": snap.get("nature"),
+            "dates": {"registration_date": snap.get("registration_date")},
+        },
+        "parties": snap.get("parties") or {},
+        "schedules": [{
+            "property_type": property_type,
+            "schedule_remarks_full": remarks,
+            "survey_number": snap.get("survey_number"),
+            "boundaries": snap.get("boundaries"),
+        }] if (remarks or property_type or snap.get("survey_number")) else [],
+        "schedule_remarks_full": remarks,
+        "document_remarks": remarks,
+        "pr_lineage": [],
+        "ec_snapshot": snap,
+        "llm_base": (
+            "Certified PDF not on file — use this EC/register table record; "
+            "obtain certified copy to verify schedule remarks."
+        ),
     }
 
 
@@ -353,12 +480,14 @@ def _dossier_from_pdf(doc_id: str, ext: Dict[str, Any], source_kind: str) -> Dic
             did = _norm_doc_id(pr.get("document_id") or pr.get("formatted") or f"{pr.get('doc_no')}/{pr.get('year')}")
             if did:
                 pr_ids.append(did)
+    full = _full_table_record_from_entry(doc_id, entry, source=src)
     return {
         "document_id": doc_id,
         "nature": raw_nature,
         "counsel_nature": counsel_nature(raw_nature),
         "registration_date": (rp.get("dates") or {}).get("registration_date") or rp.get("registration_date"),
         "sro": rp.get("sro_name"),
+        "property_type": full.get("property_type") or s0.get("property_type"),
         "parties": {
             "executants": _party_names(parties, "executants"),
             "claimants": _party_names(parties, "claimants"),
@@ -369,7 +498,11 @@ def _dossier_from_pdf(doc_id: str, ext: Dict[str, Any], source_kind: str) -> Dic
             "flat_no": (s0.get("flat_details") or {}).get("flat_no") or s0.get("flat_no"),
             "floor": (s0.get("flat_details") or {}).get("floor_no") or s0.get("floor_no"),
             "boundaries": s0.get("boundaries"),
+            "property_type": s0.get("property_type"),
+            "schedule_remarks_full": str(s0.get("schedule_remarks_full") or ""),
         },
+        "full_table_record": full,
+        "schedule_remarks_full": full.get("schedule_remarks_full") or "",
         "pr_citations": pr_ids,
         "source": src,
         "extraction": ext,
@@ -812,14 +945,22 @@ def build_advocate_opinion_input(run_dir: Path) -> Dict[str, Any]:
             # Prefer tree nature when snap is thin
             if tree_by_id.get(cid):
                 raw_n = raw_n or tree_by_id[cid].get("nature") or tree_by_id[cid].get("document_nature")
+            full_ec = _full_table_record_from_ec_snapshot(cid, snap, source=source)
             deed_dossiers.append({
                 "document_id": cid,
                 "nature": raw_n,
                 "counsel_nature": counsel_nature(raw_n),
                 "registration_date": snap.get("registration_date"),
                 "sro": snap.get("sro_name"),
+                "property_type": full_ec.get("property_type"),
                 "parties": snap.get("parties") or {},
-                "schedule_summary": {"snippets": snap.get("schedule_snippets") or []},
+                "schedule_summary": {
+                    "snippets": snap.get("schedule_snippets") or [],
+                    "property_type": full_ec.get("property_type"),
+                    "schedule_remarks_full": full_ec.get("schedule_remarks_full") or "",
+                },
+                "full_table_record": full_ec,
+                "schedule_remarks_full": full_ec.get("schedule_remarks_full") or "",
                 "pr_citations": [],
                 "source": source,
                 "extraction": None,
@@ -906,13 +1047,28 @@ def build_advocate_opinion_input(run_dir: Path) -> Dict[str, Any]:
         if c.get("document_id"):
             known.add(str(c["document_id"]))
 
+    # Main + each PR: expose full table record (property_type + full schedule remarks) as LLM base.
+    dossiers_by_id = {str(d.get("document_id")): d for d in deed_dossiers if d.get("document_id")}
+    main_full = None
+    if tid and tid in dossiers_by_id:
+        main_full = dossiers_by_id[tid].get("full_table_record")
+    if main_full is None and tid and tid in extractions:
+        main_full = _full_table_record_from_entry(tid, _first_entry(extractions[tid][0]), source=extractions[tid][1])
+
+    target_for_llm = dict(target) if isinstance(target, dict) else {}
+    if main_full:
+        target_for_llm["property_type"] = main_full.get("property_type") or target_for_llm.get("property_type")
+        target_for_llm["schedule_remarks_full"] = main_full.get("schedule_remarks_full") or ""
+        target_for_llm["full_table_record"] = main_full
+
     return {
         "pack_version": PACK_VERSION,
         "prompt_version": PROMPT_VERSION,
         "schema_version_expected": SCHEMA_VERSION,
         "run_id": run_dir.name,
         "run_dir": str(run_dir),
-        "target": target,
+        "target": target_for_llm,
+        "main_deed_full_table_record": main_full,
         "property_shape": property_shape,
         "subject_property_schedule": subject_schedule,
         "apartment_formation": apartment_formation,
@@ -941,6 +1097,7 @@ def build_advocate_opinion_input(run_dir: Path) -> Dict[str, Any]:
             "use_only_ec_and_deed_json": True,
             "must_narrate_unit_matched_charges": True,
             "must_use_pr_and_deed_records": True,
+            "must_use_full_table_record_and_schedule_remarks": True,
             "forbid_disbursement_language": True,
             "forbid_no_encumbrance_when_unit_charges": True,
         },
@@ -988,7 +1145,8 @@ def build_advocate_opinion_pack(run_dir: Path) -> Path:
         f"""Advocate Opinion Pack ({PACK_VERSION}) — Preliminary Title Check
 ================================================================
 00_SYSTEM_PROMPT.md — skill-composed (advocate-title-opinion-tn)
-01_INPUT.json — property_shape, schedule, pr_route, dossiers, python_marked_records, unit charges
+01_INPUT.json — main_deed_full_table_record, property_shape, schedule (+ full remarks),
+                pr_route, dossiers (each with full_table_record), python_marked_records, unit charges
 02_OUTPUT_SCHEMA.json — advocate_opinion_v2
 02b_FETCH_COMMAND_SCHEMA.json — FETCH_MISSING_DEED (staff only)
 

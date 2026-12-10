@@ -33,6 +33,7 @@ def _mini_run(tmp_path: Path) -> Path:
                 "claimants": [{"name": "Purchaser B"}],
             },
             "schedules": [{
+                "property_type": "Flats",
                 "survey_number": {"raw": "6/1A"},
                 "extent": {"raw": "529 sqft", "sqft": 529.0},
                 "flat_no": "406",
@@ -45,6 +46,14 @@ def _mini_run(tmp_path: Path) -> Path:
                     "north": "Road", "south": "College", "east": "VOC", "west": "Hall",
                     "raw": "N-Road S-College E-VOC W-Hall",
                 },
+                "raw_table_properties": {
+                    "Property Type": "Flats",
+                    "Flat No.": "406",
+                },
+                "schedule_remarks_full": (
+                    "SCHEDULE A parent land Survey 6/1A. SCHEDULE B Flat No.406 undivided share "
+                    "529 sqft super built up 1323 sqft covered car parking stilt."
+                ),
                 "flat_details": {
                     "is_flat": True,
                     "flat_no": "406",
@@ -237,13 +246,23 @@ def test_pack_schedule_parking_and_ec_dossier(tmp_path: Path):
     assert float(sched.get("uds_sqft")) == 529.0
     assert str(sched.get("super_built_up_sqft")) == "1323"
     assert (sched.get("car_parking") or {}).get("allotted") is True
+    assert sched.get("property_type") == "Flats"
+    assert "SCHEDULE B Flat No.406" in str(sched.get("schedule_remarks_full") or "")
     dossiers = {d["document_id"]: d for d in inp["deed_dossiers"]}
     assert dossiers["300/2020"]["source"] == "PDF"
+    assert dossiers["300/2020"].get("property_type") == "Flats"
+    full = dossiers["300/2020"].get("full_table_record") or {}
+    assert full.get("property_type") == "Flats"
+    assert "SCHEDULE A" in str(full.get("schedule_remarks_full") or "")
+    assert (inp.get("target") or {}).get("full_table_record")
+    assert inp.get("main_deed_full_table_record", {}).get("schedule_remarks_full")
     assert dossiers["100/2000"]["source"] in ("EC_REGISTER", "CITED_ONLY")
     assert dossiers["100/2000"].get("ec_snapshot")
+    assert dossiers["100/2000"].get("full_table_record")
     assert "apartment_formation" in inp
     assert "unit_matched_charges" in inp
     assert inp.get("evidence_rules", {}).get("no_hallucination") is True
+    assert inp.get("evidence_rules", {}).get("must_use_full_table_record_and_schedule_remarks") is True
     pack = build_advocate_opinion_pack(run)
     assert (pack / "02_OUTPUT_SCHEMA.json").is_file()
     schema = json.loads((pack / "02_OUTPUT_SCHEMA.json").read_text(encoding="utf-8"))

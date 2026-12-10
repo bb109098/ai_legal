@@ -17,7 +17,7 @@ This is a **preliminary title check**, not a legal opinion. Presentation may loo
 
 | Layer | Does | Does not |
 |-------|------|----------|
-| Engine C / pack | Classify `property_shape`; supply chain, PR dossiers, Python-marked records, unit-matched charges | Ask the LLM “is this related?” |
+| Engine C / pack | Classify `property_shape`; supply **full table records** (property_type + complete `schedule_remarks_full`) for main + each PR; marked records; unit charges | Ask the LLM “is this related?” or invent schedule text |
 | Skill + LLM | Narrate; map natures to counsel labels (e.g. Power of Attorney); follow PR route from main deed | Invent parties, extents, links, or charges |
 | Validator | Reject invented facts, wrong verdict framing, banned jargon | Call another LLM |
 
