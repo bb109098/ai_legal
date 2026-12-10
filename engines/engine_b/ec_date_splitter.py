@@ -5,7 +5,7 @@ Manages date intervals for TNREGINET Encumbrance Certificate searches.
 When search results exceed the portal limit (typically 100-200 pages) or time out,
 this module recursively halves the date window into contiguous, non-overlapping
 sub-intervals until every chunk succeeds, guaranteeing 100% temporal coverage
-from 1975 to the present date with zero missing days.
+from the configured EC floor (default 01-Jan-1990) to yesterday with zero missing days.
 """
 
 from datetime import datetime, timedelta
@@ -16,8 +16,8 @@ import re
 class ECDateSplitter:
     """Adaptive date interval divider and manager."""
 
-    DATE_FORMAT = "%d-%b-%Y"  # e.g., "01-Jan-1975", "10-Nov-2026"
-    SYSTEM_START_DATE = "01-Jan-1975"  # archival default; prefer system_start_date()
+    DATE_FORMAT = "%d-%b-%Y"  # e.g., "01-Jan-1990", "10-Nov-2026"
+    SYSTEM_START_DATE = "01-Jan-1990"  # product default; prefer system_start_date()
 
     @classmethod
     def system_start_date(cls) -> str:
@@ -55,7 +55,7 @@ class ECDateSplitter:
 
         The encumbrance search cannot end today or in the future: the last
         allowed day is yesterday in Asia/Calcutta. The start cannot be before
-        the configured EC floor (default 01-Jan-1975; override AI_LEGAL_EC_START_DATE).
+        the configured EC floor (default 01-Jan-1990; override AI_LEGAL_EC_START_DATE).
         Returns ``(start, end, note)``. ``note`` is empty when the
         dates were already legal. Raises ``ValueError`` when the range is empty
         after the check, so the caller does not spend a request on it.

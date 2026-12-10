@@ -192,11 +192,14 @@ def rest_cooldown_jitter_s() -> float:
 
 
 # ---------------------------------------------------------------------------
-# EC search start floor (portal windows). Default remains 01-Jan-1975.
-# Pilot: set AI_LEGAL_EC_START_DATE=01-Jan-1990 for EC-from-1990; pre-floor
-# history is expected via PR/citation deeds only (honest coverage disclosure).
+# EC search start floor (portal windows). Product default: 01-Jan-1990.
+# End of every window is capped at yesterday (Asia/Calcutta) at execute time.
+# Pre-floor history is expected via PR/citation deed fetch only (no Delta EC
+# for geography revealed only by a pre-floor PR). Override with
+# AI_LEGAL_EC_START_DATE (not earlier than archival min 01-Jan-1975).
 # ---------------------------------------------------------------------------
-EC_SYSTEM_START_DATE_DEFAULT = "01-Jan-1975"
+EC_SYSTEM_START_DATE_DEFAULT = "01-Jan-1990"
+EC_SYSTEM_START_DATE_ARCHIVAL_MIN = "01-Jan-1975"
 ENV_EC_START_DATE = "AI_LEGAL_EC_START_DATE"
 
 
@@ -205,44 +208,66 @@ def ec_system_start_date() -> str:
     import re
     from datetime import datetime
 
+    archival = datetime.strptime(EC_SYSTEM_START_DATE_ARCHIVAL_MIN, "%d-%b-%Y")
     raw = (os.environ.get(ENV_EC_START_DATE) or "").strip()
     if not raw:
         return EC_SYSTEM_START_DATE_DEFAULT
     for fmt in ("%d-%b-%Y", "%Y-%m-%d", "%d/%m/%Y"):
         try:
             dt = datetime.strptime(raw, fmt)
-            # Never allow a floor earlier than the archival default.
-            floor = datetime.strptime(EC_SYSTEM_START_DATE_DEFAULT, "%d-%b-%Y")
-            if dt < floor:
-                return EC_SYSTEM_START_DATE_DEFAULT
+            if dt < archival:
+                return EC_SYSTEM_START_DATE_ARCHIVAL_MIN
             return dt.strftime("%d-%b-%Y")
         except ValueError:
             continue
     if re.match(r"^\d{4}$", raw):
         try:
             dt = datetime.strptime(f"01-Jan-{raw}", "%d-%b-%Y")
-            floor = datetime.strptime(EC_SYSTEM_START_DATE_DEFAULT, "%d-%b-%Y")
-            if dt < floor:
-                return EC_SYSTEM_START_DATE_DEFAULT
+            if dt < archival:
+                return EC_SYSTEM_START_DATE_ARCHIVAL_MIN
             return dt.strftime("%d-%b-%Y")
         except ValueError:
             pass
     return EC_SYSTEM_START_DATE_DEFAULT
 
 
+def ec_system_start_year() -> int:
+    """Integer year of the effective EC floor (for pre-floor PR / Delta decisions)."""
+    start = ec_system_start_date()
+    try:
+        return int(start.split("-")[-1])
+    except Exception:
+        return 1990
+
+
+def ec_system_end_date(today=None) -> str:
+    """Last day allowed on an EC search: yesterday in Asia/Calcutta (DD-Mon-YYYY)."""
+    from datetime import datetime, timedelta
+
+    if today is None:
+        try:
+            from zoneinfo import ZoneInfo
+
+            today = datetime.now(ZoneInfo("Asia/Calcutta")).date()
+        except Exception:
+            today = datetime.now().date()
+    if isinstance(today, datetime):
+        today = today.date()
+    return (today - timedelta(days=1)).strftime("%d-%b-%Y")
+
+
 def ec_coverage_disclosure(start_date: str | None = None) -> str:
     """Honest coverage sentence for opinions / bundle README."""
     start = start_date or ec_system_start_date()
-    if start == EC_SYSTEM_START_DATE_DEFAULT:
-        return (
-            f"Encumbrance Certificate searches in this run are planned from {start}. "
-            "Earlier history, if any, depends on deed citations and fetched parent deeds."
-        )
-    return (
+    end = ec_system_end_date()
+    base = (
         f"Encumbrance Certificate searches in this run are planned from {start} "
-        f"(AI_LEGAL_EC_START_DATE). History before {start} is not covered by EC windows "
-        "and is expected only via prior-deed / PR citations and fetched parent deeds."
+        f"to {end} (day before generation). History before {start} is not covered "
+        "by EC windows and is expected only via prior-deed / PR citations and fetched parent deeds."
     )
+    if start == EC_SYSTEM_START_DATE_DEFAULT and not (os.environ.get(ENV_EC_START_DATE) or "").strip():
+        return base
+    return base + f" Floor override: {ENV_EC_START_DATE}."
 
 
 # ---------------------------------------------------------------------------

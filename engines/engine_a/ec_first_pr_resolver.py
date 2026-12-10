@@ -18,14 +18,16 @@ silently treating "not in this EC" as proof a cited PR is safe to skip:
      for the final report — never drop silently.
 5. After a successful fetch, decide whether to run Delta EC for any NEW geography
    (old village split, old survey number, etc.):
-   - Within 30 years: always Delta EC when new geography appears.
-   - Immediate / first PR (cited directly by the root deed), even if older than 30 years:
-     still Delta EC when new geography appears.
+   - If the PR registration year is before the EC floor (default 01-Jan-1990): always
+     keep the fetched deed and NEVER run Delta EC (`PR_DEED_KEPT_WITHOUT_DELTA_EC_PRE_FLOOR`).
+   - Within 30 years (and on/after the EC floor): always Delta EC when new geography appears.
+   - Immediate / first PR on/after the floor, even if older than 30 years: still Delta EC
+     when new geography appears.
    - Older than 30 years AND already 3+ title transfers within 30 years AND not the
      immediate PR: keep the fetched PR deed for the chain, but do NOT re-run EC for that
      older geography (`PR_DEED_KEPT_WITHOUT_DELTA_EC`).
-6. Delta EC searches the new village/survey set (main-deed surveys + PR-deed surveys as
-   planned) and may reuse the captcha-verified website count session from Pass-1.
+6. Pass-1 and Delta EC windows are EC floor → yesterday (not 1975 → today). Delta EC may
+   reuse the captcha-verified website count session from Pass-1.
 """
 from __future__ import annotations
 
@@ -74,6 +76,7 @@ except Exception:
 # Legacy alias kept for report/audit compatibility; now means "fetched PR kept, no Delta EC".
 SKIP_30YR_TRANSFER_CUTOFF = "SKIPPED_30YR_TRANSFER_CUTOFF"
 KEEP_PR_DEED_WITHOUT_DELTA_EC = "PR_DEED_KEPT_WITHOUT_DELTA_EC"
+KEEP_PR_DEED_WITHOUT_DELTA_EC_PRE_FLOOR = "PR_DEED_KEPT_WITHOUT_DELTA_EC_PRE_FLOOR"
 # Deprecated as a fetch-skip reason (fetch is always attempted); retained for old fixtures/reports.
 SKIP_LAYOUT_FANOUT_SUBSEQUENT = "SKIPPED_LAYOUT_FANOUT_SUBSEQUENT_SALE"
 SKIP_PRE_1975_HORIZON = "PRE_1975_ANCESTRAL_ROOT"
@@ -252,6 +255,18 @@ def should_skip_30yr_transfer_cutoff(
     }
 
 
+def _ec_floor_year() -> int:
+    try:
+        from ec_constants import ec_system_start_year
+        return int(ec_system_start_year())
+    except Exception:
+        try:
+            from engines.engine_b.ec_constants import ec_system_start_year
+            return int(ec_system_start_year())
+        except Exception:
+            return 1990
+
+
 def should_run_delta_ec_for_fetched_pr(
     pr_year: int,
     chain_entries: Sequence[Dict[str, Any]],
@@ -262,8 +277,26 @@ def should_run_delta_ec_for_fetched_pr(
     window_years: int = DEFAULT_TRANSFER_WINDOW_YEARS,
     max_pr_age_years: int = DEFAULT_PR_MAX_AGE_YEARS,
 ) -> Tuple[bool, Dict[str, Any]]:
-    """Return whether a successfully fetched missing PR should trigger Delta EC on new geography."""
-    skip_delta, info = should_skip_30yr_transfer_cutoff(
+    """Return whether a successfully fetched missing PR should trigger Delta EC on new geography.
+
+    Product rule: a cited PR registered before the EC floor (default 1990) that was missing
+    from the floor→yesterday EC is document-fetched only — never Delta EC for that older
+    geography (even if it is the immediate parent of the root deed).
+    """
+    floor_yr = _ec_floor_year()
+    info: Dict[str, Any] = {
+        "ec_floor_year": floor_yr,
+        "pr_year": int(pr_year),
+        "is_immediate_pr": bool(is_immediate_pr),
+    }
+    if int(pr_year) < floor_yr:
+        info["delta_decision"] = KEEP_PR_DEED_WITHOUT_DELTA_EC_PRE_FLOOR
+        info["reason"] = (
+            f"PR year {pr_year} is before EC floor {floor_yr}; keep fetched deed, skip Delta EC"
+        )
+        return False, info
+
+    skip_delta, cutoff_info = should_skip_30yr_transfer_cutoff(
         pr_year,
         chain_entries,
         reference_year=reference_year,
@@ -271,7 +304,7 @@ def should_run_delta_ec_for_fetched_pr(
         window_years=window_years,
         max_pr_age_years=max_pr_age_years,
     )
-    info = dict(info)
+    info.update(cutoff_info)
     info["is_immediate_pr"] = bool(is_immediate_pr)
     if is_immediate_pr:
         info["delta_decision"] = "RUN_DELTA_IMMEDIATE_PR"

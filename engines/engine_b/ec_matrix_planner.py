@@ -10,9 +10,9 @@ Key Responsibilities:
 2. Determines the jurisdictional timeline and applies safety buffer overlaps (±1 year)
    across SRO bifurcation points.
 3. Classifies search tracks:
-   - Track 1: Primary Plot Survey Wise (1975 to Present).
-   - Track 2: Parent Survey / Pre-Subdivision (1975 to Year of Subdivision).
-   - Track 3: Urban Ward / Block / TSLR (Municipal Era to Present).
+   - Track 1: Primary Plot Survey Wise (EC floor to yesterday).
+   - Track 2: Parent Survey / Pre-Subdivision (EC floor to Year of Subdivision).
+   - Track 3: Urban Ward / Block (optional; OFF by default — T.S. Nos fold into Survey Wise).
    - Track 4: Auxiliary Layout Surveys (Pre-Layout Era).
 4. Emits an execution plan of discrete, prioritized SearchJob objects.
 """
@@ -39,7 +39,7 @@ class SearchTrack:
 class ECMatrixPlanner:
     """Plans and constructs the complete EC search envelope from PR lineage data."""
 
-    SYSTEM_START_DATE = "01-Jan-1975"  # archival default; prefer system_start_date()
+    SYSTEM_START_DATE = "01-Jan-1990"  # product default; prefer system_start_date()
     # Portal constraint: at most 3 VILLAGES per EC search; survey rows per search are unlimited.
     MAX_VILLAGES_PER_QUERY = 3
 
@@ -53,9 +53,26 @@ class ECMatrixPlanner:
                 from engines.engine_b.ec_constants import ec_system_start_date
                 return ec_system_start_date()
             except ImportError:
-                return "01-Jan-1975"
+                return "01-Jan-1990"
         except Exception:
-            return "01-Jan-1975"
+            return "01-Jan-1990"
+
+    @classmethod
+    def system_end_date(cls) -> str:
+        """Yesterday (Asia/Calcutta) — last day allowed on an EC search."""
+        try:
+            from ec_constants import ec_system_end_date
+            return ec_system_end_date()
+        except ImportError:
+            try:
+                from engines.engine_b.ec_constants import ec_system_end_date
+                return ec_system_end_date()
+            except ImportError:
+                from datetime import timedelta
+                return (datetime.now().date() - timedelta(days=1)).strftime("%d-%b-%Y")
+        except Exception:
+            from datetime import timedelta
+            return (datetime.now().date() - timedelta(days=1)).strftime("%d-%b-%Y")
 
     @staticmethod
     def survey_snippet(raw_text: str, survey: str, subdivision: str = "", radius: int = 48) -> str:
@@ -406,7 +423,8 @@ class ECMatrixPlanner:
                 return out
         if sros_by_era:
             return max(sros_by_era, key=lambda s: (s.get("last_seen_year") or 0, s.get("first_seen_year") or 0))
-        return {"sro_name": "", "first_seen_year": 1975, "last_seen_year": 1975}
+        floor_yr = int(cls.system_start_date().split("-")[-1] or 1990)
+        return {"sro_name": "", "first_seen_year": floor_yr, "last_seen_year": floor_yr}
 
     @classmethod
     def flag_portal_only_candidates(cls, plan: Dict[str, Any], candidates: List[Dict[str, Any]]) -> None:
@@ -808,6 +826,7 @@ class ECMatrixPlanner:
         """
         current_year = datetime.now().year
         current_date_str = datetime.now().strftime("%d-%b-%Y")
+        search_end_date_str = cls.system_end_date()  # yesterday — portal EC end cap
 
         # 1. Harvest & sort timeline
         timeline = []
@@ -1219,7 +1238,8 @@ class ECMatrixPlanner:
             })
             # Keep a placeholder so TSLR / survey jobs can still be planned; execution
             # is blocked by UNKNOWN_SEARCH_SRO and the orchestrator will not resolve ''.
-            search_sro_list = [{"sro_name": "", "first_seen_year": 1975, "last_seen_year": current_year}]
+            floor_yr = int(cls.system_start_date().split("-")[-1] or 1990)
+            search_sro_list = [{"sro_name": "", "first_seen_year": floor_yr, "last_seen_year": current_year}]
         predecessor_sros_not_searched = [
             s for s in sros_by_era
             if s.get("sro_name") and s.get("sro_name") != (search_sro_info or {}).get("sro_name")
@@ -1252,21 +1272,53 @@ class ECMatrixPlanner:
                         "survey_no": ts_no,
                         "subdivision_no": ts_sub,
                         "date_start": cls.system_start_date(),
-                        "date_end": current_date_str,
+                        "date_end": search_end_date_str,
                         "ts_source": t_entry.get("ts_source", ""),
                         "ward_source": t_entry.get("ward_source", ""),
-                        "rationale": f"Municipal Corporation Town Survey (TSLR) search across Ward {ward}, Block {block}, T.S. {ts_no} ({cls.system_start_date()} to {current_date_str})."
+                        "rationale": f"Municipal Corporation Town Survey (TSLR) search across Ward {ward}, Block {block}, T.S. {ts_no} ({cls.system_start_date()} to {search_end_date_str})."
                     })
                     job_seq += 1
         elif tslr_entries:
+            # Product default: no Ward/Block Wise EC. Fold Town Survey (T.S.) numbers into
+            # the same village Survey Wise harvest so they ride MASTER / COUNT_FIRST_UNION.
+            folded = 0
+            for t_entry in tslr_entries:
+                ts_no = str(t_entry.get("survey_or_ts") or "").strip()
+                ts_sub = str(t_entry.get("subdiv") or "").strip()
+                if not ts_no:
+                    continue
+                if ts_sub:
+                    pair = (ts_no, ts_sub)
+                    if pair not in primary_surveys and pair not in parent_surveys:
+                        primary_surveys.add(pair)
+                        folded += 1
+                        cls.note_survey_source(
+                            survey_sources, ts_no, ts_sub,
+                            document_id="", document_role="tslr_folded",
+                            source_field="tslr.survey_or_ts",
+                            raw_text=f"T.S. {ts_no}/{ts_sub}",
+                        )
+                else:
+                    bare = (ts_no, "")
+                    if bare not in bare_surveys:
+                        bare_surveys.add(bare)
+                        folded += 1
+                        cls.note_survey_source(
+                            survey_sources, ts_no, "",
+                            document_id="", document_role="tslr_folded",
+                            source_field="tslr.survey_or_ts",
+                            raw_text=f"T.S. {ts_no}",
+                        )
             plan_blockers.append({
                 "type": "WARD_BLOCK_EC_DISABLED",
                 "reason": (
-                    "Ward/Block (TSLR) EC search is disabled. TSLR ward/block/TS cues were harvested "
-                    "but no WARD_BLOCK_WISE jobs were planned. Coverage uses survey-wise searches only. "
-                    "Set AI_LEGAL_ENABLE_WARD_BLOCK_EC=1 to re-enable."
+                    "Ward/Block (TSLR) EC search is disabled. Town Survey (T.S.) numbers were "
+                    "folded into the same-village Survey Wise search "
+                    f"({folded} T.S. row(s) added). Set AI_LEGAL_ENABLE_WARD_BLOCK_EC=1 to "
+                    "re-enable separate WARD_BLOCK_WISE jobs."
                 ),
                 "tslr_entries_count": len(tslr_entries),
+                "ts_folded_into_survey_wise": folded,
             })
 
         # --- MASTER TRACK 0: COMPREHENSIVE MULTI-VILLAGE SRO BATCH ---
@@ -1278,7 +1330,7 @@ class ECMatrixPlanner:
         for sro_info in search_sro_list:
             sro_name = sro_info["sro_name"]
             
-            # Primary Plot Parcels (1975 to Present)
+            # Primary Plot Parcels (EC floor to yesterday)
             if primary_clean_surveys:
                 search_jobs.append({
                     "job_id": f"JOB_{job_seq:02d}_MASTER_SRO_PRIMARY_{sro_name.replace(' ', '_')}",
@@ -1288,9 +1340,9 @@ class ECMatrixPlanner:
                     "deed_villages": list(villages),
                     "surveys": primary_clean_surveys,
                     "date_start": cls.system_start_date(),
-                    "date_end": current_date_str,
+                    "date_end": search_end_date_str,
                     "search_mode": "SURVEY_WISE",
-                    "rationale": f"Comprehensive multi-village primary plot survey search in {sro_name} ({cls.system_start_date()} to {current_date_str})."
+                    "rationale": f"Comprehensive multi-village primary plot survey search in {sro_name} ({cls.system_start_date()} to {search_end_date_str})."
                 })
                 job_seq += 1
 
@@ -1313,7 +1365,7 @@ class ECMatrixPlanner:
                 })
                 job_seq += 1
 
-        # --- TRACK 1: PRIMARY PLOT SURVEY (1975 to Present) ---
+        # --- TRACK 1: PRIMARY PLOT SURVEY (EC floor to yesterday) ---
         for s_no, sub_no in sorted(primary_surveys):
             if not sub_no:
                 continue
@@ -1410,11 +1462,11 @@ class ECMatrixPlanner:
                     "survey_no": ts_no,
                     "subdivision_no": ts_sub,
                     "date_start": ts_start_date,
-                    "date_end": current_date_str,
+                    "date_end": search_end_date_str,
                     "era": t_entry.get("era", "CURRENT"),
                     "ts_source": t_entry.get("ts_source", ""),
                     "ward_source": t_entry.get("ward_source", ""),
-                    "rationale": f"Municipal Corporation Town Survey (TSLR) search across Ward {ward}, Block {block}, T.S. {ts_no}/{ts_sub} ({ts_start_date} to {current_date_str})."
+                    "rationale": f"Municipal Corporation Town Survey (TSLR) search across Ward {ward}, Block {block}, T.S. {ts_no}/{ts_sub} ({ts_start_date} to {search_end_date_str})."
                 })
                 job_seq += 1
 
@@ -1443,7 +1495,7 @@ class ECMatrixPlanner:
 
         # --- COUNT-FIRST UNION QUERIES (one combined EC search per SRO) ---
         # ALL survey / subdivision numbers (root + every PR deed + layout + bare surveys) and ALL
-        # villages go into ONE query per SRO, 01-Jan-1975 to today. The orchestrator counts it first
+        # villages go into ONE query per SRO, EC floor to yesterday. The orchestrator counts it first
         # and halves the period only while the count exceeds the record threshold. Villages are
         # grouped 3 per query later (after portal village matching).
         # Search rows are ONLY survey/subdivision pairs that appear verbatim on a
@@ -1468,7 +1520,7 @@ class ECMatrixPlanner:
                     sro_info["sro_id"] = uq_sro_id
                 rationale = (
                     f"Count-first combined search: every verbatim deed survey and village "
-                    f"in the current SRO {sro_name or '(unspecified)'}, {cls.system_start_date()} to {current_date_str}. "
+                    f"in the current SRO {sro_name or '(unspecified)'}, {cls.system_start_date()} to {search_end_date_str}. "
                     f"Predecessor offices are not searched separately; the portal includes linked old SROs. "
                     f"Hierarchy expansion is not applied to search rows."
                 )
@@ -1484,7 +1536,7 @@ class ECMatrixPlanner:
                     "surveys": [[a, b] for a, b in union_pairs],
                     "survey_meta": survey_meta,
                     "date_start": cls.system_start_date(),
-                    "date_end": current_date_str,
+                    "date_end": search_end_date_str,
                     "search_mode": "SURVEY_WISE",
                     "rationale": rationale,
                 }

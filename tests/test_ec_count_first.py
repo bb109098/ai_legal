@@ -26,6 +26,9 @@ def _reset_daily_limit(monkeypatch):
     monkeypatch.setattr(EngineACore, "DAILY_LIMIT_HIT", False)
     monkeypatch.setattr(portal_mod.time, "sleep", lambda s: None)
     monkeypatch.setattr(orch_mod.time, "sleep", lambda s: None)
+    # These scenarios pin FakePortal windows to the archival 1975 span; product
+    # default floor is 1990 (see test_ec_floor_1990_and_ts_fold.py).
+    monkeypatch.setenv("AI_LEGAL_EC_START_DATE", "01-Jan-1975")
 
 
 # ------------------------------------------------------------------ fake portal model
@@ -353,7 +356,7 @@ def test_bare_survey_kept_in_union_query():
     assert plan["harvested_envelope"]["bare_surveys"] == ["173"]
 
 
-def test_bare_parser_never_takes_town_survey_or_pair_parts():
+def test_bare_parser_and_ts_fold_into_survey_wise():
     P = ECMatrixPlanner.parse_bare_survey_numbers
     assert P("173") == ["173"]
     assert P("45, 46/2") == ["45"]
@@ -361,7 +364,11 @@ def test_bare_parser_never_takes_town_survey_or_pair_parts():
     assert P("2520 sq ft") == []
     plan = ECMatrixPlanner.plan_from_deeds([_deed("8396/2022", "Trichy Joint 1", [_sched(
         "WARD -AJ (Piratiyur East)", "19,71/2,94/1,95/1", "புதிய வார்டு ஏஜே, புதிய பிளாக் 2, புதிய டி.எஸ்.நெ.19 ஆகும்")])])
-    assert ("19", "") not in {tuple(p) for p in plan["union_queries"][0]["surveys"]}
+    surveys = {tuple(p) for p in plan["union_queries"][0]["surveys"]}
+    assert ("71", "2") in surveys and ("94", "1") in surveys and ("95", "1") in surveys
+    # Ward/Block off: T.S. No. 19 is folded into the same Survey Wise union (product rule).
+    assert ("19", "") in surveys
+    assert not any(j.get("search_mode") == "WARD_BLOCK_WISE" for j in plan.get("search_jobs") or [])
 
 
 # ------------------------------------------------------------------ 9. coverage policy (C)

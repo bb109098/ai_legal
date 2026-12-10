@@ -72,17 +72,20 @@ def _mini_run(tmp_path: Path) -> Path:
 
 def test_ec_system_start_date_default_and_override(monkeypatch):
     monkeypatch.delenv("AI_LEGAL_EC_START_DATE", raising=False)
-    assert ec_system_start_date() == "01-Jan-1975"
-    monkeypatch.setenv("AI_LEGAL_EC_START_DATE", "01-Jan-1990")
     assert ec_system_start_date() == "01-Jan-1990"
+    monkeypatch.setenv("AI_LEGAL_EC_START_DATE", "01-Jan-2000")
+    assert ec_system_start_date() == "01-Jan-2000"
     monkeypatch.setenv("AI_LEGAL_EC_START_DATE", "1990")
     assert ec_system_start_date() == "01-Jan-1990"
+    # Archival min still reachable via env (emergency / legacy compare)
+    monkeypatch.setenv("AI_LEGAL_EC_START_DATE", "01-Jan-1975")
+    assert ec_system_start_date() == "01-Jan-1975"
     disc = ec_coverage_disclosure("01-Jan-1990")
     assert "1990" in disc and "PR" in disc
 
 
-def test_date_splitter_uses_env_floor(monkeypatch):
-    monkeypatch.setenv("AI_LEGAL_EC_START_DATE", "01-Jan-1990")
+def test_date_splitter_uses_product_floor(monkeypatch):
+    monkeypatch.delenv("AI_LEGAL_EC_START_DATE", raising=False)
     start, end, note = ECDateSplitter.clamp_search_period("01-Jan-1975", "31-Dec-2000")
     assert start == "01-Jan-1990"
     assert "1990" in note

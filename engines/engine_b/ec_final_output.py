@@ -205,17 +205,20 @@ def _span_from_pdfs(paths: List[str], plan: Optional[Dict[str, Any]]) -> Tuple[s
     if starts and ends:
         return _fmt(min(starts)), _fmt(max(ends))
     try:
-        from ec_constants import ec_system_start_date as _ec_start
-        floor = _ec_start()
+        from ec_constants import ec_system_start_date as _ec_start, ec_system_end_date as _ec_end
+        return _ec_start(), _ec_end()
     except ImportError:
         try:
-            from engines.engine_b.ec_constants import ec_system_start_date as _ec_start
-            floor = _ec_start()
+            from engines.engine_b.ec_constants import (
+                ec_system_start_date as _ec_start,
+                ec_system_end_date as _ec_end,
+            )
+            return _ec_start(), _ec_end()
         except ImportError:
-            floor = "01-Jan-1975"
+            floor = "01-Jan-1990"
     except Exception:
-        floor = "01-Jan-1975"
-    return floor, datetime.now().strftime("%d-%b-%Y")
+        floor = "01-Jan-1990"
+    return floor, (datetime.now() - timedelta(days=1)).strftime("%d-%b-%Y")
 
 
 def _find_deeds(run_dir: str) -> List[Dict[str, str]]:
