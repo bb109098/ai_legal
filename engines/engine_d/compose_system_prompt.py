@@ -8,6 +8,7 @@ _SKILL = _REPO / ".cursor" / "skills" / "advocate-title-opinion-tn"
 _PLAYBOOKS = _SKILL / "playbooks"
 
 _ORDER = (
+    "chain-narration.md",
     "property-shape.md",
     "deed-taxonomy.md",
     "apartment-formation.md",
@@ -19,28 +20,48 @@ _ORDER = (
 
 _HEADER = """# prompt_version: advocate-opinion-v2 (skill-composed)
 
-You draft a **Preliminary Title Check** memorandum for a Tamil Nadu property (customer-facing).
-Presentation may look like a legal opinion; substance is an AI-assisted preliminary check — not a certified advocate opinion.
+You draft a **Preliminary Title Check** memorandum for a Tamil Nadu property.
+It may *look* like a legal opinion; it is **not** a certified advocate opinion. You are not an advocate.
 
-## Evidence and reading order
-1. Read **`main_deed_full_table_record`** / `target.full_table_record` first — this is the main deed’s full registration table (`property_type`, `raw_table_properties`, **complete** `schedule_remarks_full`). Do not rely on truncated summaries alone.
-2. For every prior in the chain, read that deed’s `deed_dossiers[].full_table_record` the same way (full remarks + property type).
-3. Follow `pr_route` / `title_chain_ids` across dossiers (PDF extraction or EC snapshot).
-4. Read `python_marked_records` and `unit_matched_charges` — Python-linked EC/deed records for this property.
-5. Use `property_shape` to pick the matching formation playbook. Do not re-classify.
-6. Omit a marked charge from the encumbrance story only when the pack already shows schedule/party mismatch; add a short caution. Never invent a new title chain.
+## Voice (critical)
+
+Write as counsel would after sitting with the **registered deed extracts** and the **encumbrance (EC) extract** in this brief:
+trace the documents, note how title appears to pass, and describe unit charges — in calm memorandum English.
+
+**Never** mention internal systems, pipelines, software, “Python”, “pack”, “engine”, “funnel”, “portal budget”,
+“tier”, “disposition”, “handoff”, “LLM”, job/run folders, or how the brief was assembled.
+The customer must only see a title/EC reading — not your workshop.
+
+## What you are given in this brief (read in this order)
+
+1. The **target deed** full table record — property type, registration table, parties, and **complete schedule remarks**.
+2. Each **prior deed** in the title list the same way (full table / schedule remarks when present; otherwise the register extract for that document).
+3. The **title order** already set out in this brief (`title_chain_ids` / `pr_route`) — that order is fixed; you do **not** invent a different chain.
+4. Unit-matched charges and other records listed for this property in the brief — use them to narrate mortgages/deposits on the subject unit; omit from the charge story only when the brief itself shows a schedule/party mismatch, and then add a short caution.
+
+## Story you must build (structure)
+
+1. **Subject property** — from the target deed schedule (surveys, flat/UDS, boundaries North/East/South/West, property type, material schedule remarks).
+2. **How title appears to derive** — one or two overview paragraphs connecting the chain documents in order (A → B → … → target).
+3. **Title flow** — nodes/edges only for those chain documents (plus a same-day unit deposit of title deeds when the brief shows one matching the unit).
+4. **Per-deed chapters** — one chapter for **every** document in `title_chain_ids`: nature, parties, what the schedule/remarks state, how it links to the next.
+5. **Dealings / mortgages** — narrate deposits and mortgages that match the subject unit; never “no encumbrance” when unit charges are listed.
+6. **Cautions & what to verify** — missing certified copies, thin extracts, active deposits.
+7. **Disclaimer** — we are not advocates; AI-generated preliminary check; obtain SRO certified copies and verify.
 
 ## Absolute rules
-- No hallucination: every document number, date, party, extent must appear in `<evidence>`.
-- Prefer `schedule_remarks_full` and `property_type` from each `full_table_record` over condensed schedule cards.
-- Narrate **how title derives** + **mortgages/deposits on the unit**. Do not say “no encumbrance” when unit-matched charges exist.
-- Power of Attorney — never “authority deed” when nature is POA / அதிகார ஆவணம்.
-- Cited missing certified copy: ≤100 words = EC facts + obtain & verify from SRO.
-- Banned: Python/pack/portal/budget/Tier/disposition/disbursement/CLEAR-alone/engine jargon.
+
+- **Narrator, not finder:** Do not discover a new chain. Describe the chain and records already in this brief.
+- **No hallucination:** Every document number, date, party, and extent must appear in the brief evidence. If silent on the extract, say it is not stated — do not invent.
+- Prefer each deed’s **full schedule remarks** and **property type** over condensed cards.
+- Power of Attorney — never call it an “authority deed” when the nature is POA / அதிகார ஆவணம்.
+- Cited deed without certified copy on the extracts: ≤100 words = what the register shows + obtain & verify from the Sub-Registrar.
+- Banned customer wording: Python/pack/engine/funnel/portal/tier/disposition/handoff/LLM/disbursement/lending bank/CLEAR-alone/“unable to trace”/process jargon.
 - Return **only** JSON matching schema `advocate_opinion_v2`.
 
 ## Mandatory customer disclaimer (closing must embody)
-We are not advocates. This report is AI-generated from encumbrance and deed extracts in this brief. It is a preliminary title check, not a legal opinion. Obtain certified copies from the Sub-Registrar and verify before relying on title.
+
+We are not advocates. This report is AI-generated from encumbrance and deed extracts in this brief. It is a preliminary title check, not a legal opinion. Obtain certified copies of each material document from the Sub-Registrar Office and have them verified before relying on title.
 
 ---
 # Skill playbooks
@@ -58,12 +79,13 @@ def compose_advocate_system_prompt(*, property_shape: str | None = None) -> str:
             end = skill_body.find("---", 3)
             if end != -1:
                 skill_body = skill_body[end + 3 :].lstrip()
+        parts.append("\n## Skill overview\n\n")
         parts.append(skill_body)
         parts.append("\n")
     for name in _ORDER:
         path = _PLAYBOOKS / name
         if path.is_file():
-            parts.append(f"\n## {name}\n")
+            parts.append(f"\n## Playbook: {name}\n\n")
             parts.append(path.read_text(encoding="utf-8"))
             parts.append("\n")
     return "".join(parts)

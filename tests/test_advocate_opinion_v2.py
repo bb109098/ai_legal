@@ -294,3 +294,24 @@ def test_v2_validate_render_and_reject_process(tmp_path: Path):
     ]
     _, bad_errs = validate_advocate_opinion(bad, pack_input=pack_input)
     assert bad_errs, "expected process-token / unable-to-trace rejection"
+
+    leak = dict(opinion)
+    leak["opinion_paragraphs"] = [
+        "On reading the extracts in this brief, title appears to pass under Document 100 of 2000 into Document 300 of 2020 as shown on the register.",
+        "The python-marked handoff candidates and elimination funnel show Engine C tier 1 disposition for this pack.",
+    ]
+    _, leak_errs = validate_advocate_opinion(leak, pack_input=pack_input)
+    assert any("process/engine" in e for e in leak_errs), leak_errs
+
+
+def test_composed_prompt_is_advocate_trace_voice():
+    from engines.engine_d.compose_system_prompt import compose_advocate_system_prompt
+
+    text = compose_advocate_system_prompt(property_shape="apartment_uds")
+    assert "Narrator, not finder" in text or "narrator, not finder" in text.lower()
+    assert "Never** mention internal systems" in text or "Never mention internal systems" in text
+    assert "chain-narration.md" in text or "advocate-trace" in text.lower() or "On a reading of Document" in text
+    assert "schedule_remarks_full" in text or "schedule remarks" in text.lower()
+    # Prompt may name internal fields for the model, but customer voice section must ban exposing them
+    assert "Python" in text  # banned-word instruction to the model
+    assert "preliminary title check" in text.lower()

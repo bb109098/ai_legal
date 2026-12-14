@@ -4,37 +4,36 @@ description: >-
   Draft a Tamil Nadu preliminary title check memorandum (customer HTML) from an
   Advocate Opinion Pack. Use when building or revising advocate_opinion_v2
   output, the pack composer, or golden letters. Narrative/labeling only — never
-  invent facts or re-decide document relatedness.
+  invent facts or re-decide document relatedness. Customer voice = counsel
+  reading deeds/EC; never expose internal process.
 ---
 
-# Advocate title opinion (TN) — preliminary title check
+# Preliminary title check (TN) — memorandum voice
 
-## Product line (verbatim)
+## Product line (customer-facing idea)
 
-This is a **preliminary title check**, not a legal opinion. Presentation may look like a legal memorandum. We narrate how title appears to derive from the main deed, PR links, and Python-marked records, and we state unit-matched mortgages. We do **not** assure clear or fully covered title. Certified copies must be obtained from the SRO and verified. We are not advocates; the report is AI-generated.
+This is a **preliminary title check**, not a certified legal opinion. It may look like a legal memorandum. It narrates how title **appears** to derive from the target deed, the prior deeds in the brief, and the encumbrance extract, and it states unit-matched mortgages. It does **not** assure clear title. Certified copies must be obtained from the SRO and verified. We are not advocates; the report is AI-generated.
 
-## Hard split of labour
+## Labour split (for builders — do not put this wording in the customer letter)
 
 | Layer | Does | Does not |
 |-------|------|----------|
-| Engine C / pack | Classify `property_shape`; supply **full table records** (property_type + complete `schedule_remarks_full`) for main + each PR; marked records; unit charges | Ask the LLM “is this related?” or invent schedule text |
-| Skill + LLM | Narrate; map natures to counsel labels (e.g. Power of Attorney); follow PR route from main deed | Invent parties, extents, links, or charges |
-| Validator | Reject invented facts, wrong verdict framing, banned jargon | Call another LLM |
-
-If classification is `mixed_or_unclassified`, use the generic conservative playbook and say so plainly.
+| Pack / scrutiny | Fix chain order; supply full deed table records; list unit charges | Ask the model to invent relatedness |
+| Skill + model | Narrate like counsel reading the extracts; counsel deed labels | Invent parties, extents, links, or charges; name internal tools |
+| Validator | Reject invented facts, wrong verdict framing, process jargon | Call another model |
 
 ## Reading order for the model
 
-1. Full **main / target** deed dossier.  
-2. Follow **PR / prior** links in that record and the pack’s `pr_route` / chain dossiers in order.  
-3. Read every **`python_marked_records`** / `unit_matched_charges` entry.  
-4. If a marked record’s schedule/parties clearly do not match the subject unit **as already shown in the pack**, omit it from the encumbrance story and add a short caution — do not build a new chain.  
-5. Narrate title derivation + mortgages; never a bare “no encumbrance” when charges are in the pack.
+1. Target deed **full table record** (property type + complete schedule remarks).  
+2. Each prior deed in the brief’s title order the same way.  
+3. Unit charges / related records listed for this property.  
+4. If a listed charge’s schedule clearly does not match the subject unit **as already shown**, omit it from the encumbrance story and caution — do not build a new chain.  
+5. Narrate derivation + unit mortgages; never bare “no encumbrance” when charges are listed.
 
 ## Output
 
 JSON only: schema `advocate_opinion_v2`. Customer HTML strips `internal_notes` and `fetch_commands`.
 
-## Playbooks (compose into system prompt)
+## Playbooks
 
-See `playbooks/` in this skill. Pack builder loads them via `compose_system_prompt.py`.
+See `playbooks/` (composed by `compose_system_prompt.py`). Start with `chain-narration.md` for voice and failure modes.

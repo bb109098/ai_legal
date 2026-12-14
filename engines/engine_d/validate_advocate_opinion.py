@@ -15,10 +15,13 @@ _BOTTOM = {
 _ENGINE_NOISE = re.compile(
     r"\b(TIER\s*[12]|DISPOSITION|WARD_BLOCK|PORTAL_DAILY_LIMIT|EC_SERIAL|"
     r"documents_removed|disagreements_with_python|EC_LEDGER_RESOLVED|"
-    r"python scrutiny|portal budget|daily limit|unable to trace|not on disk|"
+    r"python(?:[\s\-]?marked)?|python scrutiny|the pack\b|this pack\b|advocate pack|"
+    r"portal budget|daily limit|unable to trace|not on disk|"
     r"not on the pack|automated coverage|run_dir|job id|engine [abcd]|"
+    r"elimination funnel|llm handoff|handoff candidates|count[\s\-]?first|"
+    r"delta ec|pass[\s\-]?1|webapp|internal_hints|property_shape|"
     r"disbursement|lending bank|fit for disbursement|credit sanction)\b"
-    r"|pack facts|/run_|webapp_data",
+    r"|pack facts|/run_|webapp_data|\bLLM\b|\bAI pipeline\b|\bsystem marked\b",
     re.I,
 )
 _UNABLE = re.compile(r"unable to trace|cannot trace|could not be traced|not on disk", re.I)
@@ -123,6 +126,13 @@ def _validate_v2(
         errors.append("title_flow.nodes required")
     if not isinstance(flow, dict) or not isinstance(flow.get("edges"), list):
         errors.append("title_flow.edges required")
+    if isinstance(flow, dict):
+        for i, n in enumerate(flow.get("nodes") or []):
+            if isinstance(n, dict):
+                _scan_noise(f"title_flow.nodes[{i}].label", str(n.get("label") or ""), errors)
+        for i, e in enumerate(flow.get("edges") or []):
+            if isinstance(e, dict):
+                _scan_noise(f"title_flow.edges[{i}].label", str(e.get("label") or ""), errors)
 
     chapters = obj.get("deed_chapters")
     if not isinstance(chapters, list) or not chapters:

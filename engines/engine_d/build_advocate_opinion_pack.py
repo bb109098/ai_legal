@@ -1088,9 +1088,12 @@ def build_advocate_opinion_input(run_dir: Path) -> Dict[str, Any]:
             "ai_generated": True,
             "not_advocates": True,
             "customer_promise": (
-                "Narrate how title appears to derive from main deed, PR links, and Python-marked "
-                "records; state unit mortgages; tell where to obtain certified copies — do not assure clear title."
+                "On a reading of the target deed, the prior deeds in this brief, and the "
+                "encumbrance extract, narrate how title appears to derive and state unit "
+                "mortgages/deposits; tell where to obtain certified copies — do not assure clear title. "
+                "Never mention internal systems or how this brief was assembled."
             ),
+            "voice": "advocate_trace_ec_and_deeds",
         },
         "evidence_rules": {
             "no_hallucination": True,
