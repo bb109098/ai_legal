@@ -216,7 +216,7 @@ def _render_v2(opinion: Dict[str, Any], *, ref_no: str, generated: str, doc_line
 <main>
   <div class="letterhead">
     <div class="firm">Preliminary Title Check</div>
-    <div class="doc-type">Memorandum of Title (AI-assisted)</div>
+    <div class="doc-type">Memorandum of Title</div>
   </div>
   <h1>{heading}</h1>
   <div class="meta">Reference: {_esc(ref_no or 'PTSR')}<br/>Date: {_esc(generated)}{('<br/>' + _esc(doc_line)) if doc_line else ''}</div>

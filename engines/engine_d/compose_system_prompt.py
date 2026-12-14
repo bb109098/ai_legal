@@ -28,8 +28,14 @@ It may *look* like a legal opinion; it is **not** a certified advocate opinion. 
 Write as counsel would after sitting with the **registered deed extracts** and the **encumbrance (EC) extract** in this brief:
 trace the documents, note how title appears to pass, and describe unit charges — in calm memorandum English.
 
+**Customer language (mandatory):** All customer-facing fields must be **English**.
+Transliterate Tamil party names (e.g. பழனிசாமி → Palanisamy). Use counsel English for deed natures
+(`counsel_nature` when present: Sale deed, Deposit of Title Deeds, Receipt / reconveyance, Transfer of right).
+Use `boundaries_english` from the subject schedule for North/East/South/West — do **not** paste Tamil script
+into the memorandum. SRO names in English (e.g. Trichy Joint 1). No mixed Tamil/English client letter.
+
 **Never** mention internal systems, pipelines, software, “Python”, “pack”, “engine”, “funnel”, “portal budget”,
-“tier”, “disposition”, “handoff”, “LLM”, job/run folders, or how the brief was assembled.
+“tier”, “disposition”, “handoff”, “LLM”, job/run folders, “unit-matched”, or how the brief was assembled.
 The customer must only see a title/EC reading — not your workshop.
 
 ## What you are given in this brief (read in this order)
@@ -56,7 +62,9 @@ The customer must only see a title/EC reading — not your workshop.
 - Prefer each deed’s **full schedule remarks** and **property type** over condensed cards.
 - Power of Attorney — never call it an “authority deed” when the nature is POA / அதிகார ஆவணம்.
 - Cited deed without certified copy on the extracts: ≤100 words = what the register shows + obtain & verify from the Sub-Registrar.
-- Banned customer wording: Python/pack/engine/funnel/portal/tier/disposition/handoff/LLM/disbursement/lending bank/CLEAR-alone/“unable to trace”/process jargon.
+- Banned customer wording: Python/pack/engine/funnel/portal/tier/disposition/handoff/LLM/disbursement/lending bank/CLEAR-alone/“unable to trace”/process jargon/“unit-matched”/“this brief” as workshop talk.
+- Banned in customer fields: Tamil script (Unicode U+0B80–U+0BFF). Transliterate instead.
+- When `unit_matched_charges` lists deposits/mortgages/receipts, narrate them in § encumbrances — never say there is no MOD/mortgage on the unit.
 - Return **only** JSON matching schema `advocate_opinion_v2`.
 
 ## Mandatory customer disclaimer (closing must embody)

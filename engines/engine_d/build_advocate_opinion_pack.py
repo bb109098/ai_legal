@@ -36,40 +36,106 @@ def counsel_nature(raw: Any) -> str:
         return "Rectification deed"
     if "construct" in low or "கட்டுமான" in s:
         return "Construction agreement"
-    if "deposit" in low and "title" in low:
+    # Deposit of title deeds / MOD (incl. common OCR broken Tamil forms)
+    if (
+        ("deposit" in low and "title" in low)
+        or "வைப்பு" in s
+        or "ைவப்பு" in s
+        or "ஒப்படை" in s
+        or "ஒப்பைட" in s
+        or "dotd" in low
+        or "mod " in low
+        or low.startswith("mod")
+    ):
         return "Deposit of Title Deeds"
-    if "receipt" in low or "reconvey" in low or "ரசீது" in s:
+    if "receipt" in low or "reconvey" in low or "ரசீது" in s or "இரசீது" in s:
         return "Receipt / reconveyance"
     if "mortgage" in low or "அடமான" in s:
         return "Mortgage / deposit of title deeds"
-    if "sale" in low or "விற்பனை" in s:
+    if "உரிமை மாற்றம்" in s or "மாற்றம்" in s:
+        return "Transfer of right"
+    if "sale" in low or "விற்பனை" in s or "விற்பைன" in s:
         return "Sale deed"
     if "conveyance" in low:
         return "Conveyance"
+    # Never leave raw Tamil nature on counsel-facing pack fields
+    if re.search(r"[\u0B80-\u0BFF]", s):
+        return "Registered instrument (nature as on extract; obtain certified copy)"
     return s
+
+
+def _is_charge_nature(nature: str, nature_category: Any = None) -> bool:
+    """True when EC nature looks like mortgage / MOD / receipt / discharge."""
+    s = str(nature or "")
+    nat_u = s.upper()
+    if nature_category in ("MORTGAGE", "MORTGAGE_DISCHARGE"):
+        return True
+    markers = (
+        "MORTGAGE",
+        "DEPOSIT",
+        "TITLE DEED",
+        "DOTD",
+        "MODIF",
+        "RELEASE",
+        "RECEIPT",
+        "DISCHARGE",
+        "அடமான",
+        "வைப்பு",
+        "ைவப்பு",
+        "ஒப்படை",
+        "ஒப்பைட",
+        "ரசீது",
+        "இரசீது",
+    )
+    return any(k in nat_u or k in s for k in markers)
 
 
 def classify_property_shape(target: Dict[str, Any], schedule: Dict[str, Any]) -> str:
     pclass = str(target.get("property_class") or schedule.get("property_class") or "").upper()
+    extent_kind = str(schedule.get("extent_kind") or target.get("extent_kind") or "").upper()
+    if pclass in ("LAYOUT_PLOT", "PLOT_WITH_BUILDING") or extent_kind == "LAND":
+        if pclass in ("AGRICULTURAL_LAND",):
+            return "rural_ryotwari"
+        return "layout_plot"
     if (
         pclass in ("FLAT_APARTMENT", "UNDIVIDED_SHARE")
         or schedule.get("flat_no")
-        or schedule.get("uds_sqft")
+        or (
+            schedule.get("uds_sqft")
+            and extent_kind == "UDS"
+        )
         or schedule.get("super_built_up_sqft")
-        or str(schedule.get("extent_kind") or "").upper() == "UDS"
+        or extent_kind == "UDS"
     ):
         return "apartment_uds"
-    if pclass in ("LAYOUT_PLOT",) or (schedule.get("survey_number") and not schedule.get("flat_no")):
-        # weak layout signal — prefer mixed if agricultural
-        if pclass in ("AGRICULTURAL_LAND",):
-            return "rural_ryotwari"
-        if pclass in ("LAYOUT_PLOT", "PLOT_WITH_BUILDING"):
-            return "layout_plot"
     if pclass in ("AGRICULTURAL_LAND",):
         return "rural_ryotwari"
     if pclass:
         return "mixed_or_unclassified"
     return "mixed_or_unclassified"
+
+
+def _english_boundary_line(text: Any) -> str:
+    """Best-effort English for common TN schedule boundary phrases (pack hint for LLM)."""
+    s = str(text or "").strip()
+    if not s:
+        return ""
+    out = s
+    out = re.sub(r"பிளாட்\s*எண்\.?\s*", "Plot No. ", out, flags=re.I)
+    out = re.sub(r"எஸ்\.?\s*எஃப்\.?\s*நெ\.?\s*", "S.F. No. ", out, flags=re.I)
+    out = re.sub(r"அணுகல்\s*வழி\s*சாலை", "access pathway / road", out, flags=re.I)
+    out = re.sub(r"கட்டுப்பட்ட\s*இடம்", "bounded land", out, flags=re.I)
+    out = re.sub(r"ல்\s*", " ", out)
+    out = re.sub(r"\s+", " ", out).strip()
+    return out
+
+
+def _norm_plot_token(val: Any) -> str:
+    return re.sub(r"\D", "", str(val or ""))
+
+
+def _norm_door_token(val: Any) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "", str(val or "")).upper()
 
 
 def _load_json(path: Path) -> Any:
@@ -274,32 +340,53 @@ def _schedule_from_extraction(entry: Dict[str, Any], target: Dict[str, Any]) -> 
     built = _facet_val(facets, "tenure_extent", "built_up_sqft") or flat.get("built_up_area_sqft")
     carpet = _facet_val(facets, "tenure_extent", "carpet_sqft") or flat.get("carpet_area_sqft")
 
+    fp = target.get("identity_fingerprint") if isinstance(target.get("identity_fingerprint"), dict) else {}
+    unit = target.get("unit_identity") if isinstance(target.get("unit_identity"), dict) else {}
+    doors_used = ((unit.get("doors") or {}).get("used") if isinstance(unit.get("doors"), dict) else None) or []
+
     flat_no = (
         _facet_val(facets, "identity", "flat")
         or flat.get("flat_no")
         or s0.get("flat_no")
-        or (target.get("identity_fingerprint") or {}).get("flat")
+        or fp.get("flat")
     )
     floor = (
         _facet_val(facets, "identity", "floor")
         or flat.get("floor_no")
         or s0.get("floor_no")
+        or fp.get("floor")
     )
     block = (
         _facet_val(facets, "identity", "building_block")
         or flat.get("block_no")
         or s0.get("block_no")
         or s0.get("building_block")
+        or fp.get("block")
     )
     apartment = (
         _facet_val(facets, "identity", "apartment_name")
         or flat.get("apartment_name")
         or s0.get("apartment_name")
+        or fp.get("apartment_name")
+    )
+    plot_no = (
+        s0.get("plot_no")
+        or s0.get("plot")
+        or target.get("canonical_plot")
+        or fp.get("plot")
+    )
+    door_no = (
+        s0.get("door_no")
+        or s0.get("door")
+        or (doors_used[0] if doors_used else None)
+        or ((fp.get("doors") or [None])[0] if isinstance(fp.get("doors"), list) else None)
     )
     street = _facet_val(facets, "identity", "street") or s0.get("street")
-    village = s0.get("village") or target.get("village")
+    village = s0.get("village") or target.get("village") or fp.get("village")
     surveys = (s0.get("survey_number") or {}).get("raw") or target.get("survey_number")
     boundaries = s0.get("boundaries") if isinstance(s0.get("boundaries"), dict) else {}
+    if not any(boundaries.get(k) for k in ("north", "south", "east", "west")):
+        boundaries = fp.get("boundaries") if isinstance(fp.get("boundaries"), dict) else boundaries
 
     car_parking: Dict[str, Any] = {"allotted": None, "slot": None, "evidence": None}
     if isinstance(parking_val, dict):
@@ -314,15 +401,40 @@ def _schedule_from_extraction(entry: Dict[str, Any], target: Dict[str, Any]) -> 
     rp = entry.get("registration_particulars") or {}
     remarks_full = str(s0.get("schedule_remarks_full") or "")
     property_type = s0.get("property_type") or target.get("property_class")
+    extent_kind = str(target.get("extent_kind") or fp.get("extent_kind") or "").upper() or "UDS"
+    land_extent = None
+    uds_out: Any = uds
+    if extent_kind == "LAND" or str(target.get("property_class") or "").upper() in (
+        "LAYOUT_PLOT",
+        "PLOT_WITH_BUILDING",
+    ):
+        land_extent = (
+            (s0.get("extent") or {}).get("sqft")
+            if isinstance(s0.get("extent"), dict)
+            else None
+        ) or target.get("extent_sqft") or fp.get("extent_sqft")
+        # Do not treat plot land extent as apartment UDS
+        uds_out = flat.get("undivided_share_land_sqft") or _facet_val(facets, "tenure_extent", "uds_sqft")
+
+    bounds = {
+        "north": boundaries.get("north"),
+        "south": boundaries.get("south"),
+        "east": boundaries.get("east"),
+        "west": boundaries.get("west"),
+        "raw": boundaries.get("raw"),
+    }
     return {
         "document_id": target.get("document_id") or rp.get("document_id"),
         "property_class": target.get("property_class") or s0.get("property_type") or "FLAT_APARTMENT",
         "property_type": property_type,
         "flat_no": str(flat_no).strip() if flat_no else None,
+        "plot_no": str(plot_no).strip() if plot_no else None,
+        "door_no": str(door_no).strip() if door_no else None,
         "floor": str(floor).strip() if floor else None,
         "block": str(block).strip() if block else None,
         "apartment_name": str(apartment).strip() if apartment else None,
-        "uds_sqft": float(uds) if isinstance(uds, (int, float)) or (isinstance(uds, str) and uds.replace(".", "", 1).isdigit()) else uds,
+        "uds_sqft": float(uds_out) if isinstance(uds_out, (int, float)) or (isinstance(uds_out, str) and str(uds_out).replace(".", "", 1).isdigit()) else uds_out,
+        "land_extent_sqft": float(land_extent) if isinstance(land_extent, (int, float)) else land_extent,
         "super_built_up_sqft": super_bu,
         "built_up_sqft": built,
         "carpet_sqft": carpet,
@@ -330,17 +442,22 @@ def _schedule_from_extraction(entry: Dict[str, Any], target: Dict[str, Any]) -> 
         "survey_number": surveys,
         "street": street,
         "village": village,
-        "boundaries": {
-            "north": boundaries.get("north"),
-            "south": boundaries.get("south"),
-            "east": boundaries.get("east"),
-            "west": boundaries.get("west"),
-            "raw": boundaries.get("raw"),
+        "boundaries": bounds,
+        "boundaries_english": {
+            "north": _english_boundary_line(bounds.get("north")),
+            "south": _english_boundary_line(bounds.get("south")),
+            "east": _english_boundary_line(bounds.get("east")),
+            "west": _english_boundary_line(bounds.get("west")),
         },
         "sro_name": target.get("sro_name") or rp.get("sro_name"),
-        "extent_kind": target.get("extent_kind") or "UDS",
+        "extent_kind": extent_kind,
         "schedule_remarks_full": remarks_full,
         "raw_table_properties": s0.get("raw_table_properties") or {},
+        "customer_language": "en",
+        "language_rule": (
+            "Customer memorandum must be English: transliterate party names; "
+            "use counsel English natures; use boundaries_english (not raw Tamil script)."
+        ),
     }
 
 
@@ -696,32 +813,79 @@ def _apartment_formation_facts(entry: Dict[str, Any], schedule: Dict[str, Any]) 
     return facts
 
 
+def _party_needles_from_target(target: Dict[str, Any], tree: Optional[Dict[str, Any]] = None) -> Set[str]:
+    """Collect party-name fragments from target / chain for optional identity boost."""
+    needles: Set[str] = set()
+    for key in ("claimants", "executants", "title_holders", "sellers"):
+        for n in target.get(key) or []:
+            s = str(n or "").strip()
+            if len(s) >= 3:
+                needles.add(s)
+    for n in (tree or {}).get("nodes") or []:
+        if not isinstance(n, dict):
+            continue
+        for key in ("claimants", "executants"):
+            for name in n.get(key) or []:
+                s = str(name or "").strip()
+                if len(s) >= 3:
+                    needles.add(s)
+    return needles
+
+
+def _survey_overlap(subject_surveys: str, entry_surveys: str) -> bool:
+    subj = {tok.strip().upper() for tok in re.split(r"[,;/]+", subject_surveys or "") if tok.strip()}
+    ent = str(entry_surveys or "").upper()
+    if not subj or not ent:
+        return False
+    return any(tok in ent for tok in subj)
+
+
 def _ledger_entry_matches_unit(entry: Dict[str, Any], schedule: Dict[str, Any], party_needles: Set[str]) -> bool:
-    """True when flat no matches, or (UDS+surveys) match with a subject party on the deed."""
+    """True when flat, plot, door, or (extent+survey) match the subject unit."""
     flat = str(schedule.get("flat_no") or "").strip()
+    plot = _norm_plot_token(schedule.get("plot_no"))
+    door = _norm_door_token(schedule.get("door_no"))
     uds = schedule.get("uds_sqft")
+    land = schedule.get("land_extent_sqft")
     try:
         uds_f = float(uds) if uds is not None else None
     except (TypeError, ValueError):
         uds_f = None
+    try:
+        land_f = float(land) if land is not None else None
+    except (TypeError, ValueError):
+        land_f = None
     surveys = str(schedule.get("survey_number") or "")
     for s in entry.get("schedules") or []:
         if not isinstance(s, dict):
             continue
         s_flat = str(s.get("flat_no") or (s.get("flat_details") or {}).get("flat_no") or "").strip()
-        # strip tamil flat prefix noise
         if flat and flat in s_flat:
             return True
         if flat and s_flat and flat == re.sub(r"\D", "", s_flat):
             return True
-        ext = (s.get("extent") or {}).get("sqft")
-        s_surv = str((s.get("survey_number") or {}).get("raw") or "")
-        if uds_f is not None and ext is not None and abs(float(ext) - uds_f) < 0.15:
-            if surveys and any(tok.strip() and tok.strip() in s_surv for tok in surveys.replace(",", " ").split()):
-                # require party overlap to avoid wrong UDS twins
+        s_plot = _norm_plot_token(s.get("plot_no") or s.get("plot") or s.get("entry_plot"))
+        if plot and s_plot and plot == s_plot:
+            return True
+        s_door = _norm_door_token(s.get("door_no") or s.get("door"))
+        if door and s_door and door == s_door:
+            return True
+        ext = (s.get("extent") or {}).get("sqft") if isinstance(s.get("extent"), dict) else s.get("extent")
+        try:
+            ext_f = float(ext) if ext is not None else None
+        except (TypeError, ValueError):
+            ext_f = None
+        s_surv = str((s.get("survey_number") or {}).get("raw") or s.get("survey_raw") or "")
+        # Apartment UDS: extent + survey + party overlap
+        if uds_f is not None and ext_f is not None and abs(ext_f - uds_f) < 0.15:
+            if _survey_overlap(surveys, s_surv):
                 names = json.dumps(entry.get("parties") or {}, ensure_ascii=False)
-                if any(p and p in names for p in party_needles):
+                if not party_needles or any(p and p in names for p in party_needles):
                     return True
+        # Plot / building: same land extent + survey overlap (party optional)
+        if land_f is not None and ext_f is not None and abs(ext_f - land_f) < 1.0:
+            if _survey_overlap(surveys, s_surv):
+                return True
     return False
 
 
@@ -730,15 +894,11 @@ def _unit_matched_ledger_charges(
     schedule: Dict[str, Any],
     target: Dict[str, Any],
     chain_ids: List[str],
+    *,
+    tree: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
     """Mortgage / DOTD / modification / release rows that match the subject unit on EC JSON."""
-    party_needles: Set[str] = set()
-    for key in ("claimants", "executants"):
-        pass
-    # target parties from schedule document / target fingerprint names not always present
-    tid = str(target.get("document_id") or "")
-    needles = {"சங்கரி", "சாய்லட்சுமி", "Sailakshmi", "Sankari"}
-    party_needles |= needles
+    party_needles = _party_needles_from_target(target, tree)
 
     out: List[Dict[str, Any]] = []
     seen: Set[str] = set()
@@ -749,45 +909,36 @@ def _unit_matched_ledger_charges(
         if not did or did in seen or did in chain_ids:
             return
         nature = str(rp.get("nature_of_deed") or entry.get("nature_category") or "")
-        nat_u = nature.upper()
-        if not any(
-            k in nat_u
-            for k in (
-                "MORTGAGE",
-                "DEPOSIT",
-                "TITLE DEED",
-                "MODIF",
-                "மாற்ற",
-                "அடமான",
-                "RELEASE",
-                "RECEIPT",
-                "ரசீது",
-                "DISCHARGE",
-            )
-        ) and entry.get("nature_category") not in ("MORTGAGE", "MORTGAGE_DISCHARGE"):
+        if not _is_charge_nature(nature, entry.get("nature_category")):
             return
         if not _ledger_entry_matches_unit(entry, schedule, party_needles):
             return
         seen.add(did)
         parties = entry.get("parties") or {}
+        sch0 = (entry.get("schedules") or [{}])[0] if entry.get("schedules") else {}
         out.append({
             "document_id": did,
             "kind": "unit_matched_ec_charge",
             "nature": nature or entry.get("nature_category"),
+            "counsel_nature": counsel_nature(nature or entry.get("nature_category")),
             "registration_date": (rp.get("dates") or {}).get("registration_date"),
             "sro": rp.get("sro_name"),
+            "sro_english": "Trichy Joint 1" if "திருச்சி" in str(rp.get("sro_name") or "") else rp.get("sro_name"),
             "executants": _party_names(parties, "executants"),
             "claimants": _party_names(parties, "claimants"),
             "schedule_summary": {
-                "flat_no": ((entry.get("schedules") or [{}])[0] or {}).get("flat_no")
-                if entry.get("schedules") else None,
-                "extent": ((entry.get("schedules") or [{}])[0] or {}).get("extent")
-                if entry.get("schedules") else None,
-                "survey_number": (((entry.get("schedules") or [{}])[0] or {}).get("survey_number") or {}).get("raw")
-                if entry.get("schedules") else None,
+                "flat_no": sch0.get("flat_no") if isinstance(sch0, dict) else None,
+                "plot_no": (sch0.get("plot_no") or sch0.get("plot")) if isinstance(sch0, dict) else None,
+                "door_no": (sch0.get("door_no") or sch0.get("door")) if isinstance(sch0, dict) else None,
+                "extent": sch0.get("extent") if isinstance(sch0, dict) else None,
+                "survey_number": (
+                    ((sch0.get("survey_number") or {}).get("raw") if isinstance(sch0.get("survey_number"), dict) else sch0.get("survey_number"))
+                    if isinstance(sch0, dict) else None
+                ),
             },
-            "match_basis": "flat_no and/or UDS+survey+party on EC ledger JSON",
+            "match_basis": "flat / plot / door / land-extent+survey (or UDS+survey+party) on EC ledger JSON",
             "note": "Material unit-matched charge from EC — must appear in encumbrances narrative.",
+            "customer_language": "en",
         })
 
     for row in _iter_ledger_rows(ledger):
@@ -862,14 +1013,13 @@ def _subsequent_dealings(
         nature = str(n.get("nature") or n.get("document_nature") or "")
         if role in ("CONVEYANCE_OUTSIDE_CHAIN", "OTHER_TARGET_PARCEL_RECORD"):
             continue
-        if any(k in role for k in ("MORTGAGE", "RELEASE", "DISCHARGE", "RECTIF", "MODIF", "POA", "ENCUMBRANCE")) or any(
-            k in nature.lower() for k in ("mortgage", "discharge", "release", "rectif", "deposit")
-        ):
+        if any(k in role for k in ("MORTGAGE", "RELEASE", "DISCHARGE", "RECTIF", "MODIF", "POA", "ENCUMBRANCE")) or _is_charge_nature(nature):
             out.append({
                 "document_id": did,
                 "kind": "tree_subsequent",
                 "role": n.get("role"),
                 "nature": nature,
+                "counsel_nature": counsel_nature(nature),
                 "registration_date": n.get("registration_date"),
             })
             seen.add(did)
@@ -991,7 +1141,9 @@ def build_advocate_opinion_input(run_dir: Path) -> Dict[str, Any]:
         }
 
     apartment_formation = _apartment_formation_facts(target_entry, subject_schedule)
-    unit_charges = _unit_matched_ledger_charges(ledger, subject_schedule, target, chain_ids)
+    unit_charges = _unit_matched_ledger_charges(
+        ledger, subject_schedule, target, chain_ids, tree=tree
+    )
     property_shape = classify_property_shape(target, subject_schedule)
     related_cas = _related_construction_agreements(tree, subject_schedule, chain_ids)
     python_marked = _python_marked_records(audit, unit_charges, chain_ids=chain_ids)
@@ -1116,6 +1268,11 @@ def build_advocate_opinion_input(run_dir: Path) -> Dict[str, Any]:
             "strip_internal_notes_from_html": True,
             "narrate_ec_register_when_no_certified_copy": True,
             "forbid_unable_to_trace": True,
+            "customer_language": "en",
+            "transliterate_party_names": True,
+            "use_counsel_nature_english": True,
+            "use_boundaries_english": True,
+            "forbid_tamil_script_in_customer_fields": True,
         },
     }
 

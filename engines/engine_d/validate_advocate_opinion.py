@@ -25,6 +25,8 @@ _ENGINE_NOISE = re.compile(
     re.I,
 )
 _UNABLE = re.compile(r"unable to trace|cannot trace|could not be traced|not on disk", re.I)
+_TAMIL_SCRIPT = re.compile(r"[\u0B80-\u0BFF]")
+_WORKSHOP = re.compile(r"\bunit[\s\-]?matched\b|\bmaterials list\b|\bpython[\s\-]?marked\b", re.I)
 
 
 def _as_obj(data: Any) -> Dict[str, Any]:
@@ -53,6 +55,10 @@ def _scan_noise(label: str, text: str, errors: List[str]) -> None:
         errors.append(f"{label} contains process/engine tokens")
     if _UNABLE.search(text or ""):
         errors.append(f"{label} uses forbidden 'unable to trace' style language")
+    if _TAMIL_SCRIPT.search(text or ""):
+        errors.append(f"{label} contains Tamil script; use English / transliteration for customer fields")
+    if _WORKSHOP.search(text or ""):
+        errors.append(f"{label} contains workshop phrasing (unit-matched / this brief / materials list)")
 
 
 def _validate_v1(
