@@ -3,6 +3,7 @@
 
 Examples:
   python scripts/advocate_opinion.py --run_dir path/to/run
+  python scripts/advocate_opinion.py --run_dir path/to/run --call-llm
   python scripts/advocate_opinion.py --run_dir path/to/run --from-json opinion.json
   python scripts/advocate_opinion.py --run_dir path/to/run --write-fetch-commands
   python scripts/advocate_opinion.py --run_dir path/to/run --organize-layout
@@ -24,6 +25,7 @@ from engines.engine_d.build_advocate_opinion_pack import (  # noqa: E402
     ADVOCATE_PACK_DIR_NAME,
     build_advocate_opinion_pack,
 )
+from engines.engine_d.call_llm_reasoned_report import call_llm_advocate_opinion  # noqa: E402
 from engines.engine_d.fetch_missing_deed import (  # noqa: E402
     dry_run_fetch_command,
     write_fetch_commands_file,
@@ -74,9 +76,11 @@ def _zip_pack(pack_dir: Path) -> Path:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Advocate opinion pack / letter (post-run).")
     ap.add_argument("--run_dir", required=True)
+    ap.add_argument("--call-llm", action="store_true",
+                    help="Call LLM API if AI_LEGAL_LLM_API_KEY is set (uses pack prompt+input)")
     ap.add_argument("--from-json", help="Validate+render advocate opinion JSON")
     ap.add_argument("--write-fetch-commands", action="store_true",
-                    help="If --from-json provided, also write pending_fetch_commands.json")
+                    help="If opinion written, also write pending_fetch_commands.json")
     ap.add_argument("--dry-run-fetches", action="store_true",
                     help="Dry-run fetch commands from pending_fetch_commands.json")
     ap.add_argument("--organize-layout", action="store_true")
@@ -97,6 +101,24 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[+] Pack zip -> {_zip_pack(pack_dir)}")
 
     pack_input = json.loads((pack_dir / "01_INPUT.json").read_text(encoding="utf-8"))
+    system_prompt = (pack_dir / "00_SYSTEM_PROMPT.md").read_text(encoding="utf-8")
+
+    if args.call_llm:
+        try:
+            obj, _raw = call_llm_advocate_opinion(
+                system_prompt=system_prompt, review_input=pack_input
+            )
+        except Exception as e:  # noqa: BLE001
+            print(f"[!] LLM call failed: {e}", file=sys.stderr)
+            return 5
+        jp, hp = _write_opinion(run_dir, obj)
+        print(f"[+] Advocate Opinion JSON -> {jp}")
+        print(f"[+] Advocate Opinion HTML -> {hp}")
+        if args.write_fetch_commands:
+            cmds = list(obj.get("fetch_commands") or [])
+            path = write_fetch_commands_file(run_dir, cmds)
+            print(f"[+] Pending fetch commands -> {path} ({len(cmds)})")
+        return 0
 
     if args.from_json:
         raw = json.loads(Path(args.from_json).read_text(encoding="utf-8"))
@@ -131,7 +153,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.purge_debug:
         print(purge_debug_duplicates(run_dir, older_than_days=args.days, dry_run=not args.execute_purge))
 
-    print("[i] Pack ready. Pass --from-json <advocate.json> to render the customer letter.")
+    print("[i] Pack ready. Pass --call-llm with AI_LEGAL_LLM_API_KEY, or --from-json <advocate.json>.")
     return 0
 
 

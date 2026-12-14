@@ -382,6 +382,53 @@ def create_app(data_dir: Optional[Path] = None, saved_run_dirs: Optional[List[Pa
         name = f"Advocate_Opinion_{job['doc']}_{job['year']}.html"
         return FileResponse(p, media_type="text/html; charset=utf-8", filename=name, headers=NO_STORE)
 
+    @app.post("/api/jobs/{job_id}/advocate-report")
+    def advocate_report_generate(job_id: str):
+        """Call LLM for advocate_opinion_v2 and write customer Advocate_Opinion.* (post-run)."""
+        job = _job(job_id)
+        if not store.report_path(job):
+            raise HTTPException(409, "The Python report is not ready yet.")
+        if not os.environ.get("AI_LEGAL_LLM_API_KEY", "").strip():
+            raise HTTPException(
+                501,
+                "AI_LEGAL_LLM_API_KEY is not set. Prepare the advocate pack, call your LLM with "
+                "00_SYSTEM_PROMPT.md + 01_INPUT.json, then: "
+                "python scripts/advocate_opinion.py --run_dir <run> --from-json <model.json>",
+            )
+        try:
+            pack_dir = store.ensure_advocate_pack(job)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(500, f"Could not build advocate pack: {e}") from e
+        run_dir = Path(job["run_dir"])
+        try:
+            if str(REPO_ROOT) not in sys.path:
+                sys.path.insert(0, str(REPO_ROOT))
+            from engines.engine_d.call_llm_reasoned_report import call_llm_advocate_opinion
+            from engines.engine_d.render_advocate_opinion import render_advocate_opinion_html
+            from engines.engine_d.run_layout import organize_final_output
+            system_prompt = (pack_dir / "00_SYSTEM_PROMPT.md").read_text(encoding="utf-8")
+            review_input = json.loads((pack_dir / "01_INPUT.json").read_text(encoding="utf-8"))
+            obj, _raw = call_llm_advocate_opinion(system_prompt=system_prompt, review_input=review_input)
+            final = run_dir / "FINAL_OUTPUT"
+            final.mkdir(parents=True, exist_ok=True)
+            (final / "Advocate_Opinion.json").write_text(
+                json.dumps(obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            target_doc = str((review_input.get("target") or {}).get("document_id") or "")
+            sro = str((review_input.get("target") or {}).get("sro_name") or "")
+            ref = f"PTSR/{(target_doc or 'OPINION').replace('/', '-')}"
+            doc_line = ""
+            if target_doc:
+                parts = target_doc.split("/")
+                doc_line = f"Document {parts[0]} of {parts[1]}" if len(parts) == 2 else target_doc
+                if sro:
+                    doc_line = f"{doc_line} · {sro}"
+            html = render_advocate_opinion_html(obj, ref_no=ref, doc_line=doc_line)
+            (final / "Advocate_Opinion.html").write_text(html, encoding="utf-8")
+            organize_final_output(run_dir)
+        except Exception as e:  # noqa: BLE001
+            raise HTTPException(502, f"Advocate opinion LLM failed: {e}") from e
+        return {"ok": True, "advocate_report_ready": True, "advocate_pack_ready": True}
+
     @app.post("/api/jobs/{job_id}/llm-report")
     def llm_report_generate(job_id: str):
         """Optional: call LLM API and write LLM_Reasoned_Report.* (post-run only)."""
